@@ -1,0 +1,33 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-aw-bg: var(--aw-bg);
+  --color-aw-surface: var(--aw-surface);
+  --color-aw-elevated: var(--aw-elevated);
+  --color-aw-border: var(--aw-border);
+  --color-aw-fg: var(--aw-fg);
+  --color-aw-muted: var(--aw-muted);
+  --color-aw-accent: var(--aw-accent);
+  --font-aw: var(--font-aw-sans);
+  --font-aw-mono: var(--font-aw-mono-stack);
+}
+
+:root {
+  --font-aw-sans: ui-sans-serif, -apple-system, "Inter", "Segoe UI", sans-serif;
+  --font-aw-mono-stack: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+.awra, .awra[data-theme="dark"] {
+  --aw-bg: #14120b; --aw-surface: #1a1810; --aw-elevated: #26241b;
+  --aw-border: #36342a; --aw-fg: #edecec; --aw-muted: #8f8d85; --aw-accent: #f54e00;
+}
+.awra[data-theme="light"] {
+  --aw-bg: #f7f7f4; --aw-surface: #f2f1ed; --aw-elevated: #e6e5e0;
+  --aw-border: #d9d8d2; --aw-fg: #26251e; --aw-muted: #77756d; --aw-accent: #f54e00;
+}
+.awra { background: var(--aw-bg); color: var(--aw-fg); font-family: var(--font-aw-sans); }
+.awra *, .awra ::before, .awra ::after { border-color: var(--aw-border); }
+.aw-mono { font-family: var(--font-aw-mono-stack); }
+html[data-theme="dark"] body { background: #14120b; }
+html[data-theme="light"] body { background: #f7f7f4; }
+body { margin: 0; }

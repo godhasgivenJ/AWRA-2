@@ -1,0 +1,16 @@
+node_modules
+.next
+.env*
+!.env.example
+*.tsbuildinfo
+.DS_Store
+
+.env*
+!.env.example
+node_modules/
+.next/
+
+.env*
+!.env.example
+node_modules/
+.next/

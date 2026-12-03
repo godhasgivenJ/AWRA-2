@@ -1,0 +1,264 @@
+import * as cheerio from "cheerio";
+import { Budget } from "./budget.ts";
+import { caches } from "./cache.ts";
+import { env } from "./env.ts";
+import { AwraError, isAwraError } from "./errors.ts";
+import { assertPublicUrl, parsePublicUrl, safeFetch } from "./security.ts";
+import { classifySource, hashText, normalizeUrl, sourceId, collectEvidence, type ExtractionMethod, type ResearchSource } from "./source.ts";
+
+type Fetch = typeof fetch;
+export type Link = { url: string; text: string };
+export type PriceHint = { amount: string; context: string };
+export type ExtractedPage = {
+  url: string; canonicalUrl: string; title: string; description?: string; meta: Record<string, string>;
+  text: string; headings: { level: number; text: string }[]; paragraphs: string[]; lists: string[];
+  tables: string[][][]; internalLinks: Link[]; externalLinks: Link[]; documentLinks: Link[];
+  pricing: PriceHint[]; techHints: string[]; publishedDate?: string; modifiedDate?: string;
+  method: ExtractionMethod; fetchedAt: string; truncated: boolean;
+};
+
+const MAX_TEXT = 40_000;
+const PRICE = /(?:US\$|\$|€|£|₹|\b(?:USD|EUR|GBP|INR)\s?)\d[\d,]*(?:\.\d+)?(?:\s?\/\s?\w+|\s?per\s\w+(?:\s\w+)?)?/g;
+const REMOVE = "script,style,noscript,svg,iframe,template,form,nav,footer,aside,[role=navigation],[role=banner],[role=contentinfo],[aria-hidden=true],[hidden]";
+const BANNER = "[id*=cookie i],[class*=cookie i],[id*=consent i],[class*=consent i],[class*=gdpr i],[id*=gdpr i],[aria-label*=cookie i]";
+const BOT = /(captcha|verify you are (a )?human|just a moment|enable javascript and cookies|access denied)/i;
+
+const clean = (s: string) => s.replace(/\s+/g, " ").trim();
+const abs = (href: string | undefined, base: string) => { try { const u = new URL(href ?? "", base); return /^https?:$/.test(u.protocol) ? normalizeUrl(u.toString()) : null; } catch { return null; } };
+
+/** Pure HTML → structured page. Treats content strictly as data. */
+const TECH: [RegExp, string][] = [
+  [/\/_next\/static|__next_data__/i, "Next.js"], [/wp-content|wp-includes/i, "WordPress"], [/cdn\.shopify\.com|shopify\.theme/i, "Shopify"],
+  [/data-wf-site|webflow\.js/i, "Webflow"], [/squarespace\.com|static1\.squarespace/i, "Squarespace"], [/_nuxt\//i, "Nuxt"],
+  [/googletagmanager\.com/i, "Google Tag Manager"], [/google-analytics\.com|gtag\/js/i, "Google Analytics"], [/js\.hs-scripts\.com|hubspot/i, "HubSpot"],
+  [/widget\.intercom\.io/i, "Intercom"], [/js\.stripe\.com/i, "Stripe.js"], [/cdn\.segment\.com/i, "Segment"], [/cloudflare/i, "Cloudflare (reference in markup)"],
+  [/react/i, ""], 
+];
+function techHintsOf(html: string, generator?: string): string[] {
+  const out = new Set<string>(); if (generator) out.add(`meta generator: ${generator}`.slice(0, 80));
+  for (const [re, name] of TECH) if (name && re.test(html)) out.add(name);
+  return [...out];
+}
+
+export function extractHtml(html: string, pageUrl: string, method: ExtractionMethod = "fetch_cheerio"): ExtractedPage {
+  const $ = cheerio.load(html);
+  const rawHtmlHead = html.slice(0, 400_000);
+  const meta: Record<string, string> = {};
+  $("meta").each((_, el) => {
+    const k = $(el).attr("property") ?? $(el).attr("name"); const v = $(el).attr("content");
+    if (k && v && Object.keys(meta).length < 40) meta[k.toLowerCase()] = clean(v).slice(0, 500);
+  });
+  const jsonld: Record<string, unknown>[] = [];
+  $('script[type="application/ld+json"]').each((_, el) => {
+    try { const j = JSON.parse($(el).text()); (Array.isArray(j) ? j : [j]).forEach((x) => jsonld.push(x)); } catch { /* ignore */ }
+  });
+  const ld = (k: string) => jsonld.map((x) => x?.[k]).find((v) => typeof v === "string") as string | undefined;
+  const validDate = (d?: string) => (d && !Number.isNaN(Date.parse(d)) ? d : undefined);
+  const publishedDate = validDate(meta["article:published_time"] ?? ld("datePublished") ?? $("time[datetime]").first().attr("datetime"));
+  const modifiedDate = validDate(meta["article:modified_time"] ?? meta["og:updated_time"] ?? ld("dateModified"));
+
+  const canonRaw = abs($('link[rel="canonical"]').attr("href"), pageUrl);
+  const canonicalUrl = canonRaw ?? normalizeUrl(pageUrl);
+  const title = clean($("title").first().text() || meta["og:title"] || $("h1").first().text()).slice(0, 300);
+
+  // Collect links before stripping navigation (nav links are valuable for discovery).
+  const host = new URL(pageUrl).hostname.replace(/^www\./, "");
+  const internal = new Map<string, Link>(); const external = new Map<string, Link>(); const docs = new Map<string, Link>();
+  $("a[href]").each((_, el) => {
+    const u = abs($(el).attr("href"), pageUrl); if (!u) return;
+    const text = clean($(el).text()).slice(0, 120);
+    const h = new URL(u).hostname;
+    if (/\.pdf$/i.test(new URL(u).pathname)) { if (!docs.has(u) && docs.size < 30) docs.set(u, { url: u, text }); return; }
+    const m = h === host || h.endsWith("." + host) ? internal : external;
+    if (!m.has(u) && m.size < 300) m.set(u, { url: u, text });
+  });
+
+  $(REMOVE).remove();
+  $(BANNER).not("html,body,main,article").remove();
+  const root = ["main", "article", "[role=main]"].map((s) => $(s).first()).find((e) => e.length && clean(e.text()).length > 200) ?? $("body");
+
+  const headings: ExtractedPage["headings"] = []; const paragraphs: string[] = []; const lists: string[] = [];
+  const lines: string[] = []; const seen = new Set<string>();
+  root.find("h1,h2,h3,h4,p,li").each((_, el) => {
+    const t = clean($(el).text()); const tag = el.tagName.toLowerCase();
+    if (!t || seen.has(t.toLowerCase())) return;
+    if (tag[0] === "h") { seen.add(t.toLowerCase()); headings.push({ level: Number(tag[1]), text: t.slice(0, 200) }); lines.push("#".repeat(Number(tag[1])) + " " + t); }
+    else if (tag === "p" && (t.length >= 12 || PRICE.test(t))) { PRICE.lastIndex = 0; seen.add(t.toLowerCase()); paragraphs.push(t); lines.push(t); }
+    else if (tag === "li" && (t.length >= 6 || PRICE.test(t)) && t.length <= 400 && !$(el).find("p,li").length) { PRICE.lastIndex = 0; seen.add(t.toLowerCase()); lists.push(t); lines.push("- " + t); }
+  });
+  const tables: string[][][] = [];
+  root.find("table").slice(0, 3).each((_, tb) => {
+    const rows = $(tb).find("tr").slice(0, 25).map((__, tr) => [$(tr).find("th,td").map((___, c) => clean($(c).text()).slice(0, 120)).get()]).get() as string[][];
+    if (rows.length > 1) tables.push(rows);
+  });
+  for (const t of tables) lines.push(...t.map((r) => "[table] " + r.join(" | ")));
+  let text = lines.join("\n"); let truncated = false;
+  if (text.length > MAX_TEXT) { text = text.slice(0, MAX_TEXT); truncated = true; }
+
+  const pricing: PriceHint[] = []; const pseen = new Set<string>();
+  for (const l of [...paragraphs, ...lists, ...headings.map((h) => h.text)]) {
+    for (const m of l.matchAll(PRICE)) {
+      const k = m[0] + l.slice(0, 40); if (pseen.has(k) || pricing.length >= 25) continue;
+      pseen.add(k); pricing.push({ amount: m[0].trim(), context: l.slice(0, 200) });
+    }
+  }
+  return { url: pageUrl, canonicalUrl, title, description: meta["description"] ?? meta["og:description"], meta, text, headings, paragraphs: paragraphs.slice(0, 200),
+    lists: lists.slice(0, 200), tables, internalLinks: [...internal.values()], externalLinks: [...external.values()].slice(0, 100),
+    documentLinks: [...docs.values()], pricing, techHints: techHintsOf(rawHtmlHead, meta["generator"]), publishedDate, modifiedDate, method, fetchedAt: new Date().toISOString(), truncated };
+}
+
+function markdownToPage(md: string, url: string, title: string | undefined, method: ExtractionMethod): ExtractedPage {
+  const text = md.slice(0, MAX_TEXT);
+  const host = new URL(url).hostname.replace(/^www\./, "");
+  const internal = new Map<string, Link>();
+  const external = new Map<string, Link>();
+  const docs = new Map<string, Link>();
+  for (const m of text.matchAll(/\[([^\]\n]{1,120})\]\((https?:\/\/[^\s)]+)\)/g)) {
+    const u = abs(m[2], url);
+    if (!u) continue;
+    const label = clean(m[1]);
+    const h = new URL(u).hostname;
+    if (/\.pdf$/i.test(new URL(u).pathname)) { if (!docs.has(u) && docs.size < 30) docs.set(u, { url: u, text: label }); continue; }
+    const map = h === host || h.endsWith("." + host) ? internal : external;
+    if (!map.has(u) && map.size < 300) map.set(u, { url: u, text: label });
+  }
+  const paragraphs = text.split(/\n{2,}/).map(clean).filter((p) => p.length >= 12);
+  const pricing: PriceHint[] = [];
+  const pseen = new Set<string>();
+  for (const l of paragraphs) {
+    for (const m of l.matchAll(PRICE)) {
+      const k = m[0] + l.slice(0, 40);
+      if (pseen.has(k) || pricing.length >= 25) continue;
+      pseen.add(k);
+      pricing.push({ amount: m[0].trim(), context: l.slice(0, 200) });
+    }
+  }
+  const parsedTitle = title || clean(md.match(/^Title:\s*(.+)$/m)?.[1] ?? md.match(/^#\s+(.+)$/m)?.[1] ?? "");
+  return { url, canonicalUrl: normalizeUrl(url), title: parsedTitle.slice(0, 300), meta: {}, text, headings: [],
+    paragraphs: paragraphs.slice(0, 200), lists: [], tables: [], internalLinks: [...internal.values()], externalLinks: [...external.values()].slice(0, 100),
+    documentLinks: [...docs.values()], pricing, techHints: [], method, fetchedAt: new Date().toISOString(), truncated: md.length > MAX_TEXT };
+}
+
+async function jina(url: string, f: Fetch, signal: AbortSignal): Promise<ExtractedPage> {
+  const res = await f("https://r.jina.ai/" + url, { signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+    headers: { accept: "text/plain", ...(env.jinaKey() ? { authorization: `Bearer ${env.jinaKey()}` } : {}) } });
+  if (!res.ok) throw new AwraError(res.status === 429 ? "RATE_LIMITED" : "EXTRACTION_FAILED", `Jina Reader failed (${res.status})`, { provider: "jina" });
+  return markdownToPage((await res.text()).slice(0, 200_000), url, undefined, "jina_reader");
+}
+
+async function firecrawl(url: string, f: Fetch, signal: AbortSignal): Promise<ExtractedPage> {
+  const res = await f("https://api.firecrawl.dev/v2/scrape", { method: "POST", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+    headers: { "content-type": "application/json", authorization: `Bearer ${env.firecrawlKey()}` },
+    body: JSON.stringify({ url, formats: ["markdown"], onlyMainContent: true }) });
+  if (!res.ok) throw new AwraError(res.status === 429 ? "RATE_LIMITED" : res.status === 402 ? "QUOTA_EXHAUSTED" : "EXTRACTION_FAILED", `Firecrawl failed (${res.status})`, { provider: "firecrawl" });
+  const j = await res.json();
+  const md = j?.data?.markdown; if (typeof md !== "string" || !md) throw new AwraError("EXTRACTION_FAILED", "Firecrawl returned no content", { provider: "firecrawl" });
+  return markdownToPage(md, url, j.data.metadata?.title, "firecrawl");
+}
+
+const NO_FALLBACK = new Set([401, 402, 403, 407, 451]);
+
+/** Fetch+Cheerio → Jina → Firecrawl. External providers are used only after local failure/thin content, never to bypass access controls. */
+export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchImpl?: Fetch; allowExternal?: boolean } = {}): Promise<ExtractedPage> {
+  const f = opts.fetchImpl ?? fetch;
+  const url = parsePublicUrl(rawUrl).toString();
+  const key = normalizeUrl(url);
+  const hit = caches.extraction.get(key) as ExtractedPage | undefined;
+  if (hit) return hit;
+  budget.consume("page");
+
+  let local: ExtractedPage | undefined; let blocked = false; let failure: AwraError | undefined;
+  try {
+    const r = await safeFetch(url, { signal: budget.signal });
+    if (r.status >= 400) {
+      blocked = NO_FALLBACK.has(r.status);
+      throw new AwraError("WEBSITE_INACCESSIBLE", `Website returned HTTP ${r.status}`, { status: r.status });
+    }
+    local = extractHtml(r.body.toString("utf8"), r.finalUrl);
+    if (BOT.test(local.title) && local.text.length < 500) { blocked = true; local = undefined; throw new AwraError("WEBSITE_INACCESSIBLE", "Page is behind a bot check; not bypassed"); }
+  } catch (e) {
+    if (!isAwraError(e)) throw e;
+    if (["CANCELLED", "UNSAFE_URL", "INVALID_URL", "UNSUPPORTED_CONTENT"].includes(e.code)) throw e;
+    failure = e;
+  }
+
+  const thin = !local || local.text.length < 300;
+  if (local && !thin) return cacheSet(key, local, budget);
+  if (blocked || opts.allowExternal === false) { if (local) return cacheSet(key, local, budget); throw failure!; }
+
+  await assertPublicUrl(url); // validate for all external providers too
+  const tryExt: [string, () => Promise<ExtractedPage>][] = [];
+  if (!caches.availability.get("jina")) tryExt.push(["jina", () => { budget.consume("externalExtract"); return jina(url, f, budget.signal); }]);
+  if (env.firecrawlKey() && !caches.availability.get("firecrawl")) tryExt.push(["firecrawl", async () => { budget.consume("externalExtract"); budget.consume("firecrawl"); return firecrawl(url, f, budget.signal); }]);
+  for (const [name, run] of tryExt) {
+    if (!budget.canUse("externalExtract")) break;
+    try {
+      const p = await run();
+      if (p.text.length >= (local?.text.length ?? 0)) {
+        // Preserve links & metadata already discovered locally when upgrading thin HTML via external reader
+        local = local ? {
+          ...p,
+          title: p.title || local.title,
+          internalLinks: p.internalLinks.length ? p.internalLinks : local.internalLinks,
+          externalLinks: p.externalLinks.length ? p.externalLinks : local.externalLinks,
+          documentLinks: p.documentLinks.length ? p.documentLinks : local.documentLinks,
+          publishedDate: p.publishedDate ?? local.publishedDate,
+          modifiedDate: p.modifiedDate ?? local.modifiedDate,
+        } : p;
+        if (local.text.length >= 300) break;
+      }
+    } catch (e) {
+      if (isAwraError(e) && (e.code === "CANCELLED" || e.code === "BUDGET_EXHAUSTED")) { if (local) break; throw e; }
+      caches.availability.set(name, { reason: "failed" }, 120_000);
+      budget.warnings.push(`${name} extraction failed for ${new URL(url).hostname}`);
+    }
+  }
+  if (!local) throw failure ?? new AwraError("EXTRACTION_FAILED", "Could not extract page content");
+  return cacheSet(key, local, budget);
+}
+function cacheSet(key: string, p: ExtractedPage, budget: Budget) { budget.pagesRetrieved++; caches.extraction.set(key, p); return p; }
+
+export function pageToSource(p: ExtractedPage, officialDomain?: string, origin: ResearchSource["origin"] = "site_discovery", terms: string[] = []): ResearchSource {
+  const thin = p.text.length < 300;
+  const s: ResearchSource = {
+    id: sourceId(p.canonicalUrl), title: p.title, url: p.url, canonicalUrl: p.canonicalUrl, domain: new URL(p.url).hostname.replace(/^www\./, ""),
+    type: classifySource(p.canonicalUrl, officialDomain), origin, publishedDate: p.publishedDate ?? p.modifiedDate, accessDate: p.fetchedAt,
+    text: p.text, excerpts: [], extractionMethod: p.method, extractionStatus: thin ? "partial" : "ok",
+    completeness: thin || p.truncated ? "partial_page" : "full_page", contentHash: hashText(p.text),
+  };
+  s.excerpts = collectEvidence(s, terms);
+  return s;
+}
+
+// ---- Public PDFs ----
+export type PublicDocument = { title: string; url: string; associatedPage: string; relevance: number; accessStatus: "unchecked" | "accessible" | "inaccessible" | "unsupported" };
+const DOC_HINT = /(pricing|price|datasheet|whitepaper|white-paper|security|compliance|report|brochure|overview|terms|privacy|case-study|guide)/i;
+
+export function discoverDocuments(p: ExtractedPage, max = 5): PublicDocument[] {
+  return p.documentLinks.map((l) => ({ title: l.text || decodeURIComponent(l.url.split("/").pop() ?? "document"), url: l.url, associatedPage: p.url,
+    relevance: (DOC_HINT.test(l.url) ? 2 : 0) + (DOC_HINT.test(l.text) ? 2 : 0) + (l.text ? 1 : 0), accessStatus: "unchecked" as const }))
+    .sort((a, b) => b.relevance - a.relevance).slice(0, max);
+}
+
+export async function extractPdf(doc: PublicDocument, budget: Budget, officialDomain?: string): Promise<ResearchSource> {
+  budget.consume("pdf"); budget.consume("page");
+  try {
+    const r = await safeFetch(doc.url, { signal: budget.signal, maxBytes: 8_000_000, timeoutMs: 20_000, accept: ["application/pdf"] });
+    if (r.status >= 400) { doc.accessStatus = "inaccessible"; throw new AwraError("WEBSITE_INACCESSIBLE", `PDF returned HTTP ${r.status}`); }
+    const { extractText, getDocumentProxy } = await import("unpdf");
+    const pdf = await getDocumentProxy(new Uint8Array(r.body));
+    const { text } = await extractText(pdf, { mergePages: true });
+    const t = clean(String(text)).slice(0, MAX_TEXT);
+    if (t.length < 100) { doc.accessStatus = "unsupported"; throw new AwraError("UNSUPPORTED_CONTENT", "PDF has no extractable text (OCR not supported)"); }
+    doc.accessStatus = "accessible"; budget.pagesRetrieved++;
+    const s: ResearchSource = { id: sourceId(r.finalUrl), title: doc.title, url: r.finalUrl, canonicalUrl: normalizeUrl(r.finalUrl), domain: new URL(r.finalUrl).hostname.replace(/^www\./, ""),
+      type: "public_pdf", origin: "pdf_link", accessDate: new Date().toISOString(), text: t, excerpts: [], extractionMethod: "pdf_text",
+      extractionStatus: "ok", completeness: String(text).length > MAX_TEXT ? "partial_page" : "full_page", contentHash: hashText(t) };
+    void officialDomain; s.excerpts = collectEvidence(s);
+    return s;
+  } catch (e) {
+    if (isAwraError(e)) { if (doc.accessStatus === "unchecked") doc.accessStatus = e.code === "UNSUPPORTED_CONTENT" ? "unsupported" : "inaccessible"; throw e; }
+    doc.accessStatus = "unsupported";
+    throw new AwraError("EXTRACTION_FAILED", "PDF could not be parsed");
+  }
+}

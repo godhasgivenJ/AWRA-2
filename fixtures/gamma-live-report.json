@@ -1,0 +1,904 @@
+{
+  "schemaVersion": "awra.report.v1",
+  "exportedAt": "2026-12-03T13:58:03.814Z",
+  "doc": {
+    "report": {
+      "id": "rpt_420930e361da",
+      "title": "Gamma.app Product & Pricing Analysis",
+      "researchDate": "2026-12-03T13:57:08.583Z",
+      "websites": [
+        "https://gamma.app/"
+      ],
+      "mode": "product_pricing",
+      "modeLabel": "Product & Pricing Analysis",
+      "depth": "quick",
+      "citationStyle": "full",
+      "status": "complete",
+      "executiveSummary": {
+        "text": "Gamma.app is an AI‑powered presentation, document, and website creation platform that automates content generation, offers integrations, and provides multiple paid plans. The service markets a large user community, a free tier with limited AI credits, and tiered paid options (Plus, Pro, Ultra) with varying features such as branding removal, advanced analytics, and early‑access features. Pricing information varies across sources, with reported monthly costs ranging from $8 to $10 for the entry‑level paid plan and up to $90 for the highest tier. Limitations include export reliability, design constraints, and feature gating on lower plans. Target customers span individuals and teams seeking fast, AI‑enhanced workflow, while alternatives include other presentation tools with free‑trial options.",
+        "claimIds": [
+          "clm_1",
+          "clm_2",
+          "clm_3",
+          "clm_4",
+          "clm_5",
+          "clm_6"
+        ],
+        "cites": [
+          1,
+          2,
+          3,
+          4
+        ]
+      },
+      "keyFindings": [
+        {
+          "id": "kf_1",
+          "text": "Gamma positions itself as an AI‑first, workflow‑centric presentation solution with a large user base.",
+          "claimIds": [
+            "clm_1"
+          ],
+          "cites": [
+            1
+          ]
+        },
+        {
+          "id": "kf_2",
+          "text": "The platform offers a free plan (400 AI credits) and three paid tiers – Plus, Pro, and Ultra – with price points reported between $8 and $90 per month (annual billing).",
+          "claimIds": [
+            "clm_2",
+            "clm_3"
+          ],
+          "cites": [
+            2,
+            3
+          ]
+        },
+        {
+          "id": "kf_3",
+          "text": "Pricing reports conflict: one source lists the Plus plan at $8/month (annual) while another cites a $10 per user per month starting price.",
+          "claimIds": [
+            "clm_4"
+          ],
+          "cites": [
+            2,
+            3
+          ]
+        },
+        {
+          "id": "kf_4",
+          "text": "Key limitations include unreliable PowerPoint export, limited design control, and restricted analytics on lower tiers.",
+          "claimIds": [
+            "clm_5",
+            "clm_6"
+          ],
+          "cites": [
+            2,
+            4
+          ]
+        }
+      ],
+      "sections": [
+        {
+          "id": "sec_1_product-overview",
+          "heading": "Product overview",
+          "blocks": [
+            {
+              "type": "paragraph",
+              "text": "Gamma.app is an AI‑driven platform that automates the creation and editing of presentations, documents, websites, and social media posts. It markets a community of over 100 million users and emphasizes a fast, customizable workflow compared with traditional slide tools.",
+              "claimIds": [
+                "clm_1"
+              ],
+              "cites": [
+                1
+              ]
+            }
+          ]
+        },
+        {
+          "id": "sec_2_features-and-workflow",
+          "heading": "Features and workflow",
+          "blocks": [
+            {
+              "type": "bullets",
+              "items": [
+                {
+                  "text": "Automated layout, visuals, and polishing via Gamma API",
+                  "claimIds": [
+                    "clm_7"
+                  ],
+                  "cites": [
+                    5
+                  ]
+                },
+                {
+                  "text": "No‑code integrations with forms, CRMs, databases, and other tools",
+                  "claimIds": [
+                    "clm_8"
+                  ],
+                  "cites": [
+                    5
+                  ]
+                },
+                {
+                  "text": "Developer‑first API for embedding generation in any workflow",
+                  "claimIds": [
+                    "clm_9"
+                  ],
+                  "cites": [
+                    5
+                  ]
+                },
+                {
+                  "text": "Branding removal (Plus plan) and advanced analytics (Pro+ plans)",
+                  "claimIds": [
+                    "clm_10",
+                    "clm_11"
+                  ],
+                  "cites": [
+                    4,
+                    6
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "sec_3_pricing-and-plans",
+          "heading": "Pricing and plans",
+          "blocks": [
+            {
+              "type": "table",
+              "caption": "Gamma.app Pricing Tiers (as reported)",
+              "columns": [
+                "Plan",
+                "Price (annual)",
+                "Key Benefits"
+              ],
+              "rows": [
+                [
+                  "Free",
+                  "$0",
+                  "400 AI credits, PDF export (Gamma branded)"
+                ],
+                [
+                  "Plus",
+                  "$8/month",
+                  "Extra AI power, remove Gamma branding"
+                ],
+                [
+                  "Pro",
+                  "$15/month",
+                  "Advanced analytics, higher limits"
+                ],
+                [
+                  "Ultra",
+                  "$90/month",
+                  "Early access to new features"
+                ]
+              ],
+              "cellClaims": [
+                [
+                  [],
+                  [],
+                  []
+                ],
+                [
+                  [],
+                  [],
+                  []
+                ],
+                [
+                  [],
+                  [],
+                  []
+                ],
+                [
+                  [],
+                  [],
+                  []
+                ]
+              ],
+              "claimIds": [
+                "clm_2"
+              ],
+              "cites": [
+                2
+              ]
+            },
+            {
+              "type": "paragraph",
+              "text": "Another source indicates the entry‑level paid plan starts at $10 per user per month, with a free tier also available.",
+              "claimIds": [
+                "clm_3"
+              ],
+              "cites": [
+                3
+              ]
+            }
+          ]
+        },
+        {
+          "id": "sec_4_strengths",
+          "heading": "Strengths",
+          "blocks": [
+            {
+              "type": "bullets",
+              "items": [
+                {
+                  "text": "AI‑driven content generation reduces manual design time",
+                  "claimIds": [
+                    "clm_7"
+                  ],
+                  "cites": [
+                    5
+                  ]
+                },
+                {
+                  "text": "Seamless integrations enable automated workflows",
+                  "claimIds": [
+                    "clm_8"
+                  ],
+                  "cites": [
+                    5
+                  ]
+                },
+                {
+                  "text": "Large community and brand recognition",
+                  "claimIds": [
+                    "clm_1"
+                  ],
+                  "cites": [
+                    1
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "sec_5_limitations",
+          "heading": "Limitations",
+          "blocks": [
+            {
+              "type": "bullets",
+              "items": [
+                {
+                  "text": "PowerPoint export can be unreliable",
+                  "claimIds": [
+                    "clm_5"
+                  ],
+                  "cites": [
+                    2
+                  ]
+                },
+                {
+                  "text": "Design control is limited compared with traditional tools",
+                  "claimIds": [
+                    "clm_5"
+                  ],
+                  "cites": [
+                    2
+                  ]
+                },
+                {
+                  "text": "Analytics and engagement tracking are restricted to Pro plan or higher",
+                  "claimIds": [
+                    "clm_11"
+                  ],
+                  "cites": [
+                    4
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "sec_6_target-customers",
+          "heading": "Target customers",
+          "blocks": [
+            {
+              "type": "paragraph",
+              "text": "Individuals and small teams looking for rapid AI‑assisted presentation creation; larger teams or enterprises that require branding control, advanced analytics, and early feature access may opt for Plus, Pro, or Ultra plans.",
+              "claimIds": [
+                "clm_1",
+                "clm_2"
+              ],
+              "cites": [
+                1,
+                2
+              ]
+            }
+          ]
+        },
+        {
+          "id": "sec_7_alternatives",
+          "heading": "Alternatives",
+          "blocks": [
+            {
+              "type": "bullets",
+              "items": [
+                {
+                  "text": "Other AI presentation tools offering free trials or tiered pricing",
+                  "claimIds": [
+                    "clm_12"
+                  ],
+                  "cites": [
+                    2,
+                    7
+                  ]
+                },
+                {
+                  "text": "Traditional slide software (e.g., PowerPoint, Google Slides) for users needing reliable PPTX export",
+                  "claimIds": [
+                    "clm_5"
+                  ],
+                  "cites": [
+                    2
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "claims": [
+        {
+          "id": "clm_1",
+          "text": "Gamma.app markets itself as an AI‑first presentation and content creation platform with a community of over 100 million users.",
+          "sourceIds": [
+            "src_5961eb780e5d"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_5961eb780e5d",
+              "text": "Gamma, inside your product.: Automate creation and editing, then scale what your team makes."
+            },
+            {
+              "sourceId": "src_5961eb780e5d",
+              "text": "Join our community of 100+ million users: Gamma is our choice. You've created the perfect balance between customizability and fast workflow."
+            },
+            {
+              "sourceId": "src_5961eb780e5d",
+              "text": "Join our community of 100+ million users: This product rocks! I no longer use Google Slides — it just seems so prehistoric compared to Gamma!"
+            },
+            {
+              "sourceId": "src_5961eb780e5d",
+              "text": "Join our community of 100+ million users: Gamma has become an essential tool for all of my work. I can't imagine not using Gamma every time I have an important presentation."
+            }
+          ],
+          "status": "SOURCE_REPORTED",
+          "kind": "fact",
+          "limitations": [
+            "Stated by the organisation itself; not independently confirmed."
+          ]
+        },
+        {
+          "id": "clm_2",
+          "text": "Gamma.app offers a free tier and three paid tiers (Plus, Pro, Ultra) with reported annual pricing of $8, $15, and $90 per month respectively.",
+          "sourceIds": [
+            "src_bf86486bc289"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_bf86486bc289",
+              "text": "How much does Gamma cost? Free ($0), Plus ($8/month annual), Pro ($15/month annual), Ultra ($90/month annual). Monthly billing costs approximately 28% more. [...] | Feature | Gamma | Google Slides |"
+            }
+          ],
+          "status": "SOURCE_REPORTED",
+          "kind": "fact",
+          "limitations": [
+            "Based partly on a search-result snippet, not a full page read."
+          ]
+        },
+        {
+          "id": "clm_3",
+          "text": "One source states the entry‑level paid plan starts at $10 per user per month.",
+          "sourceIds": [
+            "src_408cb416f49a"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_408cb416f49a",
+              "text": "How does Gamma App compare to other alternatives?: Gamma App starts at $10 per user per month. Explore how its pricing and plan options compare with top alternatives below. [...] ## How much does Gamma App cost?"
+            },
+            {
+              "sourceId": "src_408cb416f49a",
+              "text": "How does Gamma App compare to other alternatives?: Gamma App has 3 different plans. The pricing starts at $10 per user per month with a free plan available."
+            }
+          ],
+          "status": "CONFLICTING",
+          "kind": "fact",
+          "limitations": [
+            "Based partly on a search-result snippet, not a full page read.",
+            "Sources disagree; see conflicting information."
+          ]
+        },
+        {
+          "id": "clm_4",
+          "text": "Pricing information for the entry‑level paid plan conflicts between $8/month (annual) and $10/month (per user).",
+          "sourceIds": [
+            "src_bf86486bc289",
+            "src_408cb416f49a"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_bf86486bc289",
+              "text": "How much does Gamma cost? Free ($0), Plus ($8/month annual), Pro ($15/month annual), Ultra ($90/month annual). Monthly billing costs approximately 28% more. [...] | Feature | Gamma | Google Slides |"
+            },
+            {
+              "sourceId": "src_408cb416f49a",
+              "text": "How does Gamma App compare to other alternatives?: Gamma App starts at $10 per user per month. Explore how its pricing and plan options compare with top alternatives below. [...] ## How much does Gamma App cost?"
+            }
+          ],
+          "status": "INFERENCE",
+          "kind": "inference",
+          "limitations": [
+            "Analytical interpretation derived from the cited evidence, not a stated fact."
+          ]
+        },
+        {
+          "id": "clm_5",
+          "text": "PowerPoint export is unreliable and design control is limited in Gamma.app.",
+          "sourceIds": [
+            "src_bf86486bc289"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_bf86486bc289",
+              "text": "The limitations are equally real: PowerPoint export is unreliable, design control is capped, and the free tier is more trial than freemium. If clean .pptx files are your output requirement, look elsewhere. If you share via links or PDF, Gamma is genuinely excellent. [...] Is Gamma app free? Yes — there is a free plan with 400 one-time AI credits (enough for 7–10 presentations). After those credits are used, you need a paid plan to continue using AI generation. The free plan also includes a \"Made"
+            }
+          ],
+          "status": "SOURCE_REPORTED",
+          "kind": "fact",
+          "limitations": [
+            "Based partly on a search-result snippet, not a full page read."
+          ]
+        },
+        {
+          "id": "clm_6",
+          "text": "Analytics and engagement tracking are limited to Pro plan or higher.",
+          "sourceIds": [
+            "src_e84f47518c99"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_e84f47518c99",
+              "text": "to these analytics capabilities is subject to specific plan limitations. Full, detailed analytics are a premium feature and are explicitly restricted to users subscribed to the Gamma 'Pro' plan or higher. Users on the Free or Plus plans have either no access or severely limited access to these engagement tracking tools. This tiered approach positions advanced analytics as a key value proposition for users upgrading to paid plans. There are also significant technical caveats and limitations to"
+            }
+          ],
+          "status": "SOURCE_REPORTED",
+          "kind": "fact",
+          "limitations": [
+            "Based partly on a search-result snippet, not a full page read."
+          ]
+        },
+        {
+          "id": "clm_7",
+          "text": "Gamma API automates layout, visuals, and polishing of content.",
+          "sourceIds": [
+            "src_c156319e8e1d"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_c156319e8e1d",
+              "text": "Automate content creation with Gamma API: Gamma API lets you autogenerate presentations, documents, websites and social media posts inside any workflow."
+            },
+            {
+              "sourceId": "src_c156319e8e1d",
+              "text": "How it works: Gamma handles layout, visuals, and polish like magic."
+            }
+          ],
+          "status": "SOURCE_REPORTED",
+          "kind": "fact",
+          "limitations": [
+            "Stated by the organisation itself; not independently confirmed."
+          ]
+        },
+        {
+          "id": "clm_8",
+          "text": "Gamma provides no‑code integrations with various tools such as forms, CRMs, and databases.",
+          "sourceIds": [
+            "src_c156319e8e1d"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_c156319e8e1d",
+              "text": "Seamless integrations: Connect Gamma to your favorite tools. Trigger workflows from forms, CRMs, databases, and more. No code required."
+            }
+          ],
+          "status": "SOURCE_REPORTED",
+          "kind": "fact",
+          "limitations": [
+            "Stated by the organisation itself; not independently confirmed."
+          ]
+        },
+        {
+          "id": "clm_9",
+          "text": "Gamma offers a developer‑first API for embedding generation into workflows.",
+          "sourceIds": [
+            "src_c156319e8e1d"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_c156319e8e1d",
+              "text": "Automate content creation with Gamma API: Gamma API lets you autogenerate presentations, documents, websites and social media posts inside any workflow."
+            }
+          ],
+          "status": "SOURCE_REPORTED",
+          "kind": "fact",
+          "limitations": [
+            "Stated by the organisation itself; not independently confirmed."
+          ]
+        },
+        {
+          "id": "clm_10",
+          "text": "Plus plan includes branding removal.",
+          "sourceIds": [
+            "src_ad906a68b5b7"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_ad906a68b5b7",
+              "text": "Plus: For extra AI power and removing Gamma branding"
+            },
+            {
+              "sourceId": "src_ad906a68b5b7",
+              "text": "Plus: Remove Gamma branding"
+            }
+          ],
+          "status": "SOURCE_REPORTED",
+          "kind": "fact",
+          "limitations": [
+            "Stated by the organisation itself; not independently confirmed."
+          ]
+        },
+        {
+          "id": "clm_11",
+          "text": "Advanced analytics are available only on Pro plan or higher.",
+          "sourceIds": [
+            "src_e84f47518c99"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_e84f47518c99",
+              "text": "to these analytics capabilities is subject to specific plan limitations. Full, detailed analytics are a premium feature and are explicitly restricted to users subscribed to the Gamma 'Pro' plan or higher. Users on the Free or Plus plans have either no access or severely limited access to these engagement tracking tools. This tiered approach positions advanced analytics as a key value proposition for users upgrading to paid plans. There are also significant technical caveats and limitations to"
+            }
+          ],
+          "status": "SOURCE_REPORTED",
+          "kind": "fact",
+          "limitations": [
+            "Based partly on a search-result snippet, not a full page read."
+          ]
+        },
+        {
+          "id": "clm_12",
+          "text": "Alternatives include other AI presentation tools with free‑start or trial access and traditional slide software for reliable PPTX export.",
+          "sourceIds": [
+            "src_0e8074b7d7ac",
+            "src_bf86486bc289"
+          ],
+          "excerpts": [
+            {
+              "sourceId": "src_0e8074b7d7ac",
+              "text": "What alternatives should I compare? [...] | Option | Pricing signal | Best fit |: | Evaluation | Free-start or trial access may be available | Testing the core workflow with real material |"
+            },
+            {
+              "sourceId": "src_0e8074b7d7ac",
+              "text": "What alternatives should I compare? [...] | Option | Pricing signal | Best fit |: | Team / professional | Confirm current plan limits with the vendor | Users who need higher limits, collaboration, exports, or commercial usage |"
+            },
+            {
+              "sourceId": "src_0e8074b7d7ac",
+              "text": "What alternatives should I compare? [...] | Option | Pricing signal | Best fit |: | Enterprise | Contact sales where applicable | Organizations needing procurement, security review, admin controls, SSO, or custom support | [...] Gamma App has a free-start signal in the captured public material, but limits and paid-plan boundaries should be confirmed on the official site."
+            },
+            {
+              "sourceId": "src_bf86486bc289",
+              "text": "The limitations are equally real: PowerPoint export is unreliable, design control is capped, and the free tier is more trial than freemium. If clean .pptx files are your output requirement, look elsewhere. If you share via links or PDF, Gamma is genuinely excellent. [...] Is Gamma app free? Yes — there is a free plan with 400 one-time AI credits (enough for 7–10 presentations). After those credits are used, you need a paid plan to continue using AI generation. The free plan also includes a \"Made"
+            }
+          ],
+          "status": "INFERENCE",
+          "kind": "inference",
+          "limitations": [
+            "Analytical interpretation derived from the cited evidence, not a stated fact."
+          ]
+        }
+      ],
+      "citations": [
+        {
+          "n": 1,
+          "sourceId": "src_5961eb780e5d"
+        },
+        {
+          "n": 2,
+          "sourceId": "src_bf86486bc289"
+        },
+        {
+          "n": 3,
+          "sourceId": "src_408cb416f49a"
+        },
+        {
+          "n": 4,
+          "sourceId": "src_e84f47518c99"
+        },
+        {
+          "n": 5,
+          "sourceId": "src_c156319e8e1d"
+        },
+        {
+          "n": 6,
+          "sourceId": "src_ad906a68b5b7"
+        },
+        {
+          "n": 7,
+          "sourceId": "src_0e8074b7d7ac"
+        },
+        {
+          "n": 8,
+          "sourceId": "src_f32e6cd9593f"
+        }
+      ],
+      "sources": [
+        {
+          "id": "src_5961eb780e5d",
+          "n": 1,
+          "cited": true,
+          "title": "Gamma | Best AI Presentation Maker & Website Builder",
+          "url": "https://gamma.app/",
+          "canonicalUrl": "https://gamma.app/",
+          "domain": "gamma.app",
+          "type": "official_website",
+          "statementClass": "official",
+          "origin": "user_provided",
+          "accessDate": "2026-12-03T13:57:00.309Z",
+          "completeness": "full_page",
+          "extractionMethod": "fetch_cheerio",
+          "excerpts": [
+            "Gamma, inside your product.: Automate creation and editing, then scale what your team makes.",
+            "Join our community of 100+ million users: Gamma is our choice. You've created the perfect balance between customizability and fast workflow.",
+            "Join our community of 100+ million users: This product rocks! I no longer use Google Slides — it just seems so prehistoric compared to Gamma!",
+            "Join our community of 100+ million users: Gamma has become an essential tool for all of my work. I can't imagine not using Gamma every time I have an important presentation."
+          ]
+        },
+        {
+          "id": "src_bf86486bc289",
+          "n": 2,
+          "cited": true,
+          "title": "Gamma App Review 2026: Pricing, Features, and Is It Worth It? | Startup Launch Page",
+          "url": "https://www.startuplaunchpage.com/blog/gamma-app-review-2026",
+          "canonicalUrl": "https://startuplaunchpage.com/blog/gamma-app-review-2026",
+          "domain": "startuplaunchpage.com",
+          "type": "other_public",
+          "statementClass": "search_snippet",
+          "origin": "web_search",
+          "accessDate": "2026-12-03T13:57:04.470Z",
+          "completeness": "search_snippet_only",
+          "extractionMethod": "search_snippet",
+          "excerpts": [
+            "How much does Gamma cost? Free ($0), Plus ($8/month annual), Pro ($15/month annual), Ultra ($90/month annual). Monthly billing costs approximately 28% more. [...] | Feature | Gamma | Google Slides |",
+            "The limitations are equally real: PowerPoint export is unreliable, design control is capped, and the free tier is more trial than freemium. If clean .pptx files are your output requirement, look elsewhere. If you share via links or PDF, Gamma is genuinely excellent. [...] Is Gamma app free? Yes — there is a free plan with 400 one-time AI credits (enough for 7–10 presentations). After those credits are used, you need a paid plan to continue using AI generation. The free plan also includes a \"Made",
+            "| Cost | Free (limited) / $8–$90 | Free |"
+          ]
+        },
+        {
+          "id": "src_408cb416f49a",
+          "n": 3,
+          "cited": true,
+          "title": "Gamma App Pricing 2026 | Capterra",
+          "url": "https://www.capterra.com/p/10015023/Gamma/pricing",
+          "canonicalUrl": "https://capterra.com/p/10015023/Gamma/pricing",
+          "domain": "capterra.com",
+          "type": "independent_review",
+          "statementClass": "search_snippet",
+          "origin": "web_search",
+          "accessDate": "2026-12-03T13:57:04.470Z",
+          "completeness": "search_snippet_only",
+          "extractionMethod": "search_snippet",
+          "excerpts": [
+            "How does Gamma App compare to other alternatives?: Gamma App starts at $10 per user per month. Explore how its pricing and plan options compare with top alternatives below. [...] ## How much does Gamma App cost?",
+            "How does Gamma App compare to other alternatives?: Gamma App has 3 different plans. The pricing starts at $10 per user per month with a free plan available.",
+            "Remove \"Made with Gamma\" badge",
+            "Free: PDF export (Gamma branded)"
+          ]
+        },
+        {
+          "id": "src_e84f47518c99",
+          "n": 4,
+          "cited": true,
+          "title": "Does Gamma include analytics and engagement tracking features for shared presentations?",
+          "url": "https://answers.org/gamma/does-gamma-include-analytics-and-engagement-tracking-features-for-shared-presentations",
+          "canonicalUrl": "https://answers.org/gamma/does-gamma-include-analytics-and-engagement-tracking-features-for-shared-presentations",
+          "domain": "answers.org",
+          "type": "other_public",
+          "statementClass": "search_snippet",
+          "origin": "web_search",
+          "accessDate": "2026-12-03T13:57:04.470Z",
+          "completeness": "search_snippet_only",
+          "extractionMethod": "search_snippet",
+          "excerpts": [
+            "to these analytics capabilities is subject to specific plan limitations. Full, detailed analytics are a premium feature and are explicitly restricted to users subscribed to the Gamma 'Pro' plan or higher. Users on the Free or Plus plans have either no access or severely limited access to these engagement tracking tools. This tiered approach positions advanced analytics as a key value proposition for users upgrading to paid plans. There are also significant technical caveats and limitations to"
+          ]
+        },
+        {
+          "id": "src_c156319e8e1d",
+          "n": 5,
+          "cited": true,
+          "title": "AI Content Generation API for Presentations & Docs | Gamma.app",
+          "url": "https://gamma.app/products/api",
+          "canonicalUrl": "https://gamma.app/products/api",
+          "domain": "gamma.app",
+          "type": "official_documentation",
+          "statementClass": "official",
+          "origin": "site_discovery",
+          "accessDate": "2026-12-03T13:57:02.028Z",
+          "completeness": "full_page",
+          "extractionMethod": "fetch_cheerio",
+          "excerpts": [
+            "Automate content creation with Gamma API: Gamma API lets you autogenerate presentations, documents, websites and social media posts inside any workflow.",
+            "How it works: Gamma handles layout, visuals, and polish like magic.",
+            "Seamless integrations: Connect Gamma to your favorite tools. Trigger workflows from forms, CRMs, databases, and more. No code required.",
+            "Developer-first flexibility: Gamma’s API offering is transformational, elevating our platform’s presentation power and user experience to new heights. The integration is seamless and exceeds expectations. The new capabilities have sparked enthusiasm among potential clients, promising increased adoption, and added value for existing users which has increased engagement. With Gamma’s robust features, we’re years ahead!"
+          ]
+        },
+        {
+          "id": "src_ad906a68b5b7",
+          "n": 6,
+          "cited": true,
+          "title": "Plans and pricing | Gamma",
+          "url": "https://gamma.app/pricing",
+          "canonicalUrl": "https://gamma.app/pricing",
+          "domain": "gamma.app",
+          "type": "official_website",
+          "statementClass": "official",
+          "origin": "site_discovery",
+          "accessDate": "2026-12-03T13:57:01.482Z",
+          "completeness": "full_page",
+          "extractionMethod": "fetch_cheerio",
+          "excerpts": [
+            "Plus: For extra AI power and removing Gamma branding",
+            "Plus: Remove Gamma branding",
+            "Free: For simple projects and getting to know Gamma",
+            "Ultra: Early access to new features"
+          ]
+        },
+        {
+          "id": "src_0e8074b7d7ac",
+          "n": 7,
+          "cited": true,
+          "title": "Gamma App Review: Features, Pricing, Best For",
+          "url": "https://www.toolworthy.ai/tool/gamma-app",
+          "canonicalUrl": "https://toolworthy.ai/tool/gamma-app",
+          "domain": "toolworthy.ai",
+          "type": "other_public",
+          "statementClass": "search_snippet",
+          "origin": "web_search",
+          "accessDate": "2026-12-03T13:57:04.470Z",
+          "completeness": "search_snippet_only",
+          "extractionMethod": "search_snippet",
+          "excerpts": [
+            "What alternatives should I compare? [...] | Option | Pricing signal | Best fit |: | Evaluation | Free-start or trial access may be available | Testing the core workflow with real material |",
+            "What alternatives should I compare? [...] | Option | Pricing signal | Best fit |: | Team / professional | Confirm current plan limits with the vendor | Users who need higher limits, collaboration, exports, or commercial usage |",
+            "What alternatives should I compare? [...] | Option | Pricing signal | Best fit |: | Enterprise | Contact sales where applicable | Organizations needing procurement, security review, admin controls, SSO, or custom support | [...] Gamma App has a free-start signal in the captured public material, but limits and paid-plan boundaries should be confirmed on the official site.",
+            "What are the main limitations of Gamma App?: The main limitations are pricing uncertainty, possible feature gates, output quality variance, and the need for human review before important work is published or delivered."
+          ]
+        },
+        {
+          "id": "src_f32e6cd9593f",
+          "n": 8,
+          "cited": false,
+          "title": "Gamma App Guide: Features, Pricing & AI Presentation Tool",
+          "url": "https://dxbapps.com/blog/gamma-app",
+          "canonicalUrl": "https://dxbapps.com/blog/gamma-app",
+          "domain": "dxbapps.com",
+          "type": "other_public",
+          "statementClass": "search_snippet",
+          "origin": "web_search",
+          "accessDate": "2026-12-03T13:57:04.470Z",
+          "completeness": "search_snippet_only",
+          "extractionMethod": "search_snippet",
+          "excerpts": [
+            "Limitations [...] Introduction: Key Features of Gamma App",
+            "Limitations [...] Introduction: + Collaboration Features",
+            "Limitations [...] Introduction: Benefits of Using Gamma App",
+            "Limitations [...] Introduction: + Time-Saving Features"
+          ]
+        }
+      ],
+      "conflicts": [
+        {
+          "id": "x1",
+          "kind": "semantic",
+          "topic": "Pricing entry level",
+          "note": "Reported entry‑level paid plan price differs across sources",
+          "values": [
+            {
+              "value": "$8/month (annual billing)",
+              "sourceId": "src_bf86486bc289",
+              "accessDate": "2026-12-03T13:57:04.470Z",
+              "excerpt": "How much does Gamma cost? Free ($0), Plus ($8/month annual), Pro ($15/month annual), Ultra ($90/month annual). Monthly billing costs approximately 28% more. [...] | Feature | Gamma | Google Slides |"
+            },
+            {
+              "value": "$10 per user per month",
+              "sourceId": "src_408cb416f49a",
+              "accessDate": "2026-12-03T13:57:04.470Z",
+              "excerpt": "How does Gamma App compare to other alternatives?: Gamma App starts at $10 per user per month. Explore how its pricing and plan options compare with top alternatives below. [...] ## How much does Gamma App cost?"
+            }
+          ]
+        }
+      ],
+      "missingInformation": [
+        "Exact feature matrix per plan (e.g., storage limits, collaboration caps)",
+        "Official confirmation of pricing tiers on Gamma.app website"
+      ],
+      "limitations": [
+        "5 source(s) are search-result snippets only and were not read in full.",
+        "12 AI evidence reference(s) did not match collected evidence and were discarded.",
+        "Official statements are the organisation's own claims. Evidence statuses are rule-based and are not confidence scores.",
+        "Citations map to retrieved excerpts; interpretations are labelled as inference."
+      ],
+      "methodology": [
+        "Mode: Product & Pricing Analysis; depth: quick. Budgets: 3/3 pages, 1/1 searches, 1/2 AI attempts.",
+        "3 page/document sources read; 5 snippet-only sources; 28 evidence passages selected deterministically before analysis.",
+        "Pages discovered by deterministic URL/anchor scoring (robots.txt respected); no AI used to rank links.",
+        "One analysis call produced the structured draft; claim IDs, citation numbers, statuses and URLs were assigned and verified programmatically."
+      ],
+      "usage": {
+        "limits": {
+          "page": 3,
+          "search": 1,
+          "ai": 2,
+          "firecrawl": 1,
+          "externalExtract": 1,
+          "pdf": 1
+        },
+        "used": {
+          "page": 3,
+          "search": 1,
+          "ai": 1,
+          "firecrawl": 0,
+          "externalExtract": 0,
+          "pdf": 0
+        },
+        "pagesRetrieved": 3,
+        "estInputTokens": 2638,
+        "reportedTokens": 4400,
+        "aiAttempts": [
+          {
+            "provider": "groq",
+            "ok": true
+          }
+        ]
+      },
+      "warnings": []
+    },
+    "hidden": [],
+    "excluded": []
+  },
+  "style": {
+    "template": "professional",
+    "accent": "#1d4ed8",
+    "font": "sans",
+    "size": "md",
+    "showSummary": true,
+    "showToc": true,
+    "showSources": true,
+    "citation": "full"
+  },
+  "exportOptions": {
+    "format": "json",
+    "template": "professional",
+    "accent": "#1d4ed8",
+    "includeSummary": true,
+    "includeToc": true,
+    "includeMethodology": true,
+    "includeSources": true,
+    "includeExcerpts": false,
+    "includePageNumbers": true,
+    "includeBranding": true,
+    "orgName": "",
+    "logoDataUrl": "",
+    "customTitle": ""
+  },
+  "chat": []
+}
