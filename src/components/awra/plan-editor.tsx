@@ -1,8 +1,9 @@
 "use client";
-import { useState } from "react";
-import { ArrowRight, ChevronDown, ChevronRight, Layers, ListChecks, Plus, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ArrowRight, ChevronDown, ChevronRight, Layers, ListChecks, Plus, RefreshCw, Search, SlidersHorizontal, Sparkles, UserCheck, X } from "lucide-react";
+import { loadResearchDraft, saveResearchDraft } from "@/lib/awra/draft";
 import { buildPlan, questionsFor } from "@/lib/awra/modes";
-import type { Plan, RequestInput } from "@/lib/awra/schema";
+import type { ModeId, Plan, RequestInput } from "@/lib/awra/schema";
 import { Reveal } from "./reveal";
 
 function PlanGroup({
@@ -158,16 +159,40 @@ export function PlanEditor({
   setPlan,
   mock,
   onStart,
+  onSwitchMode,
 }: {
   base: RequestInput;
   plan: Plan;
   setPlan: (p: Plan) => void;
   mock: boolean;
   onStart: (answers: Record<string, string>) => void;
+  onSwitchMode?: (modeId: ModeId) => void;
 }) {
-  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [answers, setAnswers] = useState<Record<string, string>>(() => {
+    if (mock) return {};
+    const draft = loadResearchDraft();
+    return draft?.url === base.url ? draft.answers : {};
+  });
   const [qOpen, setQOpen] = useState(false);
   const b = plan.budget;
+  const hasPlatformTarget = Boolean(plan.targetEntities?.some((t) => t.isPlatformHosted || t.ambiguous));
+
+  // Persist edited plan fields & questionnaire answers back to the local research draft (debounced)
+  useEffect(() => {
+    if (mock) return;
+    const timer = setTimeout(() => {
+      saveResearchDraft({
+        answers,
+        audience: answers.audience ?? "",
+        targetSubject: plan.targetSubject,
+        editedObjective: plan.objective,
+        editedTopics: plan.topics,
+        editedSections: plan.sections,
+        editedSearchQueries: plan.searchQueries,
+      });
+    }, 260);
+    return () => clearTimeout(timer);
+  }, [mock, answers, plan.targetSubject, plan.objective, plan.topics, plan.sections, plan.searchQueries]);
 
   return (
     <div className="mt-8 space-y-5">
@@ -182,6 +207,60 @@ export function PlanEditor({
             : `Live research mode: executes within strict per-report caps (${b.pages} pages, ${b.searches} searches, ${b.aiAttempts} AI attempts${plan.options.pdf ? `, up to ${b.pdfs} PDFs` : ""}).`}
         </div>
       </Reveal>
+
+      {plan.suggestedMode && onSwitchMode && (
+        <Reveal>
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-aw-accent/45 bg-aw-surface/92 px-5 py-3.5 text-[14px] backdrop-blur-md">
+            <p className="flex items-center gap-2.5 text-aw-fg">
+              <Sparkles size={17} className="shrink-0 text-aw-accent" />
+              <span>{plan.suggestedMode.reason}</span>
+            </p>
+            <button
+              type="button"
+              onClick={() => onSwitchMode(plan.suggestedMode!.id)}
+              className="h-9 shrink-0 rounded-md border border-aw-accent/60 bg-aw-bg px-3.5 text-[14px] font-medium text-aw-fg hover:bg-aw-elevated"
+            >
+              Switch to {plan.suggestedMode.label}
+            </button>
+          </div>
+        </Reveal>
+      )}
+
+      {hasPlatformTarget && (
+        <Reveal>
+          <div className="rounded-xl border bg-aw-surface/90 p-5 backdrop-blur-md">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="plan-subject" className="flex items-center gap-2 text-[14px] font-medium text-aw-fg">
+                <UserCheck size={17} className="text-aw-accent" />
+                <span>Confirmed Research Subject</span>
+              </label>
+              <span className="font-aw-mono text-[12px] text-aw-muted">
+                {plan.targetEntities?.map((t) => `${t.name}${t.hostPlatform ? ` on ${t.hostPlatform}` : ""}`).join(" · ")}
+              </span>
+            </div>
+            <p className="mt-1 text-[13px] text-aw-muted">
+              AWRA detected a platform-hosted profile, repository, or article. Confirm or refine the subject below so research stays focused on the subject—not the hosting platform.
+            </p>
+            <div className="mt-2.5 flex gap-2">
+              <input
+                id="plan-subject"
+                value={plan.targetSubject ?? ""}
+                onChange={(e) => setPlan({ ...plan, targetSubject: e.target.value })}
+                placeholder="e.g. Jonathan Rony (godhasgivenJ)"
+                className="h-10 min-w-0 flex-1 rounded-md border bg-aw-bg px-3.5 text-[15px] text-aw-fg outline-none focus:border-aw-muted"
+              />
+              <button
+                type="button"
+                onClick={() => setPlan(buildPlan({ ...base, answers, targetSubject: plan.targetSubject }))}
+                className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border bg-aw-bg px-3.5 text-[14px] font-medium text-aw-fg hover:bg-aw-elevated"
+              >
+                <RefreshCw size={15} />
+                <span>Update Queries</span>
+              </button>
+            </div>
+          </div>
+        </Reveal>
+      )}
 
       <Reveal>
         <div className="rounded-xl border bg-aw-surface/90 p-5 backdrop-blur-md">

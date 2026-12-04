@@ -10,10 +10,11 @@ type Fetch = typeof fetch;
 export type Link = { url: string; text: string };
 export type PriceHint = { amount: string; context: string };
 export type ExtractedPage = {
-  url: string; canonicalUrl: string; title: string; description?: string; meta: Record<string, string>;
+  url: string; canonicalUrl: string; title: string; h1?: string; description?: string; meta: Record<string, string>;
   text: string; headings: { level: number; text: string }[]; paragraphs: string[]; lists: string[];
   tables: string[][][]; internalLinks: Link[]; externalLinks: Link[]; documentLinks: Link[];
-  pricing: PriceHint[]; techHints: string[]; entityOrg?: string; entityName?: string; publishedDate?: string; modifiedDate?: string;
+  pricing: PriceHint[]; techHints: string[]; entityOrg?: string; entityName?: string; profileName?: string; profileBio?: string;
+  publishedDate?: string; modifiedDate?: string;
   method: ExtractionMethod; fetchedAt: string; truncated: boolean;
 };
 
@@ -64,10 +65,23 @@ export function extractHtml(html: string, pageUrl: string, method: ExtractionMet
     return undefined;
   };
   const orgLd = jsonld.find((x) => /organization|corporation/i.test(String(x?.["@type"] ?? "")));
+  const personLd = jsonld.find((x) => /person|profilepage/i.test(String(x?.["@type"] ?? "")));
   const entityOrg = (typeof orgLd?.name === "string" ? clean(orgLd.name).slice(0, 80) : undefined) ?? ldNestedName("publisher") ?? ldNestedName("author") ?? meta["application-name"];
   const entityName = meta["og:site_name"] ?? (typeof jsonld.find((x) => /website|softwareapplication|product/i.test(String(x?.["@type"] ?? "")))?.name === "string"
     ? clean(String(jsonld.find((x) => /website|softwareapplication|product/i.test(String(x?.["@type"] ?? "")))!.name)).slice(0, 80)
     : undefined);
+  const rawH1 = clean($("h1").first().text()).slice(0, 200) || undefined;
+  const ghFullName = clean($(".vcard-fullname, [itemprop=name]").first().text()).slice(0, 100);
+  const personNameLd = typeof personLd?.name === "string"
+    ? clean(personLd.name).slice(0, 100)
+    : personLd?.mainEntity && typeof personLd.mainEntity === "object" && typeof (personLd.mainEntity as { name?: unknown }).name === "string"
+      ? clean((personLd.mainEntity as { name: string }).name).slice(0, 100)
+      : undefined;
+  const profileName = (ghFullName || personNameLd || meta["profile:username"] || undefined);
+  const profileBio =
+    clean($(".user-profile-bio, [data-bio-text], .p-note").first().text()).slice(0, 260) ||
+    (typeof personLd?.description === "string" ? clean(personLd.description).slice(0, 260) : undefined) ||
+    undefined;
   const validDate = (d?: string) => (d && !Number.isNaN(Date.parse(d)) ? d : undefined);
   const publishedDate = validDate(meta["article:published_time"] ?? ld("datePublished") ?? $("time[datetime]").first().attr("datetime"));
   const modifiedDate = validDate(meta["article:modified_time"] ?? meta["og:updated_time"] ?? ld("dateModified"));
@@ -117,9 +131,9 @@ export function extractHtml(html: string, pageUrl: string, method: ExtractionMet
       pseen.add(k); pricing.push({ amount: m[0].trim(), context: l.slice(0, 200) });
     }
   }
-  return { url: pageUrl, canonicalUrl, title, description: meta["description"] ?? meta["og:description"], meta, text, headings, paragraphs: paragraphs.slice(0, 200),
+  return { url: pageUrl, canonicalUrl, title, h1: rawH1, description: meta["description"] ?? meta["og:description"], meta, text, headings, paragraphs: paragraphs.slice(0, 200),
     lists: lists.slice(0, 200), tables, internalLinks: [...internal.values()], externalLinks: [...external.values()].slice(0, 100),
-    documentLinks: [...docs.values()], pricing, techHints: techHintsOf(rawHtmlHead, meta["generator"]), entityOrg, entityName, publishedDate, modifiedDate, method, fetchedAt: new Date().toISOString(), truncated };
+    documentLinks: [...docs.values()], pricing, techHints: techHintsOf(rawHtmlHead, meta["generator"]), entityOrg, entityName, profileName, profileBio, publishedDate, modifiedDate, method, fetchedAt: new Date().toISOString(), truncated };
 }
 
 function markdownToPage(md: string, url: string, title: string | undefined, method: ExtractionMethod): ExtractedPage {
@@ -154,17 +168,36 @@ function markdownToPage(md: string, url: string, title: string | undefined, meth
     documentLinks: [...docs.values()], pricing, techHints: [], method, fetchedAt: new Date().toISOString(), truncated: md.length > MAX_TEXT };
 }
 
-async function jina(url: string, f: Fetch, signal: AbortSignal): Promise<ExtractedPage> {
-  const res = await f("https://r.jina.ai/" + url, { signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
-    headers: { accept: "text/plain", ...(env.jinaKey() ? { authorization: `Bearer ${env.jinaKey()}` } : {}) } });
+async function jina(url: string, f: Fetch, signal: AbortSignal, timeoutMs: number): Promise<ExtractedPage> {
+  const t = AbortSignal.timeout(timeoutMs);
+  let res: Response;
+  try {
+    res = await f("https://r.jina.ai/" + url, {
+      signal: AbortSignal.any([signal, t]),
+      headers: { accept: "text/plain", ...(env.jinaKey() ? { authorization: `Bearer ${env.jinaKey()}` } : {}) },
+    });
+  } catch {
+    if (signal.aborted) throw new AwraError("CANCELLED", "Research cancelled");
+    throw new AwraError(t.aborted ? "TIMEOUT" : "EXTRACTION_FAILED", t.aborted ? "Jina Reader timed out" : "Jina Reader request failed", { provider: "jina" });
+  }
   if (!res.ok) throw new AwraError(res.status === 429 ? "RATE_LIMITED" : "EXTRACTION_FAILED", `Jina Reader failed (${res.status})`, { provider: "jina" });
   return markdownToPage((await res.text()).slice(0, 200_000), url, undefined, "jina_reader");
 }
 
-async function firecrawl(url: string, f: Fetch, signal: AbortSignal): Promise<ExtractedPage> {
-  const res = await f("https://api.firecrawl.dev/v2/scrape", { method: "POST", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-    headers: { "content-type": "application/json", authorization: `Bearer ${env.firecrawlKey()}` },
-    body: JSON.stringify({ url, formats: ["markdown"], onlyMainContent: true }) });
+async function firecrawl(url: string, f: Fetch, signal: AbortSignal, timeoutMs: number): Promise<ExtractedPage> {
+  const t = AbortSignal.timeout(timeoutMs);
+  let res: Response;
+  try {
+    res = await f("https://api.firecrawl.dev/v2/scrape", {
+      method: "POST",
+      signal: AbortSignal.any([signal, t]),
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.firecrawlKey()}` },
+      body: JSON.stringify({ url, formats: ["markdown"], onlyMainContent: true }),
+    });
+  } catch {
+    if (signal.aborted) throw new AwraError("CANCELLED", "Research cancelled");
+    throw new AwraError(t.aborted ? "TIMEOUT" : "EXTRACTION_FAILED", t.aborted ? "Firecrawl timed out" : "Firecrawl request failed", { provider: "firecrawl" });
+  }
   if (!res.ok) throw new AwraError(res.status === 429 ? "RATE_LIMITED" : res.status === 402 ? "QUOTA_EXHAUSTED" : "EXTRACTION_FAILED", `Firecrawl failed (${res.status})`, { provider: "firecrawl" });
   const j = await res.json();
   const md = j?.data?.markdown; if (typeof md !== "string" || !md) throw new AwraError("EXTRACTION_FAILED", "Firecrawl returned no content", { provider: "firecrawl" });
@@ -173,7 +206,7 @@ async function firecrawl(url: string, f: Fetch, signal: AbortSignal): Promise<Ex
 
 const NO_FALLBACK = new Set([401, 402, 403, 407, 451]);
 
-/** Fetch+Cheerio → Jina → Firecrawl. External providers are used only after local failure/thin content, never to bypass access controls. */
+/** Fetch+Cheerio (10s) → Jina Reader (12s) → Firecrawl (18s), each independently bounded so one slow site never cancels sibling tasks. */
 export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchImpl?: Fetch; allowExternal?: boolean } = {}): Promise<ExtractedPage> {
   const f = opts.fetchImpl ?? fetch;
   const url = parsePublicUrl(rawUrl).toString();
@@ -184,7 +217,8 @@ export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchI
 
   let local: ExtractedPage | undefined; let blocked = false; let failure: AwraError | undefined;
   try {
-    const r = await safeFetch(url, { signal: budget.signal });
+    const fetchTimeoutMs = budget.boundedTimeout(10_000, { phase: "collection", minMs: 3_500 });
+    const r = await safeFetch(url, { signal: budget.signal, timeoutMs: fetchTimeoutMs });
     if (r.status >= 400) {
       blocked = NO_FALLBACK.has(r.status);
       throw new AwraError("WEBSITE_INACCESSIBLE", `Website returned HTTP ${r.status}`, { status: r.status });
@@ -201,12 +235,29 @@ export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchI
   if (local && !thin) return cacheSet(key, local, budget);
   if (blocked || opts.allowExternal === false) { if (local) return cacheSet(key, local, budget); throw failure!; }
 
+  // Only invoke external extraction providers if collection time budget still has headroom
+  if (budget.remainingCollectionMs() < 4_000) {
+    if (local) return cacheSet(key, local, budget);
+    throw failure ?? new AwraError("TIMEOUT", "Collection time window reached before external extraction");
+  }
+
   await assertPublicUrl(url); // validate for all external providers too
   const tryExt: [string, () => Promise<ExtractedPage>][] = [];
-  if (!caches.availability.get("jina")) tryExt.push(["jina", () => { budget.consume("externalExtract"); return jina(url, f, budget.signal); }]);
-  if (env.firecrawlKey() && !caches.availability.get("firecrawl")) tryExt.push(["firecrawl", async () => { budget.consume("externalExtract"); budget.consume("firecrawl"); return firecrawl(url, f, budget.signal); }]);
+  if (!caches.availability.get("jina")) {
+    tryExt.push(["jina", () => {
+      budget.consume("externalExtract");
+      return jina(url, f, budget.signal, budget.boundedTimeout(12_000, { phase: "collection", minMs: 4_000 }));
+    }]);
+  }
+  if (env.firecrawlKey() && !caches.availability.get("firecrawl")) {
+    tryExt.push(["firecrawl", async () => {
+      budget.consume("externalExtract");
+      budget.consume("firecrawl");
+      return firecrawl(url, f, budget.signal, budget.boundedTimeout(18_000, { phase: "collection", minMs: 5_000 }));
+    }]);
+  }
   for (const [name, run] of tryExt) {
-    if (!budget.canUse("externalExtract")) break;
+    if (!budget.canUse("externalExtract") || budget.remainingCollectionMs() < 3_500) break;
     try {
       const p = await run();
       if (p.text.length >= (local?.text.length ?? 0)) {
@@ -214,6 +265,9 @@ export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchI
         local = local ? {
           ...p,
           title: p.title || local.title,
+          h1: p.h1 || local.h1,
+          profileName: p.profileName || local.profileName,
+          profileBio: p.profileBio || local.profileBio,
           internalLinks: p.internalLinks.length ? p.internalLinks : local.internalLinks,
           externalLinks: p.externalLinks.length ? p.externalLinks : local.externalLinks,
           documentLinks: p.documentLinks.length ? p.documentLinks : local.documentLinks,
@@ -224,8 +278,8 @@ export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchI
       }
     } catch (e) {
       if (isAwraError(e) && (e.code === "CANCELLED" || e.code === "BUDGET_EXHAUSTED")) { if (local) break; throw e; }
-      caches.availability.set(name, { reason: "failed" }, 120_000);
-      budget.warnings.push(`${name} extraction failed for ${new URL(url).hostname}`);
+      caches.availability.set(name, { reason: isAwraError(e) ? e.code : "failed" }, 120_000);
+      budget.warnings.push(`${name} extraction failed for ${new URL(url).hostname} (${isAwraError(e) ? e.code : "error"})`);
     }
   }
   if (!local) throw failure ?? new AwraError("EXTRACTION_FAILED", "Could not extract page content");

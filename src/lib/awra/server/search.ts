@@ -1,4 +1,5 @@
 import { resolveEntityInfo } from "../modes.ts";
+import type { TargetEntity } from "../schema.ts";
 import { Budget } from "./budget.ts";
 import { caches } from "./cache.ts";
 import { env } from "./env.ts";
@@ -61,16 +62,34 @@ const UNRELATED_BRAND_SEO_NOISE = new RegExp(
 );
 
 const LOW_VALUE_DOMAINS = /(pinterest\.|tiktok\.com|instagram\.com\/p\/|facebook\.com\/login|coupon|promo-code|discountcode)/i;
-const REPUTABLE_INDEPENDENT = /(techcrunch|reuters|bloomberg|theverge|wsj|ft\.com|forbes|cnbc|nytimes|wired|arstechnica|venturebeat|g2\.com|capterra|trustradius|gartner|forrester|wikipedia\.org)/i;
+const REPUTABLE_INDEPENDENT = /(techcrunch|reuters|bloomberg|theverge|wsj|ft\.com|forbes|cnbc|nytimes|wired|arstechnica|venturebeat|g2\.com|capterra|trustradius|gartner|forrester|wikipedia\.org|github\.com|linkedin\.com|dev\.to|medium\.com|npmjs\.com|pypi\.org)/i;
+const PLATFORM_CORP_NOISE = /\b(pricing|plans?\s+and\s+pricing|enterprise\s+pricing|valuation|annual\s+revenue|business\s+model|quarterly\s+earnings|stock\s+price|ipo|market\s+cap|how\s+github\s+makes\s+money|how\s+linkedin\s+makes\s+money|how\s+youtube\s+makes\s+money)\b/i;
+
+function matchesScopedPlatformUrl(resultUrl: string, entity: TargetEntity): boolean {
+  if (!entity.isPlatformHosted || !entity.scopedPathPrefix) return false;
+  try {
+    const u = new URL(resultUrl);
+    const dom = u.hostname.toLowerCase().replace(/^www\./, "");
+    if (dom !== entity.domain && !dom.endsWith("." + entity.domain)) return false;
+    const path = u.pathname.toLowerCase();
+    const prefix = entity.scopedPathPrefix.toLowerCase().replace(/\/+$/, "");
+    return path === prefix || path.startsWith(prefix + "/");
+  } catch {
+    return false;
+  }
+}
 
 /**
- * Deterministic relevance scorer anchoring search results to the target entity & domain.
- * Rejects SEO articles about how third-party brands can appear inside the researched platform.
+ * Deterministic, entity-aware relevance scorer.
+ * - Anchors results strictly to the actual target subject (person, repo, company, product), NEVER the hosting platform.
+ * - Rejects platform-corporate articles (e.g. GitHub pricing/valuation when researching github.com/username).
+ * - Rejects SEO/GEO filler and unrelated individuals matching only a single common first name.
  */
 export function scoreSearchResultRelevance(
   r: Pick<SearchResult, "title" | "url" | "domain" | "snippet">,
   targetDomains: string[],
   entityTerms: string[],
+  targetEntities: TargetEntity[] = [],
 ): number {
   const dom = r.domain.toLowerCase();
   const hay = `${r.title} ${r.snippet}`.toLowerCase();
@@ -79,38 +98,82 @@ export function scoreSearchResultRelevance(
 
   if (!dom || LOW_VALUE_DOMAINS.test(urlLow)) return -5;
 
-  const isOfficial = targetDomains.some((d) => {
+  const platformEntities = targetEntities.filter((e) => e.isPlatformHosted);
+  const nonPlatformDomains = targetEntities.length
+    ? targetEntities.filter((e) => !e.isPlatformHosted).map((e) => e.domain)
+    : targetDomains;
+
+  // 1. Exact official website OR exact scoped platform URL (e.g. github.com/godhasgivenJ/...)
+  const isOfficialSite = nonPlatformDomains.some((d) => {
     const clean = d.toLowerCase().replace(/^www\./, "");
     return clean && (dom === clean || dom.endsWith("." + clean));
   });
-  const isKnownAlias = entityTerms.some((t) => t.includes(".") && (dom === t || dom.endsWith("." + t)));
+  const isScopedOfficial = platformEntities.some((e) => matchesScopedPlatformUrl(r.url, e));
+  const excludedPlatformTerms = new Set(platformEntities.flatMap((e) => e.excludedPlatformTerms));
+  const isKnownAlias = entityTerms.some(
+    (t) => t.includes(".") && !excludedPlatformTerms.has(t) && (dom === t || dom.endsWith("." + t)),
+  );
 
-  if (isOfficial || isKnownAlias) return 12;
+  if (isOfficialSite || isScopedOfficial || isKnownAlias) return 12;
 
   // Reject unrelated "how to get your brand mentioned/ranked in X" SEO articles
   if (UNRELATED_BRAND_SEO_NOISE.test(r.title) || UNRELATED_BRAND_SEO_NOISE.test(r.snippet)) {
     return -6;
   }
 
+  // Build strict subject terms (excluding hosting platform names like "github", "linkedin")
   const normalizedTerms = entityTerms
     .map((t) => t.toLowerCase().trim())
-    .filter((t) => t.length >= 2);
+    .filter((t) => t.length >= 2 && !excludedPlatformTerms.has(t));
 
-  const inTitle = normalizedTerms.some((t) => titleLow.includes(t));
-  const inUrl = normalizedTerms.some((t) => urlLow.includes(t.replace(/\s+/g, "-")) || urlLow.includes(t.replace(/\s+/g, "")));
-  const inSnippet = normalizedTerms.some((t) => hay.includes(t));
+  // For platform-hosted entities (e.g. github.com/godhasgivenJ, linkedin.com/in/jonathan-rony),
+  // require actual subject/handle match — NEVER accept generic GitHub/LinkedIn platform articles!
+  const isOnHostingPlatform = platformEntities.some((e) => dom === e.domain || dom.endsWith("." + e.domain));
+  const matchTerm = (text: string, term: string) => {
+    if (term.includes(" ")) return text.includes(term);
+    // Avoid accidental substring false positives on short tokens
+    if (term.length <= 4) return new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text);
+    return text.includes(term);
+  };
+
+  const inTitle = normalizedTerms.some((t) => matchTerm(titleLow, t));
+  const inUrl = normalizedTerms.some(
+    (t) => urlLow.includes(t.replace(/\s+/g, "-")) || urlLow.includes(t.replace(/\s+/g, "")) || urlLow.includes(t),
+  );
+  const inSnippet = normalizedTerms.some((t) => matchTerm(hay, t));
+
+  // Reject results that only mention the hosting platform (e.g. GitHub pricing/valuation/revenue)
+  if (platformEntities.length > 0 && !inTitle && !inUrl && !inSnippet) {
+    return -8;
+  }
+  if (platformEntities.length > 0 && (isOnHostingPlatform || PLATFORM_CORP_NOISE.test(hay))) {
+    const hasHandleOrFullName = platformEntities.some((e) => {
+      const h = e.handle?.toLowerCase();
+      const n = e.name.toLowerCase();
+      return (h && (titleLow.includes(h) || urlLow.includes(h) || hay.includes(h))) ||
+        (n.length >= 3 && (titleLow.includes(n) || hay.includes(n)));
+    });
+    if (!hasHandleOrFullName) return -8;
+  }
 
   if (!inTitle && !inUrl && !inSnippet) return -3;
 
   let score = 0;
   if (inTitle) score += 4;
-  if (inUrl) score += 2;
+  if (inUrl) score += 3;
   if (inSnippet) score += 2;
   if (REPUTABLE_INDEPENDENT.test(dom)) score += 2;
 
   // Penalize generic prompt/tutorial listicles that aren't analyzing the entity itself
   if (/\b(cheat\s*sheet|top\s+\d+\s+prompts|prompt\s+engineering\s+guide|tutorial\s+for\s+beginners)\b/i.test(r.title)) {
     score -= 4;
+  }
+  // Penalize corporate platform pricing/revenue articles when researching a personal profile
+  const isPersonalOnly =
+    platformEntities.length > 0 &&
+    targetEntities.every((e) => ["person_profile", "person_or_org_profile", "creator_profile", "author_profile"].includes(e.kind));
+  if (isPersonalOnly && PLATFORM_CORP_NOISE.test(titleLow)) {
+    score -= 6;
   }
 
   return score;
@@ -121,31 +184,48 @@ export function filterRelevantSearchResults(
   subjectOrDomain: string,
   extraDomains: string[] = [],
   extraEntityTerms: string[] = [],
+  targetEntities?: TargetEntity[],
 ): { accepted: SearchResult[]; rejectedCount: number } {
-  const ent = resolveEntityInfo(subjectOrDomain);
-  const domains = [...new Set([ent.domain, ...extraDomains.map((d) => d.toLowerCase().replace(/^www\./, ""))])].filter(
-    (d) => d.includes("."),
-  );
-  const terms = [...new Set([...ent.terms, subjectOrDomain.toLowerCase(), ...extraEntityTerms.map((t) => t.toLowerCase())])].filter(
-    (t) => t.length >= 2,
-  );
+  const entities = targetEntities && targetEntities.length > 0 ? targetEntities : [resolveEntityInfo(subjectOrDomain)];
+  const excluded = new Set(entities.flatMap((e) => e.excludedPlatformTerms));
+  const domains = [
+    ...new Set([
+      ...entities.filter((e) => !e.isPlatformHosted).map((e) => e.domain),
+      ...extraDomains.map((d) => d.toLowerCase().replace(/^www\./, "")),
+    ]),
+  ].filter((d) => d.includes(".") && !excluded.has(d));
+
+  const terms = [
+    ...new Set([
+      ...entities.flatMap((e) => e.terms),
+      ...extraEntityTerms.map((t) => t.toLowerCase()),
+      ...(entities.every((e) => !e.isPlatformHosted) ? [subjectOrDomain.toLowerCase()] : []),
+    ]),
+  ].filter((t) => t.length >= 2 && !excluded.has(t));
 
   const accepted: SearchResult[] = [];
   let rejectedCount = 0;
+  const seenUrl = new Set<string>();
   for (const r of results) {
-    const rel = scoreSearchResultRelevance(r, domains, terms);
+    const key = r.url.toLowerCase().replace(/\/+$/, "");
+    if (seenUrl.has(key)) {
+      rejectedCount++;
+      continue;
+    }
+    const rel = scoreSearchResultRelevance(r, domains, terms, entities);
     if (rel <= 0) {
       rejectedCount++;
       continue;
     }
+    seenUrl.add(key);
     accepted.push({ ...r, relevanceScore: rel });
   }
   accepted.sort((a, b) => (b.relevanceScore ?? 0) - (a.relevanceScore ?? 0) || (b.score ?? 0) - (a.score ?? 0));
   return { accepted, rejectedCount };
 }
 
-async function post(f: Fetch, url: string, key: string, body: unknown, provider: string, signal: AbortSignal) {
-  const t = AbortSignal.timeout(15_000);
+async function post(f: Fetch, url: string, key: string, body: unknown, provider: string, signal: AbortSignal, timeoutMs = 12_000) {
+  const t = AbortSignal.timeout(timeoutMs);
   let res: Response;
   try {
     res = await f(url, {
@@ -167,7 +247,7 @@ async function post(f: Fetch, url: string, key: string, body: unknown, provider:
   throw new AwraError("INVALID_REQUEST", `${provider}: request rejected (${res.status})`, o);
 }
 
-async function tavily(q: string, max: number, news: boolean, f: Fetch, signal: AbortSignal): Promise<SearchResult[]> {
+async function tavily(q: string, max: number, news: boolean, f: Fetch, signal: AbortSignal, timeoutMs: number): Promise<SearchResult[]> {
   const j = await post(
     f,
     "https://api.tavily.com/search",
@@ -175,6 +255,7 @@ async function tavily(q: string, max: number, news: boolean, f: Fetch, signal: A
     { query: q, search_depth: "basic", max_results: max, include_answer: false, include_raw_content: false, ...(news ? { topic: "news" } : {}) },
     "tavily",
     signal,
+    timeoutMs,
   );
   const now = new Date().toISOString();
   return (j.results ?? [])
@@ -193,8 +274,8 @@ async function tavily(q: string, max: number, news: boolean, f: Fetch, signal: A
     }));
 }
 
-async function firecrawlSearch(q: string, max: number, f: Fetch, signal: AbortSignal): Promise<SearchResult[]> {
-  const j = await post(f, "https://api.firecrawl.dev/v2/search", env.firecrawlKey(), { query: q, limit: max }, "firecrawl", signal);
+async function firecrawlSearch(q: string, max: number, f: Fetch, signal: AbortSignal, timeoutMs: number): Promise<SearchResult[]> {
+  const j = await post(f, "https://api.firecrawl.dev/v2/search", env.firecrawlKey(), { query: q, limit: max }, "firecrawl", signal, timeoutMs);
   const arr = Array.isArray(j.data) ? j.data : j.data?.web ?? [];
   const now = new Date().toISOString();
   return arr
@@ -216,7 +297,14 @@ export async function webSearch(
   mode: SearchMode,
   subject: string,
   budget: Budget,
-  opts: { custom?: string; maxResults?: number; fetchImpl?: Fetch; extraDomains?: string[]; entityTerms?: string[] } = {},
+  opts: {
+    custom?: string;
+    maxResults?: number;
+    fetchImpl?: Fetch;
+    extraDomains?: string[];
+    entityTerms?: string[];
+    targetEntities?: TargetEntity[];
+  } = {},
 ): Promise<{ results: SearchResult[]; cached: boolean; warnings: string[]; rejectedCount: number }> {
   const f = opts.fetchImpl ?? fetch;
   const q = buildQuery(mode, subject, opts.custom);
@@ -224,7 +312,7 @@ export async function webSearch(
   const key = `${mode}|${q.toLowerCase()}|${max}`;
   const hit = caches.search.get(key) as SearchResult[] | undefined;
   if (hit) {
-    const filtered = filterRelevantSearchResults(hit, subject, opts.extraDomains, opts.entityTerms);
+    const filtered = filterRelevantSearchResults(hit, subject, opts.extraDomains, opts.entityTerms, opts.targetEntities);
     return { results: filtered.accepted, cached: true, warnings: [], rejectedCount: filtered.rejectedCount };
   }
 
@@ -235,6 +323,7 @@ export async function webSearch(
   if (!chain.length) throw new AwraError("MISSING_API_KEY", "No search provider configured (TAVILY_API_KEY or FIRECRAWL_API_KEY)");
 
   let last: AwraError | undefined;
+  const timeoutMs = budget.boundedTimeout(12_000, { phase: "collection", minMs: 4_000 });
   for (const p of chain) {
     if (caches.availability.get(p)) {
       warnings.push(`${p} cooling down`);
@@ -243,9 +332,12 @@ export async function webSearch(
     budget.consume("search");
     if (p === "firecrawl") budget.consume("firecrawl"); // paid-capable provider: separately bounded
     try {
-      const rawResults = p === "tavily" ? await tavily(q, max, mode === "recent", f, budget.signal) : await firecrawlSearch(q, max, f, budget.signal);
+      const rawResults =
+        p === "tavily"
+          ? await tavily(q, max, mode === "recent", f, budget.signal, timeoutMs)
+          : await firecrawlSearch(q, max, f, budget.signal, timeoutMs);
       caches.search.set(key, rawResults);
-      const filtered = filterRelevantSearchResults(rawResults, subject, opts.extraDomains, opts.entityTerms);
+      const filtered = filterRelevantSearchResults(rawResults, subject, opts.extraDomains, opts.entityTerms, opts.targetEntities);
       return { results: filtered.accepted, cached: false, warnings, rejectedCount: filtered.rejectedCount };
     } catch (e) {
       if (!isAwraError(e)) throw e;

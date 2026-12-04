@@ -710,7 +710,21 @@ export async function generate(
       budget.signal.addEventListener("abort", onAbort);
       r.signal?.addEventListener("abort", onAbort);
       let timedOut = false;
-      const timeoutMs = r.timeoutMs ?? 45_000;
+      // Bound AI timeout dynamically by provider characteristics, target output size, and remaining job time
+      // (reserving headroom so a slow Gemini attempt can fall back to Groq before the overall job deadline).
+      const modelBaseTimeout =
+        route.provider === "groq"
+          ? 28_000
+          : route.provider === "openrouter"
+            ? 34_000
+            : Math.min(48_000, 26_000 + Math.round(((r.maxOutputTokens ?? 4000) / 1000) * 1_600));
+      const requestedTimeout = r.timeoutMs ? Math.min(r.timeoutMs, modelBaseTimeout) : modelBaseTimeout;
+      const remJob = budget.remainingJobMs();
+      const hasFallbackLeft = route.provider === "gemini" && healthyNonGemini > 0 && budget.limits.ai - budget.used.ai >= 1;
+      const jobCap = Number.isFinite(remJob)
+        ? Math.max(8_000, hasFallbackLeft ? Math.floor((remJob - 3_000) * 0.58) : remJob - 2_500)
+        : requestedTimeout;
+      const timeoutMs = Math.max(6_000, Math.min(requestedTimeout, jobCap));
       const timer = setTimeout(() => {
         timedOut = true;
         ctl.abort();
@@ -740,9 +754,9 @@ export async function generate(
           }
         }
 
-        // Restore healthy status on real request success
+        // Restore healthy status strictly on this model (and clear provider-wide cooldown without leaking latency to sibling models)
         providerHealth.recordSuccess(pmKey, route.provider, u.model, latencyMs, configFingerprint(u.secret, u.model));
-        providerHealth.recordSuccess(`${route.provider}:*`, route.provider, undefined, latencyMs, configFingerprint(u.secret));
+        providerHealth.clearProviderCooldown(`${route.provider}:*`, route.provider, configFingerprint(u.secret));
         caches.availability.delete(route.provider);
 
         attempts.push({

@@ -1,6 +1,7 @@
 import { modeDef } from "../modes.ts";
-import type { Plan } from "../schema.ts";
+import type { Plan, TargetEntity } from "../schema.ts";
 import type { ResearchSource } from "./source.ts";
+import { scoreSearchResultRelevance } from "./search.ts";
 
 export type Passage = {
   id: string;
@@ -146,4 +147,76 @@ export function buildEvidence(
     .filter((p) => picked.has(p.order))
     .sort((a, b) => a.order - b.order)
     .map((p, i) => ({ id: `e${i + 1}`, sourceId: p.sourceId, text: p.text, kind: p.kind, score: Math.round(p.score * 10) / 10 }));
+}
+
+/**
+ * Deterministic source-level relevance filter applied before AI synthesis.
+ * Keeps all user-provided pages and drops off-topic/platform-only pages so irrelevant sources
+ * are neither counted as meaningful coverage nor sent to the AI provider.
+ */
+export function filterRelevantSources(
+  sources: ResearchSource[],
+  targetEntities: TargetEntity[],
+): { relevant: ResearchSource[]; rejected: ResearchSource[] } {
+  if (!targetEntities.length) return { relevant: sources, rejected: [] };
+  const domains = targetEntities.filter((e) => !e.isPlatformHosted).map((e) => e.domain);
+  const terms = [...new Set(targetEntities.flatMap((e) => e.terms))];
+  const relevant: ResearchSource[] = [];
+  const rejected: ResearchSource[] = [];
+  const seenHashes = new Set<string>();
+
+  for (const s of sources) {
+    const hashKey = s.contentHash ?? `${s.canonicalUrl}|${s.text.slice(0, 120)}`;
+    if (seenHashes.has(hashKey) && s.origin !== "user_provided") {
+      rejected.push(s);
+      continue;
+    }
+    if (s.origin === "user_provided") {
+      seenHashes.add(hashKey);
+      relevant.push(s);
+      continue;
+    }
+    const score = scoreSearchResultRelevance(
+      { title: s.title, url: s.url, domain: s.domain, snippet: s.text.slice(0, 700) },
+      domains,
+      terms,
+      targetEntities,
+    );
+    if (score <= 0) {
+      rejected.push(s);
+      continue;
+    }
+    seenHashes.add(hashKey);
+    relevant.push(s);
+  }
+  return { relevant, rejected };
+}
+
+/** Deterministic pre-synthesis assessment of which planned research objectives have supporting evidence. */
+export function assessObjectiveCoverage(
+  passages: Passage[],
+  plan: Plan,
+): { coveredCount: number; totalCount: number; uncoveredTopics: string[]; coverageRatio: number } {
+  const totalCount = plan.topics.length;
+  if (!totalCount) return { coveredCount: 0, totalCount: 0, uncoveredTopics: [], coverageRatio: 1 };
+  const passageTokenSets = passages.map((p) => new Set(tokens(p.text)));
+  let coveredCount = 0;
+  const uncoveredTopics: string[] = [];
+  for (const topic of plan.topics) {
+    const tks = tokens(topic);
+    if (!tks.length) {
+      coveredCount++;
+      continue;
+    }
+    const minHits = tks.length >= 3 ? 2 : 1;
+    const hasSupport = passageTokenSets.some((set) => tks.filter((tk) => set.has(tk)).length >= minHits);
+    if (hasSupport) coveredCount++;
+    else uncoveredTopics.push(topic);
+  }
+  return {
+    coveredCount,
+    totalCount,
+    uncoveredTopics,
+    coverageRatio: coveredCount / totalCount,
+  };
 }

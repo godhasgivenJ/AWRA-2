@@ -1,18 +1,25 @@
 "use client";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, KeyRound } from "lucide-react";
 import { useEffect, useState } from "react";
+import { loadAccessToken, saveAccessToken } from "@/lib/awra/settings";
 
 type P = {
   id: string;
   label: string;
   role: string;
   configured: boolean;
+  eligible?: boolean;
   model?: string;
   note?: string;
   statusLabel?: string;
   availability?: string;
+  lastAttemptAt?: string;
   lastSuccessAt?: string;
+  lastFailureAt?: string;
   latencyMs?: number;
+  lastFailureLatencyMs?: number;
+  errorCategory?: string;
+  cooldownUntil?: string;
   cooldownSeconds?: number;
   liveTested?: boolean;
 };
@@ -36,8 +43,12 @@ function badgeTone(status: string): string {
 export function ProviderStatus() {
   const [data, setData] = useState<Payload | null>(null);
   const [failed, setFailed] = useState(false);
+  const [token, setToken] = useState("");
+  const [tokenSaved, setTokenSaved] = useState(false);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrate session-only deployment token
+    setToken(loadAccessToken());
     const ctl = new AbortController();
     fetch("/api/awra/providers", { signal: ctl.signal })
       .then((r) => (r.ok ? r.json() : Promise.reject()))
@@ -78,6 +89,30 @@ export function ProviderStatus() {
         {data.freeTierOnly && " · Free-tier-only enforced"}
       </p>
 
+      {data.accessTokenRequired && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-aw-accent/45 bg-aw-bg/60 px-3 py-2.5">
+          <KeyRound size={15} className="shrink-0 text-aw-accent" />
+          <label htmlFor="awra-access-token" className="text-[13px] font-medium text-aw-fg">
+            Deployment Access Token
+          </label>
+          <input
+            id="awra-access-token"
+            type="password"
+            value={token}
+            onChange={(e) => {
+              setToken(e.target.value);
+              saveAccessToken(e.target.value);
+              setTokenSaved(true);
+              setTimeout(() => setTokenSaved(false), 1500);
+            }}
+            placeholder="Session token for live research"
+            autoComplete="off"
+            className="h-8 min-w-[180px] flex-1 rounded border bg-aw-surface px-2.5 font-aw-mono text-[12px] text-aw-fg outline-none focus:border-aw-muted"
+          />
+          {tokenSaved && <span className="text-[12px] text-aw-accent">Saved for session</span>}
+        </div>
+      )}
+
       <ul className="grid gap-2 sm:grid-cols-2">
         {data.providers.map((p) => {
           const status =
@@ -96,7 +131,7 @@ export function ProviderStatus() {
               {p.model && (
                 <p className="mt-1 truncate font-aw-mono text-[12px] text-aw-muted">
                   {p.model}
-                  {p.latencyMs ? ` · ${p.latencyMs}ms` : ""}
+                  {p.eligible !== false && p.liveTested && typeof p.latencyMs === "number" ? ` · ${p.latencyMs}ms` : ""}
                 </p>
               )}
             </li>

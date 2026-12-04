@@ -73,14 +73,26 @@ export function parsePublicUrl(raw: string): URL {
   return u;
 }
 
-/** Syntactic + DNS validation. Use before handing a URL to any external extraction provider. */
-export async function assertPublicUrl(raw: string): Promise<URL> {
+/** Syntactic + DNS validation (bounded 4s lookup). Use before handing a URL to any external extraction provider. */
+export async function assertPublicUrl(raw: string, dnsTimeoutMs = 4_000): Promise<URL> {
   const u = parsePublicUrl(raw);
   const host = u.hostname.replace(/^\[|\]$/g, "");
   if (!net.isIP(host)) {
     let addrs: dns.LookupAddress[];
-    try { addrs = await dns.promises.lookup(host, { all: true }); }
-    catch { throw new AwraError("WEBSITE_INACCESSIBLE", "Domain could not be resolved"); }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      addrs = await Promise.race([
+        dns.promises.lookup(host, { all: true }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new AwraError("TIMEOUT", "Domain DNS lookup timed out")), dnsTimeoutMs);
+        }),
+      ]);
+    } catch (e) {
+      if (e instanceof AwraError) throw e;
+      throw new AwraError("WEBSITE_INACCESSIBLE", "Domain could not be resolved");
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     if (!addrs.length || addrs.some((a) => isPrivateIp(a.address)))
       throw new AwraError("UNSAFE_URL", "Domain resolves to a private or reserved address");
   }
@@ -110,12 +122,15 @@ export type SafeFetchOpts = {
   signal?: AbortSignal; headers?: Record<string, string>;
 };
 
-/** SSRF-safe GET: validates every hop, pins DNS, caps size/time/redirects, checks content type. */
+/** SSRF-safe GET: validates every hop, pins DNS, caps total time/size/redirects across hops, checks content type. */
 export async function safeFetch(rawUrl: string, o: SafeFetchOpts = {}): Promise<SafeResponse> {
   const { timeoutMs = 10_000, maxBytes = 2_000_000, maxRedirects = 4, accept = DEFAULT_TYPES } = o;
+  const deadline = Date.now() + timeoutMs;
   let url = parsePublicUrl(rawUrl);
   for (let hop = 0; ; hop++) {
-    const res = await once(url, timeoutMs, maxBytes, accept, o);
+    const remaining = deadline - Date.now();
+    if (remaining <= 200) throw new AwraError("TIMEOUT", "Request timed out");
+    const res = await once(url, remaining, maxBytes, accept, o);
     if ([301, 302, 303, 307, 308].includes(res.status) && res.location) {
       if (hop >= maxRedirects) throw new AwraError("WEBSITE_INACCESSIBLE", "Too many redirects");
       let nextRaw: string;

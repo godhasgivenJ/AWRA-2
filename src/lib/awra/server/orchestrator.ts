@@ -10,6 +10,8 @@ import {
   type Report,
   type ResearchRequest,
   type Stage,
+  type TargetEntity,
+  type UrlCoverage,
   type WarningCategory,
 } from "../schema.ts";
 import { generate, type AiAttempt } from "./ai.ts";
@@ -17,7 +19,7 @@ import { Budget } from "./budget.ts";
 import { discoverPages, type Discovery } from "./discover.ts";
 import { hasConfiguredAiProvider } from "./env.ts";
 import { AwraError, isAwraError } from "./errors.ts";
-import { buildEvidence, type Passage } from "./evidence.ts";
+import { assessObjectiveCoverage, buildEvidence, filterRelevantSources, type Passage } from "./evidence.ts";
 import { discoverDocuments, extractPage, extractPdf, pageToSource, type ExtractedPage, type PublicDocument } from "./extract.ts";
 import {
   assembleReport,
@@ -51,6 +53,7 @@ export type Outcome = {
 const DISC = {
   website_summary: "general",
   company_profile: "company",
+  personal_profile: "general",
   product_pricing: "product",
   competitor: "competitor",
   comparison: "competitor",
@@ -161,7 +164,6 @@ async function executeAiSynthesis(params: {
           json: true,
           geminiJsonSchema: GEMINI_REPORT_JSON_SCHEMA,
           maxOutputTokens: lengthSpec.maxOutputTokens,
-          timeoutMs: 90_000,
         },
         budget,
         { fetchImpl },
@@ -249,7 +251,6 @@ async function executeAiSynthesis(params: {
           json: true,
           geminiJsonSchema: GEMINI_REPORT_JSON_SCHEMA,
           maxOutputTokens: Math.min(lengthSpec.maxOutputTokens, 9_500),
-          timeoutMs: 90_000,
         },
         budget,
         { fetchImpl },
@@ -328,6 +329,7 @@ export async function runResearch(
   }
 
   budget = new Budget(req.depth);
+  budget.setJobDeadline(deps.maxDurationMs);
   let timedOut = false;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const onAbort = () => budget.cancel();
@@ -361,12 +363,42 @@ export async function runResearch(
   });
   let plan!: Plan;
   let aiAttempts: Report["usage"]["aiAttempts"] = [];
+  let urlCoverage: UrlCoverage[] = [];
 
   try {
     stage("planning", "Preparing research plan...");
     plan = buildPlan({ ...req, url: sites[0], extraUrls: sites.slice(1) });
     plan.sites = sites;
+    const relationship = req.urlRelationship ?? plan.urlRelationship ?? (sites.length > 1 ? "combined" : undefined);
     const terms = [...plan.topics.slice(0, 6)];
+
+    // Initialize per-URL transparency coverage records
+    const coverageMap = new Map<string, UrlCoverage>();
+    const initialEntities = plan.targetEntities ?? sites.map((u) => resolveEntityInfo(u));
+    sites.forEach((u, idx) => {
+      const te = initialEntities[idx] ?? resolveEntityInfo(u);
+      const role: UrlCoverage["role"] =
+        sites.length === 1
+          ? "primary"
+          : relationship === "compare"
+            ? "compared"
+            : relationship === "primary_references"
+              ? idx === 0
+                ? "primary"
+                : "reference"
+              : "combined";
+      coverageMap.set(u, {
+        url: u,
+        role,
+        entityName: te.name,
+        entityKind: te.kind,
+        pagesAttempted: 0,
+        pagesRetrieved: 0,
+        relevantSources: 0,
+        totalSources: 0,
+        accessLimitations: [],
+      });
+    });
 
     const getPage = async (u: string) => {
       if (!deps.fetchPage) return extractPage(u, budget, { fetchImpl: deps.fetchImpl });
@@ -375,68 +407,124 @@ export async function runResearch(
       budget.pagesRetrieved++;
       return p;
     };
-    const tryPage = async (u: string, origin: ResearchSource["origin"]) => {
+    const tryPage = async (u: string, origin: ResearchSource["origin"], ownerSite?: string) => {
+      const cov = ownerSite ? coverageMap.get(ownerSite) : undefined;
+      if (cov) cov.pagesAttempted++;
       try {
         const p = await getPage(u);
+        if (cov) cov.pagesRetrieved++;
         const s = pageToSource(p, site(u) === domains[0] ? domains[0] : hostOf(u), origin, terms);
         if (plan.mode === "tech_stack" && p.techHints.length) {
           s.text += "\nDetected technology indicators in page markup: " + p.techHints.join(", ");
         }
         if (p.documentLinks.length) docsSeen.push(...discoverDocuments(p, 6));
-        return { page: p, source: s };
+        return { page: p, source: s, ownerSite };
       } catch (e) {
         if (isAwraError(e) && e.code === "CANCELLED") throw e;
-        if (isAwraError(e) && e.code === "BUDGET_EXHAUSTED") return null;
-        failures.push({ url: u, code: isAwraError(e) ? e.code : "EXTRACTION_FAILED" });
+        if (isAwraError(e) && e.code === "BUDGET_EXHAUSTED") {
+          if (cov) cov.accessLimitations.push("Page budget reached before retrieving this URL");
+          return null;
+        }
+        const code = isAwraError(e) ? e.code : "EXTRACTION_FAILED";
+        failures.push({ url: u, code });
+        if (cov) cov.accessLimitations.push(`Could not read ${hostOf(u)}${new URL(u).pathname} (${code})`);
         // Category A: non-critical source failure — logged internally & in final report limitations, hidden from primary progress UI
-        warn(`Could not read ${hostOf(u)}${new URL(u).pathname} (${isAwraError(e) ? e.code : "error"})`, "source_noncritical");
+        warn(`Could not read ${hostOf(u)}${new URL(u).pathname} (${code})`, "source_noncritical");
         return null;
       }
     };
 
-    // ---- Discover + extract official pages ----
+    // ---- Phase 1: Initial coverage across ALL submitted URLs first (bounded concurrency = 3) ----
     stage("discovering", "Discovering relevant information...", sites.map(hostOf).join(", "));
+    const homesBySite = new Map<string, ExtractedPage>();
     const homes: ExtractedPage[] = [];
-    for (const u of sites) {
+    for (let i = 0; i < sites.length; i += 3) {
       if (cancelled()) throw new AwraError("CANCELLED", "cancelled");
-      const r = await tryPage(u, "user_provided");
-      if (r) {
-        homes.push(r.page);
-        store.add(r.source);
+      if (i > 0 && budget.remainingCollectionMs() < 3_500) {
+        warn("Collection time window reached; continuing with gathered sources", "source_noncritical");
+        break;
       }
-    }
-
-    // Enrich entity anchor with organization/brand metadata discovered on homepage (when queries weren't manually edited)
-    const primaryEntity = resolveEntityInfo(
-      sites[0],
-      homes[0]?.entityOrg,
-      homes[0]?.entityName || homes[0]?.title,
-    );
-    if (!req.plan?.searchQueries && homes[0] && (homes[0].entityOrg || homes[0].entityName)) {
-      const refreshed = buildPlan(
-        { ...req, url: sites[0], extraUrls: sites.slice(1) },
-        { org: homes[0].entityOrg, title: homes[0].entityName || homes[0].title },
+      const batch = await Promise.all(
+        sites.slice(i, i + 3).map((u) => (budget.canUse("page") ? tryPage(u, "user_provided", u) : Promise.resolve(null))),
       );
-      plan.searchQueries = refreshed.searchQueries;
-    }
-
-    const cand: string[][] = [];
-    for (const h of homes) {
-      try {
-        const d = await (deps.discover ? deps.discover(h) : discoverPages(h, DISC[req.mode], budget, { limit: 24 }));
-        d.warnings.forEach((w) => warn(w, "source_noncritical"));
-        cand.push(d.candidates.map((c) => c.url));
-      } catch (e) {
-        if (isAwraError(e) && e.code === "CANCELLED") throw e;
+      for (const r of batch) {
+        if (r) {
+          homes.push(r.page);
+          if (r.ownerSite) homesBySite.set(r.ownerSite, r.page);
+          store.add(r.source);
+        }
       }
     }
-    const merged: string[] = [];
+
+    // Enrich target entities from scraped metadata (profileName, h1, title, org) without ever substituting hosting platforms
+    const extraHints: Record<string, { org?: string; title?: string; h1?: string; profileName?: string }> = {};
+    for (const u of sites.slice(1)) {
+      const h = homesBySite.get(u);
+      if (h) extraHints[u] = { org: h.entityOrg, title: h.entityName || h.title, h1: h.h1, profileName: h.profileName };
+    }
+    const primaryHome = homesBySite.get(sites[0]);
+    const refreshedPlan = buildPlan(
+      { ...req, url: sites[0], extraUrls: sites.slice(1) },
+      primaryHome
+        ? {
+            org: primaryHome.entityOrg,
+            title: primaryHome.entityName || primaryHome.title,
+            h1: primaryHome.h1,
+            profileName: primaryHome.profileName,
+          }
+        : undefined,
+      extraHints,
+    );
+    const targetEntities: TargetEntity[] = refreshedPlan.targetEntities ?? initialEntities;
+    plan.targetEntities = targetEntities;
+    if (!req.plan?.searchQueries) {
+      plan.searchQueries = refreshedPlan.searchQueries;
+    }
+    sites.forEach((u, idx) => {
+      const cov = coverageMap.get(u);
+      const te = targetEntities[idx];
+      if (cov && te) {
+        cov.entityName = te.name;
+        cov.entityKind = te.kind;
+      }
+    });
+    const primaryEntity = targetEntities[0] ?? resolveEntityInfo(sites[0]);
+
+    // ---- Phase 2: Entity-scoped subpage discovery & fair round-robin extraction across all submitted URLs ----
+    const candBySite: { siteUrl: string; urls: string[] }[] = [];
+    if ((deps.discover || budget.remainingCollectionMs() > 5_000) && budget.canUse("page")) {
+      const discBatches = await Promise.all(
+        sites.map(async (u, idx) => {
+          const h = homesBySite.get(u);
+          if (!h) return { siteUrl: u, urls: [] as string[] };
+          const te = targetEntities[idx];
+          try {
+            const d = await (deps.discover
+              ? deps.discover(h)
+              : discoverPages(h, DISC[req.mode], budget, {
+                  limit: 24,
+                  scopedPathPrefix: te?.isPlatformHosted ? te.scopedPathPrefix : undefined,
+                }));
+            d.warnings.forEach((w) => warn(w, "source_noncritical"));
+            return { siteUrl: u, urls: d.candidates.map((c) => c.url) };
+          } catch (e) {
+            if (isAwraError(e) && e.code === "CANCELLED") throw e;
+            return { siteUrl: u, urls: [] as string[] };
+          }
+        }),
+      );
+      candBySite.push(...discBatches);
+    }
+
+    // Interleave candidates round-robin so no single URL monopolizes the page budget
+    const merged: { url: string; ownerSite: string }[] = [];
     const seenU = new Set(sites);
-    for (let i = 0; merged.length < 60 && cand.some((c) => i < c.length); i++) {
-      for (const c of cand) {
-        if (c[i] && !seenU.has(c[i])) {
-          seenU.add(c[i]);
-          merged.push(c[i]);
+    for (let i = 0; merged.length < 60 && candBySite.some((c) => i < c.urls.length); i++) {
+      for (const c of candBySite) {
+        const nextUrl = c.urls[i];
+        if (nextUrl && !seenU.has(nextUrl)) {
+          seenU.add(nextUrl);
+          merged.push({ url: nextUrl, ownerSite: c.siteUrl });
         }
       }
     }
@@ -449,18 +537,22 @@ export async function runResearch(
     const pick = merged.slice(0, target);
     for (let i = 0; i < pick.length; i += 3) {
       if (cancelled()) throw new AwraError("CANCELLED", "cancelled");
+      if (!deps.fetchPage && budget.remainingCollectionMs() < 5_000) break;
       if (store.all().reduce((n, s) => n + s.text.length, 0) >= 110_000) break;
-      const batch = await Promise.all(pick.slice(i, i + 3).map((u) => tryPage(u, "site_discovery")));
+      const batch = await Promise.all(
+        pick.slice(i, i + 3).map((item) => (budget.canUse("page") ? tryPage(item.url, "site_discovery", item.ownerSite) : Promise.resolve(null))),
+      );
       for (const r of batch) if (r) store.add(r.source);
       stage("extracting", "Reading website content...", `${budget.pagesRetrieved} pages analysed`);
     }
 
-    if (pdfReserve) {
+    if (pdfReserve && budget.remainingCollectionMs() > 6_000) {
       const docs = [...new Map(docsSeen.filter((d) => d.relevance > 0).map((d) => [d.url, d])).values()]
         .sort((a, b) => b.relevance - a.relevance)
         .slice(0, pdfReserve);
       for (const d of docs) {
         if (cancelled()) throw new AwraError("CANCELLED", "cancelled");
+        if (budget.remainingCollectionMs() < 5_000) break;
         try {
           store.add(await (deps.fetchPdf ? deps.fetchPdf(d) : extractPdf(d, budget, domains[0])));
         } catch (e) {
@@ -472,25 +564,48 @@ export async function runResearch(
       }
     }
 
-    // ---- External search (evidence-gap driven + deterministic entity relevance filtering) ----
+    // ---- Phase 3: External search (entity-anchored + fallback when primary website timed out/failed) ----
+    let searchRejected = 0;
+    const allEntityTerms = [...new Set(targetEntities.flatMap((te) => te.terms))];
+    const nonPlatformDomains = targetEntities.filter((te) => !te.isPlatformHosted).map((te) => te.domain);
+    const runSearchQuery = async (q: string) => {
+      const r = await webSearch("custom", sites[0], budget, {
+        custom: q,
+        fetchImpl: deps.fetchImpl,
+        extraDomains: nonPlatformDomains.slice(1),
+        entityTerms: allEntityTerms,
+        targetEntities,
+      });
+      searchRejected += r.rejectedCount;
+      r.warnings.forEach((w) => warn(w, "provider_recoverable", "Continuing research with available sources..."));
+      for (const x of r.results) store.add(snippetSource(x, nonPlatformDomains[0] ?? domains[0]));
+      return r.results.length;
+    };
+
     if (req.external) {
       stage("searching", "Cross-checking available sources...");
-      let totalRejected = 0;
-      for (let qi = 0; qi < plan.searchQueries.length; qi++) {
+      const primaryUnavailable = homes.length === 0;
+      if (primaryUnavailable) {
+        warn(
+          "Primary website could not be extracted directly; continuing with relevant public sources",
+          "provider_recoverable",
+          "Primary site was unavailable — searching alternative public sources...",
+        );
+      }
+
+      // Run initial entity-anchored queries (always run when primary site was unavailable or evidence gaps exist)
+      const searchQueue = [...plan.searchQueries];
+      if (primaryUnavailable && !searchQueue.some((q) => /official|overview|documentation/i.test(q))) {
+        searchQueue.unshift(`${primaryEntity.queryAnchor} official overview documentation`);
+      }
+
+      for (let qi = 0; qi < searchQueue.length; qi++) {
         if (cancelled()) throw new AwraError("CANCELLED", "cancelled");
         if (!budget.canUse("search")) break;
-        if (!hasRemainingSearchGaps(store.all(), domains, qi)) break;
-        const q = plan.searchQueries[qi];
+        if (budget.remainingCollectionMs() < 4_000 && store.all().length > 0) break;
+        if (!primaryUnavailable && !hasRemainingSearchGaps(store.all(), nonPlatformDomains, qi)) break;
         try {
-          const r = await webSearch("custom", domains[0], budget, {
-            custom: q,
-            fetchImpl: deps.fetchImpl,
-            extraDomains: domains.slice(1),
-            entityTerms: primaryEntity.terms,
-          });
-          totalRejected += r.rejectedCount;
-          r.warnings.forEach((w) => warn(w, "provider_recoverable", "Continuing research with available sources..."));
-          for (const x of r.results) store.add(snippetSource(x, domains[0]));
+          await runSearchQuery(searchQueue[qi]);
           stage("searching", "Cross-checking available sources...", `${store.all().length} sources collected`);
         } catch (e) {
           if (!isAwraError(e)) throw e;
@@ -504,26 +619,51 @@ export async function runResearch(
           if (e.code === "MISSING_API_KEY") break;
         }
       }
-      if (totalRejected > 0) {
-        warn(`Filtered out ${totalRejected} off-topic search result(s) unrelated to ${primaryEntity.name}`, "source_noncritical");
+
+      // Objective gap assessment: if search budget & time remain and major objectives lack evidence, run 1 targeted gap query
+      if (budget.canUse("search") && budget.remainingCollectionMs() > 6_000 && store.all().length > 0) {
+        const preFiltered = filterRelevantSources(store.all(), targetEntities).relevant;
+        const prePassages = buildEvidence(preFiltered, plan, req.question, SIZES[req.depth].chars, SIZES[req.depth].per);
+        const gapCheck = assessObjectiveCoverage(prePassages, plan);
+        if (gapCheck.coverageRatio < 0.55 && gapCheck.uncoveredTopics.length > 0) {
+          const gapFocus = gapCheck.uncoveredTopics[0].replace(/^[^:]+:\s*/, "").slice(0, 70);
+          try {
+            await runSearchQuery(`${primaryEntity.queryAnchor} ${gapFocus}`);
+          } catch (e) {
+            if (isAwraError(e) && e.code === "CANCELLED") throw e;
+          }
+        }
       }
 
-      // Read the most relevant independent results in full (counted against remaining page budget).
+      if (searchRejected > 0) {
+        warn(`Filtered out ${searchRejected} off-topic search result(s) unrelated to ${primaryEntity.name}`, "source_noncritical");
+      }
+
+      // Read the most relevant independent/alternative public results in full (bounded concurrency = 2, respecting remaining budget & time)
+      const indepCap = Math.max(indepReserve, budget.limits.page - budget.used.page);
       const indep = store
         .all()
         .filter(
           (s) =>
             s.completeness === "search_snippet_only" &&
-            !domains.some((d) => s.domain === d || s.domain.endsWith("." + d)),
+            !nonPlatformDomains.some((d) => s.domain === d || s.domain.endsWith("." + d)),
         )
-        .slice(0, Math.max(indepReserve, budget.limits.page - budget.used.page));
-      for (const s of indep) {
+        .slice(0, indepCap);
+      for (let i = 0; i < indep.length; i += 2) {
         if (cancelled()) throw new AwraError("CANCELLED", "cancelled");
-        if (!budget.canUse("page")) break;
-        const r = await tryPage(s.url, "web_search");
-        if (r) {
-          store.drop(s.id);
-          store.add({ ...r.source, publishedDate: r.source.publishedDate ?? s.publishedDate });
+        if (!budget.canUse("page") || budget.remainingCollectionMs() < 5_000) break;
+        const batch = await Promise.all(
+          indep.slice(i, i + 2).map(async (s) => {
+            if (!budget.canUse("page")) return null;
+            const r = await tryPage(s.url, "web_search");
+            return r ? { old: s, next: r.source } : null;
+          }),
+        );
+        for (const item of batch) {
+          if (item) {
+            store.drop(item.old.id);
+            store.add({ ...item.next, publishedDate: item.next.publishedDate ?? item.old.publishedDate });
+          }
         }
       }
     } else {
@@ -532,18 +672,55 @@ export async function runResearch(
 
     if (cancelled()) throw new AwraError("CANCELLED", "cancelled");
 
-    // ---- Evidence ----
+    // ---- Phase 4: Source relevance filtering & evidence organization ----
     stage("processing", "Organising collected evidence...");
-    const sources = store.all();
-    if (!sources.length) {
-      return fail("WEBSITE_INACCESSIBLE", `No sources could be collected. ${failures.map((f) => f.code).join(", ")}`);
+    const allCollected = store.all();
+    const { relevant: filteredSources, rejected: rejectedSources } = filterRelevantSources(allCollected, targetEntities);
+    const sources = filteredSources.length > 0 ? filteredSources : allCollected;
+    const totalRejected = searchRejected + rejectedSources.length;
+    const sourceStats = {
+      collected: allCollected.length + searchRejected,
+      relevant: filteredSources.length,
+      rejected: totalRejected,
+    };
+
+    // Attribute source counts to per-URL coverage records
+    for (const [siteUrl, cov] of coverageMap.entries()) {
+      const idx = sites.indexOf(siteUrl);
+      const te = targetEntities[idx];
+      const matchSource = (s: ResearchSource) => {
+        if (te?.isPlatformHosted) {
+          const hay = `${s.title} ${s.url} ${s.text.slice(0, 400)}`.toLowerCase();
+          return te.terms.some((t) => hay.includes(t)) || (te.scopedPathPrefix ? s.url.toLowerCase().includes(te.scopedPathPrefix.toLowerCase()) : false);
+        }
+        const h = hostOf(siteUrl);
+        return s.domain === h || s.domain.endsWith("." + h) || (te ? te.terms.some((t) => `${s.title} ${s.text.slice(0, 300)}`.toLowerCase().includes(t)) : false);
+      };
+      cov.totalSources = allCollected.filter(matchSource).length;
+      cov.relevantSources = filteredSources.filter(matchSource).length;
     }
+    urlCoverage = [...coverageMap.values()];
+
+    if (!sources.length) {
+      const hadTimeout = failures.some((f) => f.code === "TIMEOUT");
+      const failCode = hadTimeout ? "TIMEOUT" : "WEBSITE_INACCESSIBLE";
+      const friendlyMsg = hadTimeout
+        ? "We couldn't retrieve enough information within the research time limit."
+        : "We couldn't retrieve enough public information from the submitted website(s).";
+      return fail(failCode, friendlyMsg);
+    }
+
     const sz = SIZES[req.depth];
     const passages = buildEvidence(sources, plan, req.question, sz.chars, sz.per);
+    const coverageAssessment = assessObjectiveCoverage(passages, plan);
+    const coverageStatus: "complete" | "limited" =
+      passages.length < 4 || sources.length < 1 || (coverageAssessment.totalCount >= 5 && coverageAssessment.coverageRatio < 0.25)
+        ? "limited"
+        : "complete";
     const conflicts = detectConflicts(sources);
 
-    // ---- AI Analysis (preserves collected evidence across all fallbacks) ----
-    stage("analysing", "Analysing research findings...", `${passages.length} evidence passages across ${sources.length} sources`);
+    // ---- Phase 5: AI Analysis (preserves collected evidence across all fallbacks) ----
+    stage("analysing", "Analysing research findings...", `${passages.length} evidence passages across ${sources.length} relevant sources`);
     const synth = await executeAiSynthesis({
       plan,
       req,
@@ -573,6 +750,10 @@ export async function runResearch(
       lastError: synth.lastError,
       truncatedOutput: synth.truncatedOutput,
       batchedCalls: synth.batchedCalls,
+      urlCoverage,
+      urlRelationship: relationship,
+      coverageStatus,
+      sourceStats,
     });
     emit({ type: "report", report });
     const st = report.status === "partial" ? "partial" : "completed";
@@ -581,7 +762,7 @@ export async function runResearch(
   } catch (e) {
     if (isAwraError(e) && e.code === "CANCELLED") {
       const reason = timedOut
-        ? "Server execution time limit reached before full completion"
+        ? "Research time limit reached before full completion — collected evidence has been preserved."
         : "Research cancelled before completion";
       const sources = store.all();
       let report: Report | undefined;
@@ -598,13 +779,25 @@ export async function runResearch(
           warnings: budget.warnings,
           failures,
           partialReason: reason,
+          urlCoverage: urlCoverage.length ? urlCoverage : undefined,
+          urlRelationship: plan.urlRelationship,
         });
       }
       if (report) emit({ type: "report", report });
       stage(timedOut ? "partial" : "cancelled", timedOut ? "Time limit reached — partial results returned" : "Research cancelled");
+      if (timedOut && !report) {
+        return fail("TIMEOUT", "We couldn't retrieve enough information within the research time limit.");
+      }
       return { status: timedOut && report ? "partial" : "cancelled", report };
     }
-    return fail(isAwraError(e) ? e.code : "EXTRACTION_FAILED", isAwraError(e) ? e.message : "Unexpected research error");
+    const errCode = isAwraError(e) ? e.code : "EXTRACTION_FAILED";
+    const errMsg =
+      errCode === "TIMEOUT"
+        ? "We couldn't retrieve enough information within the research time limit."
+        : isAwraError(e)
+          ? e.message
+          : "An unexpected error prevented the research from completing.";
+    return fail(errCode, errMsg);
   } finally {
     if (deadline) clearTimeout(deadline);
     signal?.removeEventListener("abort", onAbort);
@@ -649,6 +842,7 @@ export async function retryReportAnalysis(
 
   // Enforce ZERO page/search/PDF requests structurally via hard 0 limits on the retry budget
   const budget = new Budget(depth);
+  budget.setJobDeadline(deps.maxDurationMs);
   budget.limits.page = 0;
   budget.limits.search = 0;
   budget.limits.pdf = 0;
@@ -809,6 +1003,9 @@ export async function retryReportAnalysis(
       preserveId: prev.id, // Preserve exact report ID
       truncatedOutput: synth.truncatedOutput,
       batchedCalls: synth.batchedCalls,
+      urlCoverage: prev.urlCoverage,
+      urlRelationship: prev.urlRelationship,
+      sourceStats: prev.sourceStats,
     });
     emit({ type: "report", report });
     const st = report.status === "partial" ? "partial" : "completed";

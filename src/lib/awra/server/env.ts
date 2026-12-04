@@ -130,12 +130,19 @@ export type ProviderStatus = {
   label: string;
   role: string;
   configured: boolean;
+  eligible?: boolean;
   model?: string;
   note?: string;
   statusLabel?: string;
   availability?: "healthy" | "degraded" | "cooling_down" | "disabled" | "unconfirmed_skipped";
+  lastAttemptAt?: string;
   lastSuccessAt?: string;
+  lastFailureAt?: string;
+  /** Actual last successful request duration for this specific model (never polluted by failure timeouts or sibling models). */
   latencyMs?: number;
+  lastFailureLatencyMs?: number;
+  errorCategory?: string;
+  cooldownUntil?: string;
   cooldownSeconds?: number;
   liveTested: boolean;
 };
@@ -157,15 +164,40 @@ export function providerStatuses(): ProviderStatus[] {
   const groqCheck = verifyGroqModel(groqModel);
   const orOk = openrouterModelApproved(orModel);
 
-  const healthFor = (provider: string, model: string, secret: string) => {
+  const healthFor = (provider: string, model: string, secret: string, eligible: boolean) => {
+    // Unsupported or unconfirmed models are excluded before execution and must NEVER inherit provider-wide latency/status.
+    if (!eligible || !secret) {
+      return {
+        availability: "unconfirmed_skipped" as const,
+        statusLabel: !secret ? "Not configured" : undefined,
+        lastAttemptAt: undefined,
+        lastSuccessAt: undefined,
+        lastFailureAt: undefined,
+        latencyMs: undefined,
+        lastFailureLatencyMs: undefined,
+        errorCategory: undefined,
+        cooldownUntil: undefined,
+        cooldownSeconds: undefined,
+        errorNote: undefined,
+      };
+    }
+
     const provWide = providerHealth.get(`${provider}:*`, configFingerprint(secret));
     const modelRec = providerHealth.get(`${provider}:${model}`, configFingerprint(secret, model));
-    const active = provWide?.status === "cooling_down" || provWide?.status === "disabled" ? provWide : modelRec ?? provWide;
-    const cooldownSeconds =
-      active?.cooldownUntil && active.cooldownUntil > Date.now()
-        ? Math.ceil((active.cooldownUntil - Date.now()) / 1000)
-        : undefined;
-    const lastSuccessAt = modelRec?.lastSuccessAt ?? provWide?.lastSuccessAt;
+    const provBlocking = provWide?.status === "cooling_down" || provWide?.status === "disabled";
+    const active = provBlocking ? provWide : modelRec ?? provWide;
+    const now = Date.now();
+    const cooldownUntilMs = active?.cooldownUntil && active.cooldownUntil > now ? active.cooldownUntil : undefined;
+    const cooldownSeconds = cooldownUntilMs ? Math.ceil((cooldownUntilMs - now) / 1000) : undefined;
+
+    // Strictly per-model success & latency so sibling models or provider-wide timeout failures never leak across models.
+    const lastSuccessAt = modelRec?.lastSuccessAt;
+    const latencyMs = modelRec?.lastSuccessLatencyMs;
+    const lastAttemptAt = modelRec?.lastAttemptAt ?? (provBlocking ? provWide?.lastAttemptAt : undefined);
+    const lastFailureAt = modelRec?.lastFailureAt ?? (provBlocking ? provWide?.lastFailureAt : undefined);
+    const lastFailureLatencyMs = modelRec?.lastFailureLatencyMs ?? (provBlocking ? provWide?.lastFailureLatencyMs : undefined);
+    const errorCategory = active && active.status !== "healthy" ? active.errorCategory : undefined;
+
     const availability = active?.status ?? ("healthy" as const);
     const statusLabel =
       availability === "cooling_down"
@@ -178,12 +210,17 @@ export function providerStatuses(): ProviderStatus[] {
     return {
       availability,
       statusLabel,
+      lastAttemptAt,
       lastSuccessAt,
-      latencyMs: modelRec?.latencyMs ?? provWide?.latencyMs,
+      lastFailureAt,
+      latencyMs,
+      lastFailureLatencyMs,
+      errorCategory,
+      cooldownUntil: cooldownUntilMs ? new Date(cooldownUntilMs).toISOString() : undefined,
       cooldownSeconds,
       errorNote:
         active && active.status !== "healthy" && active.errorCategory
-          ? `${active.status.replace("_", " ")} (${active.errorCategory}${cooldownSeconds ? `, ${cooldownSeconds}s remaining` : ""})`
+          ? `${active.status.replace("_", " ")} (${active.errorCategory}${cooldownSeconds ? `, ${cooldownSeconds}s remaining` : ""}${lastFailureLatencyMs ? `, failed after ${lastFailureLatencyMs}ms` : ""})`
           : undefined,
     };
   };
@@ -193,11 +230,11 @@ export function providerStatuses(): ProviderStatus[] {
       ? "Unavailable for text generation"
       : "Unsupported model";
 
-  const gem1Health = healthFor("gemini", gemPrimary, gemKey);
-  const gem2Health = healthFor("gemini", gemNextLite, gemKey);
-  const gem3Health = healthFor("gemini", gemFallback, gemKey);
-  const groqHealth = healthFor("groq", groqModel, groqKey);
-  const orHealth = healthFor("openrouter", orModel, orKey);
+  const gem1Health = healthFor("gemini", gemPrimary, gemKey, gemPrimaryCheck.ok);
+  const gem2Health = healthFor("gemini", gemNextLite, gemKey, gemNextLiteCheck.ok);
+  const gem3Health = healthFor("gemini", gemFallback, gemKey, gemFallbackCheck.ok);
+  const groqHealth = healthFor("groq", groqModel, groqKey, groqCheck.ok);
+  const orHealth = healthFor("openrouter", orModel, orKey, orOk);
 
   return [
     {
@@ -205,11 +242,17 @@ export function providerStatuses(): ProviderStatus[] {
       label: "Gemini 3.8 Flash",
       role: "AI (1st)",
       configured: !!gemKey && gemPrimaryCheck.ok,
+      eligible: gemPrimaryCheck.ok,
       model: gemPrimary,
       statusLabel: !gemKey ? "Not configured" : !gemPrimaryCheck.ok ? unconfirmedLabel(gemPrimary, gemPrimaryCheck.reason) : gem1Health.statusLabel,
       availability: !gemPrimaryCheck.ok ? "unconfirmed_skipped" : gem1Health.availability,
+      lastAttemptAt: gem1Health.lastAttemptAt,
       lastSuccessAt: gem1Health.lastSuccessAt,
+      lastFailureAt: gem1Health.lastFailureAt,
       latencyMs: gem1Health.latencyMs,
+      lastFailureLatencyMs: gem1Health.lastFailureLatencyMs,
+      errorCategory: gem1Health.errorCategory,
+      cooldownUntil: gem1Health.cooldownUntil,
       cooldownSeconds: gem1Health.cooldownSeconds,
       note: !gemPrimaryCheck.ok ? gemPrimaryCheck.reason : gem1Health.errorNote,
       liveTested: !!gem1Health.lastSuccessAt,
@@ -219,11 +262,17 @@ export function providerStatuses(): ProviderStatus[] {
       label: "Gemini 3.8 Flash-Lite",
       role: "AI (2nd)",
       configured: !!gemKey && gemNextLiteCheck.ok,
+      eligible: gemNextLiteCheck.ok,
       model: gemNextLite,
       statusLabel: !gemNextLiteCheck.ok ? unconfirmedLabel(gemNextLite, gemNextLiteCheck.reason) : !gemKey ? "Not configured" : gem2Health.statusLabel,
       availability: !gemNextLiteCheck.ok ? "unconfirmed_skipped" : gem2Health.availability,
+      lastAttemptAt: gem2Health.lastAttemptAt,
       lastSuccessAt: gem2Health.lastSuccessAt,
+      lastFailureAt: gem2Health.lastFailureAt,
       latencyMs: gem2Health.latencyMs,
+      lastFailureLatencyMs: gem2Health.lastFailureLatencyMs,
+      errorCategory: gem2Health.errorCategory,
+      cooldownUntil: gem2Health.cooldownUntil,
       cooldownSeconds: gem2Health.cooldownSeconds,
       note: !gemNextLiteCheck.ok ? gemNextLiteCheck.reason : gem2Health.errorNote,
       liveTested: !!gem2Health.lastSuccessAt,
@@ -233,11 +282,17 @@ export function providerStatuses(): ProviderStatus[] {
       label: "Gemini 3.5 Flash-Lite",
       role: "AI (3rd)",
       configured: !!gemKey && gemFallbackCheck.ok,
+      eligible: gemFallbackCheck.ok,
       model: gemFallback,
       statusLabel: !gemKey ? "Not configured" : !gemFallbackCheck.ok ? unconfirmedLabel(gemFallback, gemFallbackCheck.reason) : gem3Health.statusLabel,
       availability: !gemFallbackCheck.ok ? "unconfirmed_skipped" : gem3Health.availability,
+      lastAttemptAt: gem3Health.lastAttemptAt,
       lastSuccessAt: gem3Health.lastSuccessAt,
+      lastFailureAt: gem3Health.lastFailureAt,
       latencyMs: gem3Health.latencyMs,
+      lastFailureLatencyMs: gem3Health.lastFailureLatencyMs,
+      errorCategory: gem3Health.errorCategory,
+      cooldownUntil: gem3Health.cooldownUntil,
       cooldownSeconds: gem3Health.cooldownSeconds,
       note: !gemFallbackCheck.ok ? gemFallbackCheck.reason : gem3Health.errorNote,
       liveTested: !!gem3Health.lastSuccessAt,
@@ -247,11 +302,17 @@ export function providerStatuses(): ProviderStatus[] {
       label: "Groq GPT-OSS 120B",
       role: "AI (4th)",
       configured: !!groqKey && groqCheck.ok,
+      eligible: groqCheck.ok,
       model: groqModel,
       statusLabel: !groqKey ? "Not configured" : !groqCheck.ok ? "Unsupported model" : groqHealth.statusLabel,
       availability: !groqCheck.ok ? "unconfirmed_skipped" : groqHealth.availability,
+      lastAttemptAt: groqHealth.lastAttemptAt,
       lastSuccessAt: groqHealth.lastSuccessAt,
+      lastFailureAt: groqHealth.lastFailureAt,
       latencyMs: groqHealth.latencyMs,
+      lastFailureLatencyMs: groqHealth.lastFailureLatencyMs,
+      errorCategory: groqHealth.errorCategory,
+      cooldownUntil: groqHealth.cooldownUntil,
       cooldownSeconds: groqHealth.cooldownSeconds,
       note: !groqCheck.ok ? groqCheck.reason : groqHealth.errorNote,
       liveTested: !!groqHealth.lastSuccessAt,
@@ -261,11 +322,17 @@ export function providerStatuses(): ProviderStatus[] {
       label: "OpenRouter Free",
       role: "AI (5th)",
       configured: !!orKey && orOk,
+      eligible: orOk,
       model: orModel,
       statusLabel: !orKey ? "Not configured" : !orOk ? "Unsupported model" : orHealth.statusLabel,
       availability: !orOk ? "unconfirmed_skipped" : orHealth.availability,
+      lastAttemptAt: orHealth.lastAttemptAt,
       lastSuccessAt: orHealth.lastSuccessAt,
+      lastFailureAt: orHealth.lastFailureAt,
       latencyMs: orHealth.latencyMs,
+      lastFailureLatencyMs: orHealth.lastFailureLatencyMs,
+      errorCategory: orHealth.errorCategory,
+      cooldownUntil: orHealth.cooldownUntil,
       cooldownSeconds: orHealth.cooldownSeconds,
       note: orKey && !orOk ? "Model not free-tier; blocked by FREE_TIER_ONLY" : orHealth.errorNote,
       liveTested: !!orHealth.lastSuccessAt,

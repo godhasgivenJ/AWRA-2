@@ -1,10 +1,11 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { AlignLeft, ArrowUp, BookMarked, Gauge, Link2, Plus, Settings2, ShieldCheck, Telescope, X } from "lucide-react";
+import { AlignLeft, ArrowUp, BookMarked, Gauge, GitCompareArrows, Link2, Plus, RotateCcw, Settings2, ShieldCheck, Sparkles, Telescope, X } from "lucide-react";
+import { clearResearchDraft, loadResearchDraft, saveResearchDraft } from "@/lib/awra/draft";
 import { CITATION_STYLES, DEPTHS, MODES } from "@/lib/awra/mock";
-import { modeByLabel, modeDef } from "@/lib/awra/modes";
-import type { ReportLengthId } from "@/lib/awra/schema";
+import { detectProfileSuggestion, modeByLabel, modeDef, URL_RELATIONSHIP_OPTIONS } from "@/lib/awra/modes";
+import type { DepthId, ModeId, ReportLengthId, UrlRelationshipId } from "@/lib/awra/schema";
 import { LANGUAGES, loadSettings, REPORT_LENGTH_LABELS, saveSettings, TONES } from "@/lib/awra/settings";
 import { AppHeader, AppLeftSidebar } from "./app-shell";
 import { Menu } from "./menu";
@@ -27,6 +28,7 @@ export function Home() {
   const router = useRouter();
   const [url, setUrl] = useState("");
   const [extraUrls, setExtraUrls] = useState<string[]>([]);
+  const [urlRelationship, setUrlRelationship] = useState<UrlRelationshipId>("combined");
   const [question, setQuestion] = useState("");
   const [mode, setMode] = useState<string>("Website Summary");
   const [depth, setDepth] = useState<(typeof DEPTHS)[number]>("Standard");
@@ -41,19 +43,83 @@ export function Home() {
   const [mock, setMock] = useState(false);
   const [error, setError] = useState("");
   const [submitted, setSubmitted] = useState(false);
+  const [hydrated, setHydrated] = useState(false);
+  const [hasDraft, setHasDraft] = useState(false);
   const urlRef = useRef<HTMLInputElement>(null);
+  const navigatingRef = useRef(false);
+  const clearedRef = useRef(false);
 
   useEffect(() => {
     const s = loadSettings();
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrate local user settings after mount
-    setMode(modeDef(s.defaultMode).label);
-    setDepth((s.defaultDepth[0].toUpperCase() + s.defaultDepth.slice(1)) as (typeof DEPTHS)[number]);
-    setCite(s.defaultCitation === "full" ? "Fully cited" : s.defaultCitation === "list" ? "Source list only" : "Key claims cited");
-    setLengthLabel(lengthIdToLabel(s.defaultLength));
-    setCustomLength(s.defaultCustomLength || "1200 words");
-    setLanguage(s.defaultLanguage);
-    setTone(s.defaultTone);
+    const draft = loadResearchDraft();
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrate local settings and persisted draft once on mount
+    if (draft) {
+      setUrl(draft.url);
+      setExtraUrls(draft.extraUrls);
+      setUrlRelationship(draft.urlRelationship);
+      setQuestion(draft.question);
+      setMode(modeDef(draft.mode)?.label ?? modeDef(s.defaultMode).label);
+      setDepth((draft.depth[0].toUpperCase() + draft.depth.slice(1)) as (typeof DEPTHS)[number]);
+      setCite(draft.citation === "full" ? "Fully cited" : draft.citation === "list" ? "Source list only" : "Key claims cited");
+      setLengthLabel(lengthIdToLabel(draft.reportLength));
+      setCustomLength(draft.customLength || s.defaultCustomLength || "1200 words");
+      setLanguage(draft.language || s.defaultLanguage);
+      setTone(draft.tone || s.defaultTone);
+      setExt(draft.external);
+      setPdf(draft.pdf);
+      setHasDraft(Boolean(draft.url.trim() || draft.extraUrls.some((u) => u.trim()) || draft.question.trim()));
+    } else {
+      setMode(modeDef(s.defaultMode).label);
+      setDepth((s.defaultDepth[0].toUpperCase() + s.defaultDepth.slice(1)) as (typeof DEPTHS)[number]);
+      setCite(s.defaultCitation === "full" ? "Fully cited" : s.defaultCitation === "list" ? "Source list only" : "Key claims cited");
+      setLengthLabel(lengthIdToLabel(s.defaultLength));
+      setCustomLength(s.defaultCustomLength || "1200 words");
+      setLanguage(s.defaultLanguage);
+      setTone(s.defaultTone);
+    }
+    setHydrated(true);
   }, []);
+
+  const currentModeId: ModeId = modeByLabel(mode)?.id ?? "website_summary";
+  const currentCitationId: "list" | "key" | "full" =
+    cite === "Fully cited" ? "full" : cite === "Source list only" ? "list" : "key";
+
+  // Debounced persistence of research draft to localStorage (never clears on entering research plan)
+  useEffect(() => {
+    if (!hydrated) return;
+    if (clearedRef.current) {
+      clearedRef.current = false;
+      return;
+    }
+    const anyInput = Boolean(url.trim() || extraUrls.some((u) => u.trim()) || question.trim());
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- sync draft badge indicator
+    setHasDraft(anyInput);
+    const timer = setTimeout(() => {
+      if (!anyInput) return;
+      saveResearchDraft({
+        url,
+        extraUrls,
+        urlRelationship,
+        question,
+        mode: currentModeId,
+        depth: depth.toLowerCase() as DepthId,
+        reportLength: lengthLabelToId(lengthLabel),
+        customLength,
+        citation: currentCitationId,
+        language,
+        tone,
+        external: ext,
+        pdf,
+      });
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [hydrated, url, extraUrls, urlRelationship, question, currentModeId, depth, lengthLabel, customLength, currentCitationId, language, tone, ext, pdf]);
+
+  const profileSuggestion = useMemo(() => {
+    const all = [url, ...extraUrls].map((u) => u.trim()).filter((u) => URL_RE.test(u));
+    if (!all.length) return undefined;
+    return detectProfileSuggestion(all, currentModeId);
+  }, [url, extraUrls, currentModeId]);
 
   function onLengthChange(next: (typeof REPORT_LENGTH_LABELS)[number]) {
     setLengthLabel(next);
@@ -66,7 +132,7 @@ export function Home() {
   }
 
   function addExtraUrl() {
-    if (extraUrls.length >= 2) return;
+    if (extraUrls.length >= 4) return;
     setExtraUrls((prev) => [...prev, ""]);
   }
 
@@ -80,7 +146,31 @@ export function Home() {
     if (error) setError("");
   }
 
+  function resetDraft() {
+    clearedRef.current = true;
+    clearResearchDraft();
+    const s = loadSettings();
+    setUrl("");
+    setExtraUrls([]);
+    setUrlRelationship("combined");
+    setQuestion("");
+    setMode(modeDef(s.defaultMode).label);
+    setDepth((s.defaultDepth[0].toUpperCase() + s.defaultDepth.slice(1)) as (typeof DEPTHS)[number]);
+    setCite(s.defaultCitation === "full" ? "Fully cited" : s.defaultCitation === "list" ? "Source list only" : "Key claims cited");
+    setLengthLabel(lengthIdToLabel(s.defaultLength));
+    setCustomLength(s.defaultCustomLength || "1200 words");
+    setLanguage(s.defaultLanguage);
+    setTone(s.defaultTone);
+    setExt(true);
+    setPdf(true);
+    setError("");
+    setSubmitted(false);
+    setHasDraft(false);
+    urlRef.current?.focus();
+  }
+
   function start() {
+    if (navigatingRef.current) return;
     setSubmitted(true);
     if (!url.trim()) {
       setError("Enter a website URL to begin research.");
@@ -98,12 +188,33 @@ export function Home() {
       return;
     }
     setError("");
-    const cid = cite === "Fully cited" ? "full" : cite === "Source list only" ? "list" : "key";
+    navigatingRef.current = true;
+
+    const cid = currentCitationId;
     const lenId = lengthLabelToId(lengthLabel);
+    const activeRel: UrlRelationshipId = extras.length > 0 ? urlRelationship : "combined";
+
+    // Persist draft immediately before entering the research plan step
+    saveResearchDraft({
+      url: url.trim(),
+      extraUrls: extras,
+      urlRelationship: activeRel,
+      question,
+      mode: currentModeId,
+      depth: depth.toLowerCase() as DepthId,
+      reportLength: lenId,
+      customLength,
+      citation: cid,
+      language,
+      tone,
+      external: ext,
+      pdf,
+    });
+
     const p = new URLSearchParams({
       url: url.trim(),
       q: question,
-      mode: modeByLabel(mode)?.id ?? "website_summary",
+      mode: currentModeId,
       depth: depth.toLowerCase(),
       cite: cid,
       len: lenId,
@@ -116,8 +227,21 @@ export function Home() {
       p.set("clen", customLength.trim());
     }
     if (mock) p.set("mock", "1");
-    if (extras.length) p.set("x", extras.join(","));
+    if (extras.length) {
+      p.set("x", extras.join(","));
+      p.set("rel", activeRel);
+    }
     router.push(`/awra/workspace?${p}`);
+    setTimeout(() => {
+      navigatingRef.current = false;
+    }, 800);
+  }
+
+  function handleUrlInputKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) {
+      e.preventDefault();
+      start();
+    }
   }
 
   return (
@@ -161,13 +285,25 @@ export function Home() {
                   setUrl(e.target.value);
                   if (error) setError("");
                 }}
+                onKeyDown={handleUrlInputKeyDown}
                 aria-label="Website URL"
                 aria-invalid={submitted && !!error}
                 placeholder="https://example.com"
                 spellCheck={false}
                 className="h-11 min-w-[200px] flex-1 bg-transparent font-aw-mono text-[17px] text-aw-fg outline-none placeholder:text-aw-muted/55"
               />
-              {extraUrls.length < 2 && (
+              {hasDraft && (
+                <button
+                  type="button"
+                  onClick={resetDraft}
+                  title="Clear saved research draft"
+                  className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border border-aw-border/75 bg-aw-bg/60 px-3 text-[13px] font-medium text-aw-muted transition-colors hover:border-aw-muted hover:bg-aw-elevated hover:text-aw-fg"
+                >
+                  <RotateCcw size={15} />
+                  <span>Clear Draft</span>
+                </button>
+              )}
+              {extraUrls.length < 4 && (
                 <button
                   type="button"
                   onClick={addExtraUrl}
@@ -188,6 +324,7 @@ export function Home() {
                 <input
                   value={u}
                   onChange={(e) => updateExtraUrl(idx, e.target.value)}
+                  onKeyDown={handleUrlInputKeyDown}
                   aria-label={`Additional website URL ${idx + 2}`}
                   placeholder="https://competitor-or-secondary.com"
                   spellCheck={false}
@@ -204,6 +341,55 @@ export function Home() {
               </div>
             ))}
 
+            {/* Multi-URL Relationship Selector (shown only when 2+ URLs are added) */}
+            {extraUrls.length >= 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-aw-bg/45 px-4 py-2.5 sm:px-5">
+                <span className="inline-flex items-center gap-2 text-[13px] font-medium text-aw-muted">
+                  <GitCompareArrows size={15} className="text-aw-accent" />
+                  <span>Multi-URL mode:</span>
+                </span>
+                <div role="radiogroup" aria-label="Multi-URL relationship mode" className="flex flex-wrap gap-1.5">
+                  {URL_RELATIONSHIP_OPTIONS.map((opt) => {
+                    const active = urlRelationship === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        title={opt.description}
+                        onClick={() => setUrlRelationship(opt.id)}
+                        className={`h-8 rounded-md border px-2.5 text-[13px] font-medium transition-colors ${
+                          active
+                            ? "border-aw-accent/65 bg-aw-accent/15 text-aw-fg"
+                            : "border-aw-border/75 bg-aw-bg/70 text-aw-muted hover:border-aw-muted hover:text-aw-fg"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Contextual Personal / Professional Profile suggestion when profile URLs are detected */}
+            {profileSuggestion && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-aw-accent/35 bg-aw-accent/8 px-4 py-2.5 text-[13px] sm:px-5">
+                <p className="flex items-center gap-2 text-aw-fg">
+                  <Sparkles size={15} className="shrink-0 text-aw-accent" />
+                  <span>{profileSuggestion.reason}</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setMode(profileSuggestion.label)}
+                  className="h-8 shrink-0 rounded-md border border-aw-accent/60 bg-aw-bg px-3 text-[13px] font-medium text-aw-fg transition-colors hover:bg-aw-elevated"
+                >
+                  Use {profileSuggestion.label}
+                </button>
+              </div>
+            )}
+
             {/* Large optional research instruction textarea */}
             <div className="px-4 pt-4 pb-3 sm:px-5">
               <textarea
@@ -212,13 +398,16 @@ export function Home() {
                 rows={4}
                 aria-label="Research instructions"
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) start();
+                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    start();
+                  }
                 }}
                 placeholder="What do you want to know?"
                 className="block min-h-[124px] w-full resize-y bg-transparent text-[17px] leading-relaxed text-aw-fg outline-none placeholder:text-aw-muted/65"
               />
               <p className="mt-1.5 text-[13px] text-aw-muted">
-                Optional — tell AWRA what you want to investigate or focus on.
+                Optional — tell AWRA what you want to investigate or focus on. Press ⌘↵ / Ctrl+↵ to continue.
               </p>
             </div>
 
@@ -235,7 +424,10 @@ export function Home() {
                     setMode(next);
                     const m = modeByLabel(next);
                     if (m) saveSettings({ defaultMode: m.id });
-                    if ((next === "Website Comparison" || next === "Competitor Research") && extraUrls.length === 0) {
+                    if (next === "Website Comparison") {
+                      setUrlRelationship("compare");
+                      if (extraUrls.length === 0) setExtraUrls([""]);
+                    } else if (next === "Competitor Research" && extraUrls.length === 0) {
                       setExtraUrls([""]);
                     }
                   }}

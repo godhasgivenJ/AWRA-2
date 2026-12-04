@@ -12,9 +12,9 @@ import {
   redo, replaceBlocks, retrieve, TEMPLATES, undo, type DocData, type DocStyle, type TemplateId,
 } from "@/lib/awra/doc";
 import { defaultExportOptions, exportMarkdown, type ExportOptions } from "@/lib/awra/export";
-import { BUDGETS } from "@/lib/awra/modes";
+import { BUDGETS, hostOf } from "@/lib/awra/modes";
 import type { ProgressEvent, Report } from "@/lib/awra/schema";
-import { loadSettings, saveSettings } from "@/lib/awra/settings";
+import { accessTokenHeaders, loadSettings, saveSettings } from "@/lib/awra/settings";
 import { saveReportLocal, type SavedReport } from "@/lib/awra/storage";
 import { AppLeftSidebar } from "./app-shell";
 import { useAwraShell } from "./awra-root";
@@ -77,7 +77,7 @@ export function ReportWorkspace({
   const [right, setRight] = useState(true);
   const [tab, setTab] = useState<"outline" | "sources" | "info">("sources");
   const [activeN, setActiveN] = useState<number | null>(null);
-  const [menu, setMenu] = useState<"style" | "export" | null>(null);
+  const [menu, setMenu] = useState<"style" | "export" | "urls" | null>(null);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [pending, setPending] = useState<AiUi["pending"]>(null);
@@ -263,7 +263,7 @@ export function ReportWorkspace({
       const res = await fetch("/api/awra/retry", {
         method: "POST",
         signal: c.signal,
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...accessTokenHeaders() },
         body: JSON.stringify({
           report: d.report,
           reportLength: d.report.reportLength ?? loadSettings().defaultLength,
@@ -356,7 +356,7 @@ export function ReportWorkspace({
         const res = await fetch("/api/awra/edit", {
           method: "POST",
           signal: c.signal,
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", ...accessTokenHeaders() },
           body: JSON.stringify({
             action,
             instruction,
@@ -411,6 +411,24 @@ export function ReportWorkspace({
     "flex h-9 w-9 items-center justify-center rounded-md text-aw-muted transition-colors hover:bg-aw-elevated hover:text-aw-fg disabled:opacity-30 disabled:hover:bg-transparent";
   const labBtn = `${iconBtn} w-auto gap-1.5 px-3 text-[14px] font-medium`;
   const visible = d.report.sections;
+  const researchedUrls = d.report.websites.filter(Boolean);
+  const primaryDisplayHost = (() => {
+    if (mock) return researchedUrls[0] ? hostOf(researchedUrls[0]) : "Sample Preview";
+    if (!researchedUrls.length) return host && host !== "acme.example" ? host : "Research Report";
+    if (researchedUrls.length === 1) {
+      const firstEntity = d.report.plan?.targetEntities?.[0];
+      if (firstEntity?.isPlatformHosted && firstEntity.scopedPathPrefix) {
+        return `${firstEntity.domain}${firstEntity.scopedPathPrefix}`;
+      }
+      return hostOf(researchedUrls[0]);
+    }
+    const leadName =
+      d.report.plan?.targetSubject ||
+      d.report.plan?.targetEntities?.[0]?.name ||
+      d.report.urlCoverage?.[0]?.entityName ||
+      hostOf(researchedUrls[0]);
+    return `${leadName} · ${researchedUrls.length} URLs`;
+  })();
 
   return (
     <div className="flex h-screen flex-col overflow-hidden text-[15px]">
@@ -419,8 +437,8 @@ export function ReportWorkspace({
       {/* Top Navigation + Workspace Action Header */}
       <header className="relative z-30 shrink-0 border-b bg-aw-surface/92 px-3 py-2 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          {/* Left: Main left-sidebar toggle + Wordmark + host + live save status */}
-          <div className="flex min-w-0 items-center gap-2">
+          {/* Left: Main left-sidebar toggle + Wordmark + actual researched domain/entity summary + live save status */}
+          <div className="relative flex min-w-0 items-center gap-2">
             <button
               type="button"
               className={iconBtn}
@@ -431,16 +449,45 @@ export function ReportWorkspace({
               <PanelLeft size={19} />
             </button>
             <Wordmark compact />
-            <span className="hidden min-w-0 items-center gap-1.5 truncate font-aw-mono text-[13px] text-aw-muted md:flex">
+            <button
+              type="button"
+              onClick={() => setMenu((m) => (m === "urls" ? null : "urls"))}
+              aria-expanded={menu === "urls"}
+              title={researchedUrls.join("\n") || primaryDisplayHost}
+              className="hidden min-w-0 items-center gap-1.5 truncate rounded-md px-2 py-1 font-aw-mono text-[13px] text-aw-muted transition-colors hover:bg-aw-elevated hover:text-aw-fg md:flex"
+            >
               <Link2 size={14} className="shrink-0" />
-              <span className="max-w-40 truncate">{host}</span>
-            </span>
+              <span className="max-w-52 truncate">{primaryDisplayHost}</span>
+            </button>
+            {menu === "urls" && researchedUrls.length > 0 && (
+              <div className="absolute left-10 top-11 z-40 w-80 max-w-[calc(100vw-3rem)] rounded-lg border bg-aw-elevated p-3 shadow-xl shadow-black/30">
+                <p className="text-[11px] font-medium uppercase tracking-wider text-aw-muted">
+                  Researched URLs ({researchedUrls.length})
+                  {d.report.urlRelationship ? ` · ${d.report.urlRelationship.replace("_", " + ")}` : ""}
+                </p>
+                <ul className="mt-2 space-y-1.5 font-aw-mono text-[12px]">
+                  {researchedUrls.map((u, idx) => {
+                    const cov = d.report.urlCoverage?.[idx];
+                    return (
+                      <li key={u} className="rounded border bg-aw-bg/65 px-2.5 py-1.5">
+                        <p className="truncate text-aw-fg" title={u}>{u}</p>
+                        {cov && (
+                          <p className="text-[11px] text-aw-muted">
+                            {cov.entityName} · {cov.role} · {cov.pagesRetrieved}/{cov.pagesAttempted} pages
+                          </p>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
             {mock && (
               <span
                 title="Mock sample · zero external API calls"
                 className="hidden shrink-0 whitespace-nowrap rounded border border-aw-accent/50 px-2 py-0.5 text-[11px] text-aw-accent sm:inline"
               >
-                Mock
+                Sample Preview
               </span>
             )}
             <span

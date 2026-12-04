@@ -12,6 +12,8 @@ import {
   type ResearchRequest,
   type RetryContext,
   type SourceOut,
+  type UrlCoverage,
+  type UrlRelationshipId,
 } from "../schema.ts";
 import { statementClass, type Passage } from "./evidence.ts";
 import { statusFor } from "./verify.ts";
@@ -238,9 +240,29 @@ export function buildUserMessage(a: {
     citationStyle: a.req.citation,
     notes: a.plan.notes,
     officialDomains: a.domains,
+    ...(a.plan.targetEntities?.length
+      ? {
+          identifiedTargets: a.plan.targetEntities.map((te) => ({
+            url: te.url,
+            subject: te.name,
+            kind: te.kind,
+            ...(te.hostPlatform ? { hostedOn: te.hostPlatform, rule: `Research ONLY "${te.name}", NEVER ${te.hostPlatform}'s corporate business model.` } : {}),
+          })),
+        }
+      : {}),
+    ...(a.plan.urlRelationship && a.plan.sites.length > 1
+      ? {
+          multiUrlRule:
+            a.plan.urlRelationship === "compare"
+              ? "Compare each submitted target independently using consistent criteria and structured comparison tables. Write 'Not available' for missing facts; never invent data."
+              : a.plan.urlRelationship === "primary_references"
+                ? `Treat ${a.plan.sites[0]} as the primary subject and additional URLs as supporting references; clearly note the role of each URL.`
+                : "Synthesize evidence across all submitted URLs. Explicitly clarify whether the URLs describe the same entity, related entities, or distinct subjects—never merge conflicting identities without supporting evidence.",
+        }
+      : {}),
     ...(a.claimRefPrefix ? { claimRefNaming: `Prefix every claim ref in this batch with "${a.claimRefPrefix}" (e.g. "${a.claimRefPrefix}1", "${a.claimRefPrefix}2").` } : {}),
     ...(a.omitSummaryAndFindings ? { batchInstruction: "Continuation batch: generate ONLY the listed expectedSections and their supporting claims/missingInformation. Leave executiveSummary.text empty and keyFindings as []." } : {}),
-    ...(["comparison", "competitor", "product_pricing"].includes(a.plan.mode)
+    ...(["comparison", "competitor", "product_pricing"].includes(a.plan.mode) || a.plan.urlRelationship === "compare"
       ? {
           tableRules:
             "Include structured markdown-free table blocks comparing tiers or entities across identical criteria. Use 'Not available' for undisclosed cells; never guess. State currency and billing period (monthly vs annual) on every price.",
@@ -509,6 +531,10 @@ export type AssembleArgs = {
   preserveId?: string;
   truncatedOutput?: boolean;
   batchedCalls?: number;
+  urlCoverage?: UrlCoverage[];
+  urlRelationship?: UrlRelationshipId;
+  coverageStatus?: "complete" | "limited";
+  sourceStats?: { collected: number; relevant: number; rejected: number };
   now?: Date;
 };
 
@@ -732,17 +758,22 @@ export function assembleReport(a: AssembleArgs): Report {
       ? `Requested length (${lengthSpec.label}) exceeded what collected factual evidence could support (${wordCount} words generated without filler).`
       : null;
 
+  const isLimitedCoverage =
+    a.coverageStatus === "limited" ||
+    (!!a.ai && (a.passages.length < 4 || a.sources.length < 1 || (a.plan.sections.length >= 4 && sections.length <= 1)));
+
   const snippetOnly = a.sources.filter((s) => s.completeness === "search_snippet_only").length;
   const limitations = [
     ...(a.partialReason ? [`Partial report: ${a.partialReason}`] : []),
+    ...(isLimitedCoverage ? ["Limited coverage: retrieved public evidence supported only a brief report; unsupported planned sections were omitted rather than padded."] : []),
     ...(a.truncatedOutput ? ["Model output reached its completion token ceiling; tail sections may be condensed."] : []),
     ...(lengthShortfallNote ? [lengthShortfallNote] : []),
     ...(snippetOnly ? [`${snippetOnly} source(s) are search-result snippets only and were not read in full.`] : []),
     ...a.failures.map((f) => `Could not retrieve ${f.url} (${f.code}).`),
-    ...a.warnings.filter((w) => /budget|cooling|quota|rate|failed|skipped/i.test(w)),
+    ...a.warnings.filter((w) => /budget|cooling|quota|rate|failed|skipped|filtered/i.test(w)),
     ...(stats.badRefs ? [`${stats.badRefs} AI evidence reference(s) did not match collected evidence and were discarded.`] : []),
     ...(stats.droppedChart ? [`${stats.droppedChart} chart data point(s) were removed because their values were not found in cited evidence.`] : []),
-    ...a.plan.notes.filter((n) => /audit|public evidence/i.test(n)),
+    ...a.plan.notes.filter((n) => /audit|public evidence|personal public profile|exceed/i.test(n)),
     "Official statements are the organisation's own claims. Evidence statuses are rule-based and are not confidence scores.",
     "Citations map to retrieved excerpts; interpretations are labelled as inference.",
   ];
@@ -774,20 +805,34 @@ export function assembleReport(a: AssembleArgs): Report {
 
   const methodology = [
     `Mode: ${a.plan.modeLabel}; depth: ${a.req.depth}; target length: ${lengthSpec.label}. Budgets: ${a.usage.used.page ?? 0}/${a.usage.limits.page} pages, ${a.usage.used.search ?? 0}/${a.usage.limits.search} searches, ${a.usage.used.ai ?? 0}/${a.usage.limits.ai} AI attempts.`,
-    `${a.sources.filter((s) => s.completeness !== "search_snippet_only").length} page/document sources read; ${snippetOnly} snippet-only sources; ${a.passages.length} evidence passages selected deterministically across ${a.plan.topics.length} objectives.`,
-    "Pages discovered by deterministic URL/anchor scoring (robots.txt respected); search results filtered deterministically for entity relevance.",
+    `${a.sources.filter((s) => s.completeness !== "search_snippet_only").length} page/document sources read; ${snippetOnly} snippet-only sources; ${a.passages.length} evidence passages selected deterministically across ${a.plan.topics.length} objectives.${a.sourceStats ? ` (${a.sourceStats.relevant} relevant of ${a.sourceStats.collected} collected; ${a.sourceStats.rejected} off-topic rejected).` : ""}`,
+    "Pages discovered by deterministic entity-scoped URL/anchor scoring (robots.txt respected); search results filtered deterministically for target entity relevance.",
+    ...(a.urlCoverage && a.urlCoverage.length > 1
+      ? [
+          `Per-URL coverage (${a.urlRelationship ?? "combined"}): ` +
+            a.urlCoverage
+              .map((c) => `${c.entityName} [${c.role}: ${c.pagesRetrieved}/${c.pagesAttempted} pages, ${c.relevantSources} relevant sources]`)
+              .join("; "),
+        ]
+      : []),
     a.ai
       ? `${a.batchedCalls && a.batchedCalls > 1 ? `${a.batchedCalls} bounded synthesis calls` : "Structured synthesis"} produced the draft${wordCount ? ` (~${wordCount} words)` : ""}; claim IDs, citation numbers, statuses and URLs were verified programmatically.`
       : "Evidence-only partial output: no AI synthesis was applied.",
   ];
 
+  const primaryTitleLabel = a.plan.targetEntities?.[0]?.name || websites[0];
+
   const report: Report = {
     id:
       a.preserveId ||
       "rpt_" + createHash("sha1").update(websites.join("|") + a.req.mode + a.req.depth + t.toISOString()).digest("hex").slice(0, 12),
-    title: (a.ai?.title || `${a.plan.modeLabel}: ${websites[0]}`).slice(0, 200),
+    title: (a.ai?.title || `${a.plan.modeLabel}: ${primaryTitleLabel}`).slice(0, 200),
     researchDate: t.toISOString(),
     websites,
+    urlRelationship: a.urlRelationship ?? a.plan.urlRelationship,
+    urlCoverage: a.urlCoverage,
+    coverageStatus: isLimitedCoverage ? "limited" : "complete",
+    sourceStats: a.sourceStats,
     mode: a.req.mode,
     modeLabel: a.plan.modeLabel,
     depth: a.req.depth,

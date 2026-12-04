@@ -44,6 +44,13 @@ export function Menu<T extends string>({
         aria-expanded={open}
         aria-label={label}
         onClick={() => setOpen((o) => !o)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            e.stopPropagation();
+            setOpen((o) => !o);
+          }
+        }}
         className={`flex h-10 items-center gap-2 rounded-md border px-3 text-[15px] transition-colors ${
           open
             ? "border-aw-muted bg-aw-elevated text-aw-fg"
@@ -68,6 +75,14 @@ export function Menu<T extends string>({
                 onClick={() => {
                   onChange(o);
                   setOpen(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onChange(o);
+                    setOpen(false);
+                  }
                 }}
                 className="flex w-full items-center justify-between gap-4 whitespace-nowrap rounded-md px-2.5 py-2 text-left text-[15px] transition-colors hover:bg-aw-surface"
               >

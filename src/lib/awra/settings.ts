@@ -78,3 +78,31 @@ export function saveSettings(next: Partial<UserSettings>): { ok: boolean; settin
 }
 
 export const defaultTemplateFromSettings = (): TemplateId => loadSettings().defaultTemplate;
+
+const SESSION_TOKEN_KEY = "awra:access-token";
+
+/** Optional deployment access token stored ONLY in sessionStorage (cleared on tab close; never stores provider API keys). */
+export function loadAccessToken(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return (window.sessionStorage.getItem(SESSION_TOKEN_KEY) ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function saveAccessToken(token: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const clean = token.trim().slice(0, 200);
+    if (clean) window.sessionStorage.setItem(SESSION_TOKEN_KEY, clean);
+    else window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+export function accessTokenHeaders(): Record<string, string> {
+  const token = loadAccessToken();
+  return token ? { "x-awra-token": token } : {};
+}

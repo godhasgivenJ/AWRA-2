@@ -12,7 +12,7 @@ import {
 } from "@/lib/awra/export";
 import { BUDGETS, MODE_DEFS } from "@/lib/awra/modes";
 import type { ModeId, ProgressEvent, Report } from "@/lib/awra/schema";
-import { loadSettings } from "@/lib/awra/settings";
+import { accessTokenHeaders, loadSettings } from "@/lib/awra/settings";
 import {
   deleteSavedReport, duplicateSavedReport, importReportBackup, listSavedReports,
   renameSavedReport, saveReportLocal, type HistorySort, type HistoryStatusFilter, type SavedReport,
@@ -151,7 +151,7 @@ export function HistoryView({ heading = "Saved Reports" }: { heading?: string })
       const prefs = loadSettings();
       const res = await fetch("/api/awra/retry", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...accessTokenHeaders() },
         body: JSON.stringify({
           report: r.doc.report,
           reportLength: r.reportLength ?? prefs.defaultLength,

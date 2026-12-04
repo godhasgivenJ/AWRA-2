@@ -18,11 +18,47 @@ export class Budget {
   reportedUsage = { input: 0, output: 0, total: 0 };
   warnings: string[] = [];
   private ctl = new AbortController();
+  private startedAt = Date.now();
+  private jobDeadlineAt?: number;
 
   constructor(public depth: Depth = "quick") { this.limits = { ...LIMITS[depth] }; }
 
   get signal() { return this.ctl.signal; }
   cancel() { this.ctl.abort(); }
+
+  /** Sets a job-level execution deadline used to partition collection vs AI synthesis time safely. */
+  setJobDeadline(maxDurationMs?: number) {
+    if (maxDurationMs && maxDurationMs > 0) {
+      this.startedAt = Date.now();
+      this.jobDeadlineAt = this.startedAt + maxDurationMs;
+    }
+  }
+
+  /** Remaining milliseconds until the overall research job deadline (Infinity when unbounded). */
+  remainingJobMs(): number {
+    if (!this.jobDeadlineAt) return Number.POSITIVE_INFINITY;
+    return Math.max(0, this.jobDeadlineAt - Date.now());
+  }
+
+  /**
+   * Remaining milliseconds available for collection/search BEFORE entering the reserved AI synthesis window.
+   * Ensures slow websites cannot starve external search, AI fallback, or final report generation.
+   */
+  remainingCollectionMs(aiReserveMs = 26_000): number {
+    if (!this.jobDeadlineAt) return Number.POSITIVE_INFINITY;
+    const total = Math.max(1, this.jobDeadlineAt - this.startedAt);
+    const reserve = Math.min(aiReserveMs, Math.floor(total * 0.45));
+    return Math.max(0, this.jobDeadlineAt - reserve - Date.now());
+  }
+
+  /** Bounded per-request timeout that never exceeds the allowed remaining phase/job window. */
+  boundedTimeout(desiredMs: number, opts: { phase?: "collection" | "ai"; minMs?: number; aiReserveMs?: number } = {}): number {
+    const phase = opts.phase ?? "collection";
+    const minMs = opts.minMs ?? 2_500;
+    const rem = phase === "collection" ? this.remainingCollectionMs(opts.aiReserveMs) : Math.max(0, this.remainingJobMs() - 2_000);
+    if (!Number.isFinite(rem)) return desiredMs;
+    return Math.max(minMs, Math.min(desiredMs, rem));
+  }
 
   consume(kind: Kind, n = 1) {
     if (this.ctl.signal.aborted) throw new AwraError("CANCELLED", "Research cancelled");

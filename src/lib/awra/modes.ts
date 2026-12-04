@@ -1,7 +1,23 @@
-// Deterministic mode templates, entity-anchored query builder, length specs, and plan builder. Client-safe, zero network.
-import { MODE_IDS, type DepthId, type ModeId, type Plan, type ReportLengthId, type RequestInput } from "./schema";
+// Deterministic mode templates, entity-aware URL identification, query builder, length specs, and plan builder. Client-safe, zero network.
+import {
+  MODE_IDS,
+  type DepthId,
+  type EntityKind,
+  type ModeId,
+  type Plan,
+  type ReportLengthId,
+  type RequestInput,
+  type TargetEntity,
+  type UrlRelationshipId,
+} from "./schema";
 
 type Disc = "product" | "company" | "competitor" | "general";
+
+export const URL_RELATIONSHIP_OPTIONS: { id: UrlRelationshipId; label: string; description: string }[] = [
+  { id: "combined", label: "Combined Research", description: "Research every URL and synthesize evidence into one report without merging conflicting identities." },
+  { id: "compare", label: "Compare Websites", description: "Research each target independently using consistent criteria and comparison tables." },
+  { id: "primary_references", label: "Primary + References", description: "Treat the first URL as the main subject and use additional URLs as supporting references." },
+];
 
 export type ModeDef = {
   id: ModeId;
@@ -42,21 +58,336 @@ export function hostOf(u: string): string {
   }
 }
 
-/** Derives a human-readable entity/brand anchor from a domain + optional discovered site title/org. */
-export function resolveEntityInfo(urlOrHost: string, discoveredOrg?: string, discoveredTitle?: string): {
-  domain: string;
-  name: string;
-  parent?: string;
-  queryAnchor: string;
-  terms: string[];
-} {
-  const domain = hostOf(urlOrHost);
+const GITHUB_RESERVED = new Set([
+  "features", "enterprise", "pricing", "about", "team", "sponsors", "explore", "topics",
+  "trending", "collections", "events", "marketplace", "security", "customer-stories",
+  "solutions", "resources", "login", "signup", "join", "settings", "orgs", "apps", "docs",
+]);
+
+function humanizeSlug(slug: string, stripTrailingId = false): string {
+  let clean = decodeURIComponent(slug).replace(/^@+/, "").trim();
+  if (stripTrailingId) {
+    // Strip LinkedIn-style random trailing hex/digit hash segments (e.g. "jonathan-rony-4b82a190")
+    clean = clean.replace(/-[0-9a-f]{6,}$/i, "").replace(/-\d{4,}$/, "");
+  }
+  const parts = clean.split(/[-_]+/).filter(Boolean);
+  if (!parts.length) return clean;
+  return parts.map((w) => (w.length <= 2 && /^[a-z]+$/i.test(w) ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1))).join(" ");
+}
+
+function cleanPageLabel(raw?: string, excludeHostWords: string[] = []): string {
+  if (!raw) return "";
+  // Extract real name from patterns like "godhasgivenJ (Jonathan Rony) · GitHub" or "Jonathan Rony | LinkedIn"
+  const ghParen = /^[\w.-]+\s*\(([^()]{2,60})\)\s*(?:[·|—–-]\s*GitHub)?$/i.exec(raw.trim());
+  if (ghParen?.[1]) return ghParen[1].trim();
+  const seg = raw.split(/\s+[|·—–]\s+|\s+-\s+/)[0]?.trim() ?? "";
+  if (seg.length < 2 || seg.length > 70) return "";
+  if (/^(home|welcome|index|official|login|sign in|sign up|join|page not found|404)$/i.test(seg)) return "";
+  const low = seg.toLowerCase();
+  if (excludeHostWords.some((w) => low === w.toLowerCase())) return "";
+  return seg;
+}
+
+export type EntityHints = {
+  org?: string;
+  title?: string;
+  h1?: string;
+  profileName?: string;
+  userSubject?: string;
+};
+
+/**
+ * Deterministic, path-aware target entity identification.
+ * Distinguishes the actual researched subject (person, developer, repository, company profile, creator,
+ * product listing, article) from the hosting platform (GitHub, LinkedIn, YouTube, Medium, Amazon, etc.).
+ * Never substitutes the hosting platform as the research target.
+ */
+export function resolveEntityInfo(
+  urlOrHost: string,
+  discoveredOrg?: string,
+  discoveredTitle?: string,
+  extraHints?: Omit<EntityHints, "org" | "title">,
+): TargetEntity {
+  const normalizedUrl = /^https?:\/\//i.test(urlOrHost.trim()) ? urlOrHost.trim() : `https://${urlOrHost.trim()}`;
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(normalizedUrl);
+  } catch {
+    parsed = null;
+  }
+  const domain = parsed ? parsed.hostname.toLowerCase().replace(/^www\./, "") : hostOf(urlOrHost);
+  const pathSegments = parsed ? parsed.pathname.split("/").filter(Boolean) : [];
+  const lowSegs = pathSegments.map((s) => s.toLowerCase());
+  const userSubject = extraHints?.userSubject?.trim() || "";
+
+  const finishPlatform = (opts: {
+    name: string;
+    kind: EntityKind;
+    hostPlatform: string;
+    handle?: string;
+    scopedPathPrefix?: string;
+    excludedPlatformTerms: string[];
+    ambiguous?: boolean;
+    extraTerms?: string[];
+  }): TargetEntity => {
+    const resolvedName = userSubject || opts.name;
+    const handle = opts.handle;
+    const distinctHandle = handle && handle.toLowerCase() !== resolvedName.toLowerCase() ? handle : undefined;
+    const anchorParts = [`"${resolvedName}"`];
+    if (distinctHandle) anchorParts.push(`"${distinctHandle}"`);
+    const queryAnchor = anchorParts.join(" ");
+    const rawTerms = [
+      resolvedName.toLowerCase(),
+      ...(distinctHandle ? [distinctHandle.toLowerCase()] : []),
+      ...(opts.extraTerms ?? []).map((t) => t.toLowerCase()),
+    ].filter((t) => t.length >= 2 && !opts.excludedPlatformTerms.includes(t));
+
+    return {
+      url: parsed ? parsed.toString() : normalizedUrl,
+      domain,
+      name: resolvedName,
+      kind: opts.kind,
+      isPlatformHosted: true,
+      hostPlatform: opts.hostPlatform,
+      handle,
+      scopedPathPrefix: opts.scopedPathPrefix,
+      ambiguous: opts.ambiguous,
+      queryAnchor,
+      terms: [...new Set(rawTerms)],
+      excludedPlatformTerms: [...new Set(opts.excludedPlatformTerms.map((t) => t.toLowerCase()))],
+    };
+  };
+
+  // 1. GitHub: github.com/{user} or github.com/{owner}/{repo}
+  if (domain === "github.com" && pathSegments.length >= 1 && !GITHUB_RESERVED.has(lowSegs[0])) {
+    const owner = pathSegments[0];
+    const excl = ["github", "github.com", "github enterprise", "github copilot"];
+    if (pathSegments.length >= 2 && !["repositories", "projects", "packages", "stars", "followers", "following"].includes(lowSegs[1])) {
+      const repo = pathSegments[1];
+      const fullRepo = `${owner}/${repo}`;
+      const pageLabel = cleanPageLabel(extraHints?.h1 || discoveredTitle, excl);
+      return finishPlatform({
+        name: fullRepo,
+        kind: "repository",
+        hostPlatform: "GitHub",
+        handle: owner,
+        scopedPathPrefix: `/${owner}/${repo}`,
+        excludedPlatformTerms: excl,
+        extraTerms: [repo, owner, fullRepo, ...(pageLabel ? [pageLabel] : [])],
+      });
+    }
+    const profileLabel =
+      cleanPageLabel(extraHints?.profileName, excl) ||
+      cleanPageLabel(discoveredTitle, excl) ||
+      cleanPageLabel(extraHints?.h1, excl);
+    const displayName = profileLabel && profileLabel.toLowerCase() !== owner.toLowerCase() ? profileLabel : owner;
+    return finishPlatform({
+      name: displayName,
+      kind: "person_or_org_profile",
+      hostPlatform: "GitHub",
+      handle: owner,
+      scopedPathPrefix: `/${owner}`,
+      excludedPlatformTerms: excl,
+      ambiguous: !profileLabel,
+      extraTerms: [owner, displayName, ...(profileLabel ? [profileLabel] : [])],
+    });
+  }
+
+  // 2. LinkedIn: linkedin.com/in/{slug} or linkedin.com/company/{slug}
+  if (domain === "linkedin.com" && pathSegments.length >= 2) {
+    const excl = ["linkedin", "linkedin.com", "linkedin corporation"];
+    if (lowSegs[0] === "in") {
+      const slug = pathSegments[1];
+      const humanized = humanizeSlug(slug, true);
+      const pageLabel = cleanPageLabel(extraHints?.profileName || discoveredTitle || extraHints?.h1, excl);
+      const displayName = pageLabel || humanized;
+      return finishPlatform({
+        name: displayName,
+        kind: "person_profile",
+        hostPlatform: "LinkedIn",
+        handle: slug,
+        scopedPathPrefix: `/in/${slug}`,
+        excludedPlatformTerms: excl,
+        extraTerms: [displayName, humanized, slug],
+      });
+    }
+    if (lowSegs[0] === "company" || lowSegs[0] === "school") {
+      const slug = pathSegments[1];
+      const humanized = humanizeSlug(slug, false);
+      const pageLabel = cleanPageLabel(discoveredTitle || extraHints?.h1, excl);
+      return finishPlatform({
+        name: pageLabel || humanized,
+        kind: "company_profile",
+        hostPlatform: "LinkedIn",
+        handle: slug,
+        scopedPathPrefix: `/${lowSegs[0]}/${slug}`,
+        excludedPlatformTerms: excl,
+        extraTerms: [pageLabel || humanized, humanized, slug],
+      });
+    }
+  }
+
+  // 3. YouTube: youtube.com/@handle, /c/name, /channel/id, /user/name
+  if ((domain === "youtube.com" || domain === "m.youtube.com") && pathSegments.length >= 1) {
+    const excl = ["youtube", "youtube.com", "google"];
+    if (pathSegments[0].startsWith("@") || (["c", "channel", "user"].includes(lowSegs[0]) && pathSegments[1])) {
+      const handle = pathSegments[0].startsWith("@") ? pathSegments[0].slice(1) : pathSegments[1];
+      const prefix = pathSegments[0].startsWith("@") ? `/${pathSegments[0]}` : `/${pathSegments[0]}/${pathSegments[1]}`;
+      const pageLabel = cleanPageLabel(extraHints?.profileName || discoveredTitle || extraHints?.h1, excl);
+      return finishPlatform({
+        name: pageLabel || humanizeSlug(handle),
+        kind: "creator_profile",
+        hostPlatform: "YouTube",
+        handle,
+        scopedPathPrefix: prefix,
+        excludedPlatformTerms: excl,
+        extraTerms: [handle, pageLabel || humanizeSlug(handle)],
+      });
+    }
+  }
+
+  // 4. Medium: medium.com/@author or medium.com/publication/article-slug
+  if (domain === "medium.com" && pathSegments.length >= 1) {
+    const excl = ["medium", "medium.com"];
+    if (pathSegments[0].startsWith("@")) {
+      const handle = pathSegments[0].slice(1);
+      if (pathSegments.length >= 2) {
+        const artName = cleanPageLabel(extraHints?.h1 || discoveredTitle, excl) || humanizeSlug(pathSegments[1], true);
+        return finishPlatform({
+          name: artName,
+          kind: "article",
+          hostPlatform: "Medium",
+          handle,
+          scopedPathPrefix: `/${pathSegments[0]}/${pathSegments[1]}`,
+          excludedPlatformTerms: excl,
+          extraTerms: [artName, handle],
+        });
+      }
+      const pageLabel = cleanPageLabel(extraHints?.profileName || discoveredTitle || extraHints?.h1, excl);
+      return finishPlatform({
+        name: pageLabel || humanizeSlug(handle),
+        kind: "author_profile",
+        hostPlatform: "Medium",
+        handle,
+        scopedPathPrefix: `/${pathSegments[0]}`,
+        excludedPlatformTerms: excl,
+        extraTerms: [handle, pageLabel || humanizeSlug(handle)],
+      });
+    }
+  }
+
+  // 5. X / Twitter, GitLab, HuggingFace, Dev.to, npm, PyPI
+  if ((domain === "x.com" || domain === "twitter.com") && pathSegments.length === 1 && !["home", "explore", "search", "login", "i"].includes(lowSegs[0])) {
+    const handle = pathSegments[0].replace(/^@/, "");
+    const excl = ["x.com", "twitter", "twitter.com"];
+    const pageLabel = cleanPageLabel(extraHints?.profileName || discoveredTitle, excl);
+    return finishPlatform({
+      name: pageLabel || handle,
+      kind: "person_or_org_profile",
+      hostPlatform: "X",
+      handle,
+      scopedPathPrefix: `/${handle}`,
+      excludedPlatformTerms: excl,
+      ambiguous: !pageLabel,
+      extraTerms: [handle, ...(pageLabel ? [pageLabel] : [])],
+    });
+  }
+
+  if ((domain === "gitlab.com" || domain === "huggingface.co") && pathSegments.length >= 1 && !["explore", "pricing", "docs", "models", "datasets", "spaces"].includes(lowSegs[0])) {
+    const hostPlatform = domain === "gitlab.com" ? "GitLab" : "Hugging Face";
+    const excl = [hostPlatform.toLowerCase(), domain];
+    const owner = pathSegments[0];
+    if (pathSegments.length >= 2) {
+      const repo = pathSegments[1];
+      return finishPlatform({
+        name: `${owner}/${repo}`,
+        kind: "repository",
+        hostPlatform,
+        handle: owner,
+        scopedPathPrefix: `/${owner}/${repo}`,
+        excludedPlatformTerms: excl,
+        extraTerms: [repo, owner, `${owner}/${repo}`],
+      });
+    }
+    return finishPlatform({
+      name: cleanPageLabel(extraHints?.profileName || discoveredTitle, excl) || owner,
+      kind: "person_or_org_profile",
+      hostPlatform,
+      handle: owner,
+      scopedPathPrefix: `/${owner}`,
+      excludedPlatformTerms: excl,
+      ambiguous: !extraHints?.profileName,
+      extraTerms: [owner],
+    });
+  }
+
+  // 6. Product listing URLs on marketplaces / review directories
+  const isProductMarketplace =
+    (/^amazon\./.test(domain) && /\/(dp|gp\/product)\//i.test(parsed?.pathname ?? "")) ||
+    (domain === "producthunt.com" && ["posts", "products"].includes(lowSegs[0] ?? "")) ||
+    (domain === "g2.com" && lowSegs[0] === "products" && pathSegments[1]) ||
+    (domain === "apps.apple.com" && pathSegments.includes("app")) ||
+    (domain === "play.google.com" && lowSegs[0] === "store" && lowSegs[1] === "apps");
+  if (isProductMarketplace) {
+    const platformLabel = domain.split(".")[0];
+    const excl = [platformLabel, domain];
+    const slugSeg =
+      domain === "producthunt.com" || domain === "g2.com"
+        ? pathSegments[1]
+        : /^amazon\./.test(domain) && pathSegments[0] !== "dp" && pathSegments[0] !== "gp"
+          ? pathSegments[0]
+          : pathSegments[pathSegments.length - 1];
+    const prodName = cleanPageLabel(extraHints?.h1 || discoveredTitle, excl) || humanizeSlug(slugSeg || domain);
+    return finishPlatform({
+      name: prodName,
+      kind: "product_listing",
+      hostPlatform: platformLabel[0].toUpperCase() + platformLabel.slice(1),
+      scopedPathPrefix: parsed?.pathname,
+      excludedPlatformTerms: excl,
+      extraTerms: [prodName],
+    });
+  }
+
+  // 7. Article URLs on publications / blogs / Substack
+  const isArticlePath =
+    (domain.endsWith(".substack.com") && lowSegs[0] === "p" && pathSegments[1]) ||
+    (pathSegments.length >= 2 && ["article", "articles", "blog", "post", "posts", "news", "story"].includes(lowSegs[0]) && pathSegments[pathSegments.length - 1].length >= 8);
+  if (isArticlePath && !KNOWN_ENTITY_MAP[domain]) {
+    const pubStem = domain.split(".")[0];
+    const slugSeg = pathSegments[pathSegments.length - 1];
+    const artName = cleanPageLabel(extraHints?.h1 || discoveredTitle, [pubStem, domain]) || humanizeSlug(slugSeg, true);
+    return {
+      url: parsed ? parsed.toString() : normalizedUrl,
+      domain,
+      name: userSubject || artName,
+      kind: "article",
+      isPlatformHosted: true,
+      hostPlatform: pubStem[0].toUpperCase() + pubStem.slice(1),
+      scopedPathPrefix: parsed?.pathname,
+      queryAnchor: `"${userSubject || artName}"`,
+      terms: [...new Set([(userSubject || artName).toLowerCase(), artName.toLowerCase()])],
+      excludedPlatformTerms: [pubStem.toLowerCase(), domain],
+    };
+  }
+
+  // 8. Standard known or independent website / company domain
   const known = KNOWN_ENTITY_MAP[domain];
   if (known) {
-    const queryAnchor = known.parent ? `"${known.parent}" "${known.name}"` : `"${known.name}" (${domain})`;
-    const terms = [known.name, ...(known.parent ? [known.parent] : []), domain, ...(known.aliases ?? [])]
+    const name = userSubject || known.name;
+    const queryAnchor = known.parent && !userSubject ? `"${known.parent}" "${name}"` : `"${name}" (${domain})`;
+    const terms = [name, ...(known.parent ? [known.parent] : []), domain, ...(known.aliases ?? [])]
       .map((x) => x.toLowerCase());
-    return { domain, name: known.name, parent: known.parent, queryAnchor, terms };
+    return {
+      url: parsed ? parsed.toString() : normalizedUrl,
+      domain,
+      name,
+      kind: "website",
+      isPlatformHosted: false,
+      parent: known.parent,
+      queryAnchor,
+      terms: [...new Set(terms)],
+      excludedPlatformTerms: [],
+    };
   }
 
   const parts = domain.split(".");
@@ -69,20 +400,42 @@ export function resolveEntityInfo(urlOrHost: string, discoveredOrg?: string, dis
     .map((w) => (w.length <= 3 ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1)))
     .join(" ");
 
-  const cleanDiscovered = (s?: string) => {
-    if (!s) return "";
-    const firstSeg = s.split(/\s+[|—–\-:]\s+/)[0]?.trim() ?? "";
-    return firstSeg.length >= 2 && firstSeg.length <= 36 && !/home|welcome|index|official|login/i.test(firstSeg)
-      ? firstSeg
-      : "";
-  };
-
-  const name = cleanDiscovered(discoveredTitle) || fallbackName || domain;
-  const org = cleanDiscovered(discoveredOrg);
+  const name = userSubject || cleanPageLabel(discoveredTitle) || fallbackName || domain;
+  const org = cleanPageLabel(discoveredOrg);
   const parent = org && org.toLowerCase() !== name.toLowerCase() ? org : undefined;
   const queryAnchor = parent ? `"${parent}" "${name}" (${domain})` : `"${name}" (${domain})`;
   const terms = [...new Set([name.toLowerCase(), stem.toLowerCase(), domain, ...(parent ? [parent.toLowerCase()] : [])])];
-  return { domain, name, parent, queryAnchor, terms };
+  return {
+    url: parsed ? parsed.toString() : normalizedUrl,
+    domain,
+    name,
+    kind: "website",
+    isPlatformHosted: false,
+    parent,
+    queryAnchor,
+    terms,
+    excludedPlatformTerms: [],
+  };
+}
+
+/** Suggests Personal / Professional Profile mode when submitted URLs look like personal public profiles. */
+export function detectProfileSuggestion(
+  urls: string[],
+  currentMode: ModeId,
+): { id: ModeId; label: string; reason: string } | undefined {
+  if (currentMode === "personal_profile") return undefined;
+  const entities = urls.filter((u) => u.trim()).map((u) => resolveEntityInfo(u));
+  const profileKinds: EntityKind[] = ["person_profile", "person_or_org_profile", "creator_profile", "author_profile"];
+  const profileCount = entities.filter((e) => profileKinds.includes(e.kind)).length;
+  if (profileCount === 0 || profileCount < Math.ceil(entities.length / 2)) return undefined;
+  const isCommercialMode = ["business_model", "company_profile", "product_pricing", "competitor"].includes(currentMode);
+  return {
+    id: "personal_profile",
+    label: "Personal / Professional Profile",
+    reason: isCommercialMode
+      ? "Submitted URLs appear to be personal public profiles rather than a company website. Switch to Personal / Professional Profile for accurate public profile research."
+      : "Submitted URLs appear to be personal public profiles. Personal / Professional Profile focuses on public work experience, skills, projects, and repositories.",
+  };
 }
 
 export const MODE_DEFS: ModeDef[] = [
@@ -185,6 +538,45 @@ export const MODE_DEFS: ModeDef[] = [
       "Technology, Partnerships, and Ecosystem",
       "Governance, Trust, and Compliance Disclosures",
     ],
+  },
+  {
+    id: "personal_profile",
+    label: "Personal / Professional Profile",
+    disc: "general",
+    categories: ["about", "products", "docs", "news"],
+    objectives: [
+      "Public professional identity, name, and verified public profile handles",
+      "Professional headline, summary bio, and stated specialization",
+      "Publicly listed technical and professional skills",
+      "Public work experience, roles, and affiliated organizations",
+      "Public education background, degrees, and certifications when listed",
+      "Public software repositories, primary programming languages, and open-source activity",
+      "Published projects, demos, applications, and portfolio highlights",
+      "Technical contributions, notable releases, or engineering focus areas",
+      "Public professional achievements, awards, talks, or publications",
+      "Publicly documented professional interests and communities",
+      "Available public links, personal website, and cross-referenced profiles",
+      "Profile accessibility, identity corroboration across URLs, and documented gaps",
+    ],
+    queries: [
+      "{e} developer profile projects portfolio",
+      "{e} software repositories github open source contributions",
+      "{e} work experience education skills public profile",
+      "{e} published projects talks articles achievements",
+      "{e} professional links website background",
+    ],
+    sections: [
+      "Public Professional Identity and Headline",
+      "Publicly Listed Skills and Technical Focus",
+      "Work Experience and Education",
+      "Public Software Repositories and Projects",
+      "Technical Contributions and Portfolio",
+      "Public Achievements and Documented Interests",
+      "Available Public Links and Profile Verification",
+      "Access Limitations and Missing Public Information",
+    ],
+    disclaimer:
+      "Public professional information only: never invent personal facts, never infer private or sensitive attributes, and never merge two profiles as the same individual unless public evidence explicitly links them. Clearly disclose any inaccessible or ambiguous profiles.",
   },
   {
     id: "product_pricing",
@@ -706,7 +1098,7 @@ export function extraSites(req: RequestInput): string[] {
     req.mode === "comparison"
       ? (req.answers?.competitors ?? "").split(/[\s,]+/).filter((t) => /\.[a-z]{2,}/i.test(t))
       : [];
-  return [...new Set([...(req.extraUrls ?? []), ...fromAnswers])].slice(0, 2);
+  return [...new Set([...(req.extraUrls ?? []), ...fromAnswers])].filter((u) => u.trim().length > 0).slice(0, 4);
 }
 
 export const BUDGETS = {
@@ -770,13 +1162,31 @@ export function resolveReportLengthSpec(length?: ReportLengthId, customLength?: 
 }
 
 /** Deterministic plan builder. Zero AI calls are spent generating objectives, queries, or sections. */
-export function buildPlan(req: RequestInput, entityHint?: { org?: string; title?: string }): Plan {
+export function buildPlan(
+  req: RequestInput,
+  entityHint?: { org?: string; title?: string; h1?: string; profileName?: string },
+  extraEntityHints?: Record<string, { org?: string; title?: string; h1?: string; profileName?: string }>,
+): Plan {
   const def = modeDef(req.mode);
   const a = req.answers ?? {};
   const depth: DepthId = req.depth ?? "standard";
   const sites = [req.url, ...extraSites(req)];
-  const primaryEntity = resolveEntityInfo(req.url, entityHint?.org, entityHint?.title);
-  const secondEntity = sites[1] ? resolveEntityInfo(sites[1]) : null;
+  const relationship: UrlRelationshipId =
+    req.urlRelationship ?? (req.mode === "comparison" && sites.length > 1 ? "compare" : "combined");
+  const userSubject = (req.plan?.targetSubject ?? req.targetSubject ?? "").trim();
+
+  const targetEntities = sites.map((siteUrl, idx) => {
+    const hint = idx === 0 ? entityHint : extraEntityHints?.[siteUrl];
+    return resolveEntityInfo(siteUrl, hint?.org, hint?.title, {
+      h1: hint?.h1,
+      profileName: hint?.profileName,
+      userSubject: idx === 0 && userSubject ? userSubject : undefined,
+    });
+  });
+
+  const primaryEntity = targetEntities[0];
+  const secondEntity = targetEntities[1] ?? null;
+  const suggestedMode = detectProfileSuggestion(sites, req.mode);
 
   const instruction = (req.question || a.objective || "").trim();
   const baseObjectives = def.objectives.slice(0, OBJECTIVE_TARGETS[depth]);
@@ -787,6 +1197,21 @@ export function buildPlan(req: RequestInput, entityHint?: { org?: string; title?
   if (a.competitors?.trim() && !topics.some((t) => t.includes(a.competitors!.trim()))) {
     topics.push(`Named Competitors: Benchmark against ${a.competitors.trim()}`);
   }
+  if (sites.length > 1) {
+    if (relationship === "compare") {
+      topics.push(
+        `Independent Comparison: Evaluate ${targetEntities.map((t) => t.name).join(" vs ")} across consistent criteria and disclose missing facts`,
+      );
+    } else if (relationship === "primary_references") {
+      topics.push(
+        `Supporting References: Cross-check primary subject ${primaryEntity.name} against supporting reference URL(s)`,
+      );
+    } else {
+      topics.push(
+        `Multi-URL Evidence Synthesis: Assess whether submitted URLs (${targetEntities.map((t) => t.name).join(", ")}) represent the same entity, related entities, or distinct subjects without merging conflicting identities`,
+      );
+    }
+  }
   if (req.mode === "custom" && instruction) {
     const extras = [
       `Custom Focus — Scope & Definitions: Clarify how ${primaryEntity.name} defines or implements "${instruction.slice(0, 90)}"`,
@@ -796,22 +1221,74 @@ export function buildPlan(req: RequestInput, entityHint?: { org?: string; title?
     topics.splice(1, 0, ...extras.slice(0, depth === "quick" ? 1 : depth === "standard" ? 2 : 3));
   }
 
+  // Build entity-anchored search queries (strictly anchored to actual subjects, never hosting platforms)
   const anchor = primaryEntity.queryAnchor;
   const otherAnchor = secondEntity ? secondEntity.queryAnchor : "";
   const shortInstruction = instruction.replace(/[^\w\s$€£.-]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
 
-  let queries = def.queries
-    .map((q) =>
-      q
-        .replace(/\{e\}/g, anchor)
-        .replace(/\{s\}/g, anchor)
-        .replace(/\{d\}/g, primaryEntity.domain)
-        .replace(/\{o\}/g, otherAnchor)
-        .replace(/\{q\}/g, shortInstruction || "overview features pricing")
-        .replace(/\s+/g, " ")
-        .trim(),
-    )
-    .filter((q) => !q.includes("{o}") && (!secondEntity ? !/\s+vs\s+$/i.test(q) : true));
+  // If multiple URLs in Combined Research appear to be personal/developer profiles, build entity-anchored profile queries
+  const isPersonalTarget = ["person_profile", "person_or_org_profile", "creator_profile", "author_profile"].includes(primaryEntity.kind);
+  const combinedProfileAnchor =
+    relationship === "combined" && targetEntities.length > 1 && isPersonalTarget
+      ? [...new Set(targetEntities.flatMap((te) => [te.name, ...(te.handle ? [te.handle] : [])]))]
+          .slice(0, 3)
+          .map((t) => `"${t}"`)
+          .join(" ")
+      : anchor;
+
+  let queries: string[];
+  if (sites.length > 1 && relationship === "compare") {
+    // Independent comparison: ensure every submitted URL gets anchored queries + head-to-head comparison query
+    queries = [
+      ...targetEntities.map((te) => `${te.queryAnchor} ${req.mode === "product_pricing" ? "pricing features plans" : "overview capabilities strengths"}`),
+      `${targetEntities.slice(0, 2).map((te) => te.queryAnchor).join(" vs ")} comparison differences`,
+      `${primaryEntity.queryAnchor} ${secondEntity?.queryAnchor ?? ""} independent reviews limitations`,
+    ];
+  } else if (sites.length > 1 && relationship === "combined" && isPersonalTarget) {
+    queries = [
+      `${combinedProfileAnchor} developer projects portfolio`,
+      ...targetEntities.map((te) => `${te.queryAnchor} public profile projects experience`),
+      `${combinedProfileAnchor} open source repositories contributions`,
+      `${combinedProfileAnchor} work experience education skills`,
+    ];
+  } else if (sites.length > 1 && relationship === "combined") {
+    queries = [
+      `${primaryEntity.queryAnchor} ${shortInstruction || "overview features capabilities"}`,
+      ...targetEntities.slice(1).map((te) => `${te.queryAnchor} ${shortInstruction || "overview details"}`),
+      ...def.queries.slice(1).map((q) =>
+        q
+          .replace(/\{e\}/g, anchor)
+          .replace(/\{s\}/g, anchor)
+          .replace(/\{d\}/g, primaryEntity.isPlatformHosted ? primaryEntity.name : primaryEntity.domain)
+          .replace(/\{o\}/g, otherAnchor)
+          .replace(/\{q\}/g, shortInstruction || "overview features pricing")
+          .replace(/\s+/g, " ")
+          .trim(),
+      ),
+    ];
+  } else {
+    queries = def.queries
+      .map((q) =>
+        q
+          .replace(/\{e\}/g, anchor)
+          .replace(/\{s\}/g, anchor)
+          .replace(/\{d\}/g, primaryEntity.isPlatformHosted ? primaryEntity.name : primaryEntity.domain)
+          .replace(/\{o\}/g, otherAnchor)
+          .replace(/\{q\}/g, shortInstruction || "overview features pricing")
+          .replace(/\s+/g, " ")
+          .trim(),
+      )
+      .filter((q) => !q.includes("{o}") && (!secondEntity ? !/\s+vs\s+$/i.test(q) : true));
+  }
+
+  // If a business/commercial mode was chosen for a personal profile, NEVER query the hosting platform's business model!
+  if (isPersonalTarget && ["business_model", "company_profile", "product_pricing"].includes(req.mode)) {
+    queries = [
+      `${combinedProfileAnchor} public profile projects work experience`,
+      `${combinedProfileAnchor} startup company business ventures products`,
+      ...targetEntities.map((te) => `${te.queryAnchor} portfolio repositories bio`),
+    ];
+  }
 
   if (req.mode === "comparison" && !secondEntity) {
     queries = [
@@ -837,13 +1314,44 @@ export function buildPlan(req: RequestInput, entityHint?: { org?: string; title?
   const chosenLength: ReportLengthId | undefined = req.reportLength
     ?? (a.detail ? (a.detail.toLowerCase() as ReportLengthId) : undefined);
   const lengthSpec = resolveReportLengthSpec(chosenLength, req.customLength);
-  const plannedSections = def.sections.slice(0, SECTION_TARGETS[depth]);
+  let plannedSections = def.sections.slice(0, SECTION_TARGETS[depth]);
+  if (sites.length > 1 && relationship === "compare" && !plannedSections.some((s) => /compar/i.test(s))) {
+    plannedSections = [...plannedSections.slice(0, Math.max(3, plannedSections.length - 1)), "Side-by-Side Comparison Matrix"];
+  }
+
+  const budgetNotes: string[] = [];
+  if (sites.length > b.pages) {
+    budgetNotes.push(
+      `Submitted ${sites.length} URLs exceed the ${depth} depth page cap (${b.pages} pages). Increase Research Depth to ensure full page coverage across every URL.`,
+    );
+  }
+  if (sites.length > b.searches && (req.external ?? true)) {
+    budgetNotes.push(
+      `Submitted ${sites.length} URLs exceed the ${depth} depth search cap (${b.searches} searches). Increase Research Depth for dedicated external search queries per URL.`,
+    );
+  }
+  if (isPersonalTarget && ["business_model", "company_profile", "product_pricing"].includes(req.mode)) {
+    budgetNotes.push(
+      `Subject is a personal public profile (${primaryEntity.name}) hosted on ${primaryEntity.hostPlatform ?? primaryEntity.domain}. Do NOT research ${primaryEntity.hostPlatform ?? primaryEntity.domain}'s corporate business model; if no documented business exists for ${primaryEntity.name}, disclose that limitation clearly and focus on publicly documented work/projects.`,
+    );
+  }
+
+  const subjectLabel =
+    sites.length > 1
+      ? targetEntities.map((t) => t.name).join(" & ")
+      : primaryEntity.isPlatformHosted
+        ? `${primaryEntity.name} (${primaryEntity.hostPlatform})`
+        : `${primaryEntity.name} (${primaryEntity.domain})`;
 
   return {
-    objective: e.objective ?? (instruction || `${def.label} of ${primaryEntity.name} (${primaryEntity.domain})`),
+    objective: e.objective ?? (instruction || `${def.label} of ${subjectLabel}`),
     mode: req.mode,
     modeLabel: def.label,
     sites,
+    urlRelationship: sites.length > 1 ? relationship : undefined,
+    targetSubject: userSubject || primaryEntity.name,
+    targetEntities,
+    suggestedMode,
     topics: dedup(e.topics ?? topics).slice(0, 35),
     priorityCategories: def.categories,
     searchQueries: dedup(e.searchQueries ?? queries).slice(0, b.searches),
@@ -857,6 +1365,8 @@ export function buildPlan(req: RequestInput, entityHint?: { org?: string; title?
       `Report length target: ${lengthSpec.label} (evidence-permitting; never padded with unsupported filler)`,
       req.language && req.language !== "English" ? `Language: ${req.language}` : "",
       req.tone && req.tone !== "Neutral" ? `Writing tone: ${req.tone}` : "",
+      sites.length > 1 ? `Multi-URL mode: ${URL_RELATIONSHIP_OPTIONS.find((o) => o.id === relationship)?.label ?? relationship}` : "",
+      ...budgetNotes,
       def.disclaimer ?? "",
     ].filter(Boolean),
   };

@@ -2,11 +2,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Check, ChevronDown, FileText, Globe, Loader2 } from "lucide-react";
-import { buildPlan } from "@/lib/awra/modes";
+import { Check, ChevronDown, FileText, Globe, Loader2, RefreshCw, Search } from "lucide-react";
+import { loadResearchDraft, saveResearchDraft } from "@/lib/awra/draft";
+import { buildPlan, hostOf } from "@/lib/awra/modes";
 import { buildMockReport, MOCK_REPORT } from "@/lib/awra/mock-report";
 import { TIMELINE } from "@/lib/awra/mock";
-import type { Counters, Plan, ProgressEvent, Report, RequestInput, Stage } from "@/lib/awra/schema";
+import type { Counters, ModeId, Plan, ProgressEvent, Report, RequestInput, Stage, UrlRelationshipId } from "@/lib/awra/schema";
+import { accessTokenHeaders } from "@/lib/awra/settings";
 import { getSavedReport, type SavedReport } from "@/lib/awra/storage";
 import { AppHeader, AppLeftSidebar } from "./app-shell";
 import { useAwraShell } from "./awra-root";
@@ -53,21 +55,70 @@ function friendlyStageLabel(stage?: Stage, fallback?: string): string {
   }
 }
 
+function humanizeResearchError(code: string, rawMessage: string): { headline: string; detail?: string } {
+  const low = `${code} ${rawMessage}`.toLowerCase();
+  if (code === "TIMEOUT" || low.includes("timeout") || low.includes("timed out") || low.includes("time limit")) {
+    return {
+      headline: "We couldn't retrieve enough information within the research time limit.",
+      detail: rawMessage && rawMessage !== "We couldn't retrieve enough information within the research time limit." ? rawMessage : undefined,
+    };
+  }
+  if (code === "CANCELLED" || low.includes("cancelled")) {
+    return { headline: "Research was cancelled before completion." };
+  }
+  if (code === "WEBSITE_INACCESSIBLE" || low.includes("no sources could be collected")) {
+    return {
+      headline: "We couldn't access enough public content from the submitted website(s).",
+      detail: rawMessage,
+    };
+  }
+  if (code === "UNAUTHORIZED") {
+    return {
+      headline: "A deployment access token is required to run live research.",
+      detail: "Open Settings (or Advanced → Server Providers) and enter your session access token.",
+    };
+  }
+  if (code === "LIVE_RESEARCH_DISABLED") {
+    return {
+      headline: "Live research is disabled on this public deployment to protect shared free-tier API keys.",
+      detail: "Enable Development mock mode on the homepage to preview the full research workflow without external API calls.",
+    };
+  }
+  if (code === "BUSY") {
+    return { headline: "Another research job is currently running. Please wait a moment and try again." };
+  }
+  if (code === "MISSING_API_KEY") {
+    return {
+      headline: "No free-tier AI provider is currently configured on the server.",
+      detail: rawMessage,
+    };
+  }
+  return {
+    headline: rawMessage || "Research could not be completed.",
+    detail: code ? `Code: ${code}` : undefined,
+  };
+}
+
 /** Setup -> live/mock progress -> structured report workspace, or local recovery via ?id=... */
 export function Workspace() {
   const sp = useSearchParams();
   const { setActivity } = useAwraShell();
   const savedId = sp.get("id") || "";
   const mock = sp.get("mock") === "1" || (!sp.get("url") && !savedId);
-  const url = sp.get("url") || "https://acme.example";
+  const url = sp.get("url") || (mock ? "https://acme.example" : "");
   const question = sp.get("q") || "";
-  const host = url.replace(/^https?:\/\//, "").split("/")[0];
+  const host = url ? hostOf(url) : "";
+  const [overrideMode, setOverrideMode] = useState<ModeId | null>(null);
+
+  const relParam = sp.get("rel");
+  const urlRelationship: UrlRelationshipId =
+    relParam === "compare" || relParam === "primary_references" ? relParam : "combined";
 
   const base = useMemo<RequestInput>(
     () => ({
-      url,
+      url: url || "https://example.com",
       question,
-      mode: (sp.get("mode") || "website_summary") as RequestInput["mode"],
+      mode: (overrideMode || sp.get("mode") || "website_summary") as RequestInput["mode"],
       depth: (sp.get("depth") || "standard") as RequestInput["depth"],
       citation: (sp.get("cite") || "key") as RequestInput["citation"],
       reportLength: (sp.get("len") || "standard") as RequestInput["reportLength"],
@@ -76,21 +127,40 @@ export function Workspace() {
       pdf: sp.get("pdf") !== "0",
       language: sp.get("lang") || "English",
       tone: sp.get("tone") || "Neutral",
-      extraUrls: (sp.get("x") || "").split(/[\s,]+/).filter(Boolean).slice(0, 2),
+      urlRelationship,
+      extraUrls: (sp.get("x") || "").split(/[\s,]+/).filter(Boolean).slice(0, 4),
     }),
-    [sp, url, question],
+    [sp, url, question, overrideMode, urlRelationship],
   );
 
   const [plan, setPlan] = useState<Plan>(() => buildPlan(base));
   const [phase, setPhase] = useState<"loading" | "plan" | "running" | "done" | "error">(savedId ? "loading" : "plan");
+  const [lastAnswers, setLastAnswers] = useState<Record<string, string>>({});
+
   useEffect(() => {
-    if (!savedId) setPlan(buildPlan(base));
-  }, [base, savedId]);
+    if (savedId) return;
+    const built = buildPlan(base);
+    if (!mock) {
+      const draft = loadResearchDraft();
+      if (draft && draft.url.trim() === base.url.trim() && draft.mode === base.mode) {
+        if (draft.targetSubject) built.targetSubject = draft.targetSubject;
+        if (draft.editedObjective) built.objective = draft.editedObjective;
+        if (draft.editedTopics?.length) built.topics = draft.editedTopics;
+        if (draft.editedSections?.length) built.sections = draft.editedSections;
+        if (draft.editedSearchQueries?.length) built.searchQueries = draft.editedSearchQueries.slice(0, built.budget.searches);
+        if (draft.answers && Object.keys(draft.answers).length) {
+          // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrate saved questionnaire answers
+          setLastAnswers(draft.answers);
+        }
+      }
+    }
+    setPlan(built);
+  }, [base, savedId, mock]);
 
   const [step, setStep] = useState(0);
   const [events, setEvents] = useState<ProgressEvent[]>([]);
   const [counters, setCounters] = useState<Counters | null>(null);
-  const [liveErr, setLiveErr] = useState("");
+  const [liveErr, setLiveErr] = useState<{ code: string; message: string } | null>(null);
   const [report, setReport] = useState<Report | null>(null);
   const [savedRecord, setSavedRecord] = useState<SavedReport | undefined>(undefined);
   const ctl = useRef<AbortController | null>(null);
@@ -141,7 +211,7 @@ export function Workspace() {
         setReport(rec.doc.report);
         setPhase("done");
       } else {
-        setLiveErr("Saved report was not found in this browser's local storage.");
+        setLiveErr({ code: "NOT_FOUND", message: "Saved report was not found in this browser's local storage." });
         setPhase("error");
       }
     });
@@ -164,13 +234,14 @@ export function Workspace() {
 
   useEffect(() => () => ctl.current?.abort(), []);
 
-  async function startLive(answers: Record<string, string>) {
+  async function startLive(answers: Record<string, string>, opts: { forceExternal?: boolean } = {}) {
     if (submitting.current || phase === "running") return;
     submitting.current = true;
+    setLastAnswers(answers);
     setPhase("running");
     setEvents([]);
     setCounters(null);
-    setLiveErr("");
+    setLiveErr(null);
     setSavedRecord(undefined);
     const c = new AbortController();
     ctl.current = c;
@@ -179,16 +250,29 @@ export function Workspace() {
       const res = await fetch("/api/awra/research", {
         method: "POST",
         signal: c.signal,
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...accessTokenHeaders() },
         body: JSON.stringify({
           ...base,
+          external: opts.forceExternal ? true : base.external,
+          targetSubject: plan.targetSubject ?? "",
           answers,
-          plan: { objective: plan.objective, topics: plan.topics, searchQueries: plan.searchQueries, sections: plan.sections },
+          plan: {
+            objective: plan.objective,
+            targetSubject: plan.targetSubject,
+            topics: plan.topics,
+            searchQueries: plan.searchQueries,
+            sections: plan.sections,
+          },
         }),
       });
       if (!res.ok || !res.body) {
         const j = await res.json().catch(() => null);
-        throw new Error(j?.error?.message ?? `Request failed (${res.status})`);
+        setLiveErr({
+          code: j?.error?.code ?? `HTTP_${res.status}`,
+          message: j?.error?.message ?? `Request failed (${res.status})`,
+        });
+        setPhase("error");
+        return;
       }
       const reader = res.body.getReader();
       const dec = new TextDecoder();
@@ -205,7 +289,7 @@ export function Workspace() {
           setEvents((e) => [...e, ev]);
           if (ev.type === "stage") setCounters(ev.counters);
           else if (ev.type === "report") finalReport = ev.report;
-          else if (ev.type === "error") setLiveErr(ev.error.message);
+          else if (ev.type === "error") setLiveErr(ev.error);
         }
       }
       if (finalReport) {
@@ -215,7 +299,11 @@ export function Workspace() {
         setPhase("error");
       }
     } catch (e) {
-      setLiveErr(c.signal.aborted ? "Research cancelled." : e instanceof Error ? e.message : "Research failed");
+      setLiveErr(
+        c.signal.aborted
+          ? { code: "CANCELLED", message: "Research cancelled." }
+          : { code: "NETWORK_ERROR", message: e instanceof Error ? e.message : "Research failed" },
+      );
       setPhase("error");
     } finally {
       submitting.current = false;
@@ -231,15 +319,21 @@ export function Workspace() {
     }
   };
 
+  const handleSwitchMode = (nextMode: ModeId) => {
+    setOverrideMode(nextMode);
+    saveResearchDraft({ mode: nextMode, editedObjective: undefined, editedTopics: undefined, editedSections: undefined, editedSearchQueries: undefined });
+  };
+
   if (phase === "done" && report) {
     const isMockReport = sp.get("mock") === "1" || report.id === MOCK_REPORT.id || report.id.startsWith("rpt_mock");
+    const reportPrimaryHost = report.websites[0] ? hostOf(report.websites[0]) : savedRecord?.primaryDomain || host || "";
     return (
       <ReportWorkspace
         key={report.id}
         report={report}
         saved={savedRecord}
         mock={isMockReport}
-        host={savedRecord?.primaryDomain || host}
+        host={reportPrimaryHost}
         autoRetryOnOpen={sp.get("retry") === "1"}
       />
     );
@@ -277,10 +371,10 @@ export function Workspace() {
           <article>
             <Reveal>
               <p className="font-aw-mono text-[14px] text-aw-muted">
-                {[url, ...(base.extraUrls ?? [])].join("  ·  ")}
+                {[url, ...(base.extraUrls ?? [])].filter(Boolean).join("  ·  ")}
               </p>
               <h1 className="mt-2 text-[32px] font-medium leading-tight tracking-[-0.03em] sm:text-[42px]">
-                {mock && question ? question : `Research Plan: ${host}`}
+                {mock && question ? question : `Research Plan: ${plan.targetSubject || host || "New Research"}`}
               </h1>
               {mock && (
                 <p className="mt-2 inline-block rounded-md border border-aw-accent/45 bg-aw-surface/80 px-2.5 py-1 font-aw-mono text-[13px] text-aw-accent">
@@ -291,37 +385,74 @@ export function Workspace() {
 
             {phase === "plan" && (
               <Reveal delayMs={60}>
-                <PlanEditor base={base} plan={plan} setPlan={setPlan} mock={mock} onStart={start} />
+                <PlanEditor base={base} plan={plan} setPlan={setPlan} mock={mock} onStart={start} onSwitchMode={handleSwitchMode} />
               </Reveal>
             )}
 
-            {phase === "error" && (
-              <Reveal>
-                <div role="alert" className="mt-8 space-y-4 rounded-xl border border-aw-accent/55 bg-aw-surface/92 p-6 backdrop-blur-md">
-                  <p className="text-[17px] font-medium text-aw-accent">{liveErr || "Research could not be completed."}</p>
-                  <div className="flex flex-wrap items-center gap-3 text-[15px] text-aw-fg">
-                    {!savedId && (
-                      <button
-                        type="button"
-                        onClick={() => setPhase("plan")}
-                        className="h-10 rounded-md border bg-aw-bg px-4 hover:bg-aw-elevated"
-                      >
-                        Return to plan
-                      </button>
+            {phase === "error" && (() => {
+              const friendly = humanizeResearchError(liveErr?.code ?? "", liveErr?.message ?? "");
+              return (
+                <Reveal>
+                  <div role="alert" className="mt-8 space-y-4 rounded-xl border border-aw-accent/55 bg-aw-surface/92 p-6 backdrop-blur-md">
+                    <div>
+                      <p className="text-[18px] font-medium text-aw-fg">{friendly.headline}</p>
+                      <p className="mt-1 text-[14px] text-aw-muted">
+                        Your research draft and edited plan have been preserved. Choose how you would like to recover below.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5 text-[14px] text-aw-fg">
+                      {!savedId && !mock && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void startLive(lastAnswers)}
+                            className="inline-flex h-10 items-center gap-2 rounded-md bg-aw-accent px-4 font-medium text-white transition-colors hover:bg-aw-accent-hover"
+                          >
+                            <RefreshCw size={15} />
+                            <span>Retry collection</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void startLive(lastAnswers, { forceExternal: true })}
+                            className="inline-flex h-10 items-center gap-2 rounded-md border bg-aw-bg px-4 font-medium hover:bg-aw-elevated"
+                          >
+                            <Search size={15} className="text-aw-accent" />
+                            <span>Search alternative sources</span>
+                          </button>
+                        </>
+                      )}
+                      {!savedId && (
+                        <button
+                          type="button"
+                          onClick={() => setPhase("plan")}
+                          className="h-10 rounded-md border bg-aw-bg px-4 hover:bg-aw-elevated"
+                        >
+                          Return to research plan
+                        </button>
+                      )}
+                      <Link href="/awra/saved" className="px-2 text-aw-muted underline hover:text-aw-fg">
+                        Saved Reports
+                      </Link>
+                      <Link href="/awra" className="px-2 text-aw-muted underline hover:text-aw-fg">
+                        Edit URLs
+                      </Link>
+                    </div>
+                    {(friendly.detail || technicalLogs.length > 0) && (
+                      <details className="rounded-lg border bg-aw-bg/50 px-4 py-2.5 text-[12px] text-aw-muted">
+                        <summary className="cursor-pointer font-medium text-aw-fg">Technical Details</summary>
+                        <div className="mt-2 space-y-1 font-aw-mono">
+                          {liveErr?.code && <p>Error category: {liveErr.code}</p>}
+                          {friendly.detail && <p>{friendly.detail}</p>}
+                          {technicalLogs.slice(-6).map((log, i) => (
+                            <p key={i}>• {log}</p>
+                          ))}
+                        </div>
+                      </details>
                     )}
-                    <Link href="/awra/workspace?mock=1" className="inline-flex h-10 items-center rounded-md border bg-aw-bg px-4 hover:bg-aw-elevated">
-                      Open sample preview
-                    </Link>
-                    <Link href="/awra/saved" className="px-2 text-aw-muted underline hover:text-aw-fg">
-                      Saved Reports
-                    </Link>
-                    <Link href="/awra" className="px-2 text-aw-muted underline hover:text-aw-fg">
-                      Start over
-                    </Link>
                   </div>
-                </div>
-              </Reveal>
-            )}
+                </Reveal>
+              );
+            })()}
 
             {phase === "running" && (
               <Reveal>
@@ -348,7 +479,7 @@ export function Workspace() {
                       type="button"
                       onClick={() => {
                         if (mock) {
-                          setLiveErr("Mock research preview cancelled.");
+                          setLiveErr({ code: "CANCELLED", message: "Mock research preview cancelled." });
                           setPhase("error");
                         } else {
                           ctl.current?.abort();

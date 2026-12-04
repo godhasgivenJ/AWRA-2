@@ -231,6 +231,47 @@ export function InfoTab({ d }: { d: DocData }) {
         ))}
       </dl>
 
+      {r.sourceStats && (
+        <div className="rounded-lg border bg-aw-bg/55 p-3">
+          <p className="text-[12px] font-medium uppercase tracking-wider text-aw-muted">Source Relevance Filtering</p>
+          <p className="mt-1 font-aw-mono text-[12px] text-aw-fg">
+            {r.sourceStats.relevant} relevant of {r.sourceStats.collected} collected ({r.sourceStats.rejected} off-topic filtered)
+          </p>
+          {r.coverageStatus === "limited" && (
+            <p className="mt-1 text-[12px] text-aw-accent">
+              Limited coverage: retrieved public evidence supported only a brief report.
+            </p>
+          )}
+        </div>
+      )}
+
+      {r.urlCoverage && r.urlCoverage.length > 0 && (
+        <div className="rounded-lg border bg-aw-bg/55 p-3">
+          <p className="text-[12px] font-medium uppercase tracking-wider text-aw-muted">
+            Per-URL Coverage{r.urlRelationship ? ` (${r.urlRelationship.replace("_", " + ")})` : ""}
+          </p>
+          <ul className="mt-2 space-y-2 text-[12px]">
+            {r.urlCoverage.map((cov) => (
+              <li key={cov.url} className="rounded border bg-aw-surface/65 p-2">
+                <p className="font-medium text-aw-fg">
+                  {cov.entityName}{" "}
+                  <span className="font-aw-mono text-[11px] font-normal uppercase text-aw-muted">· {cov.role}</span>
+                </p>
+                <p className="truncate font-aw-mono text-[11px] text-aw-muted" title={cov.url}>
+                  {cov.url}
+                </p>
+                <p className="mt-0.5 font-aw-mono text-[11px] text-aw-muted">
+                  Pages: {cov.pagesRetrieved}/{cov.pagesAttempted} · Relevant sources: {cov.relevantSources}
+                </p>
+                {cov.accessLimitations.length > 0 && (
+                  <p className="mt-0.5 text-[11px] text-aw-accent">{cov.accessLimitations[0]}</p>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {r.question && (
         <div className="rounded-lg border bg-aw-bg/55 p-3">
           <p className="text-[12px] font-medium uppercase tracking-wider text-aw-muted">Research Instructions</p>

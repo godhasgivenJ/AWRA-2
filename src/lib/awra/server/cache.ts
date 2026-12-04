@@ -41,10 +41,14 @@ export type ProviderHealthRecord = {
   provider: string;
   model?: string;
   status: HealthStatus;
+  lastAttemptAt?: string;
   lastSuccessAt?: string;
+  lastSuccessLatencyMs?: number;
   lastFailureAt?: string;
+  lastFailureLatencyMs?: number;
   errorCategory?: string;
   cooldownUntil?: number;
+  /** Strictly the last successful request latency for this specific model (never polluted by timeout failures). */
   latencyMs?: number;
   configTag?: string; // allows automatic recovery if env credentials/model ID change
 };
@@ -91,17 +95,37 @@ class ProviderHealthStore {
 
   recordSuccess(key: string, provider: string, model: string | undefined, latencyMs: number, configTag?: string) {
     const prev = this.records.get(key);
+    const nowIso = new Date().toISOString();
+    const rounded = Math.max(0, Math.round(latencyMs));
     this.records.set(key, {
       ...prev,
       targetKey: key,
       provider,
       model,
       status: "healthy",
-      lastSuccessAt: new Date().toISOString(),
+      lastAttemptAt: nowIso,
+      lastSuccessAt: nowIso,
+      lastSuccessLatencyMs: rounded,
       cooldownUntil: undefined,
       errorCategory: undefined,
-      latencyMs: Math.round(latencyMs),
+      latencyMs: rounded,
       configTag,
+    });
+  }
+
+  clearProviderCooldown(key: string, provider: string, configTag?: string) {
+    const prev = this.records.get(key);
+    const nowIso = new Date().toISOString();
+    this.records.set(key, {
+      ...prev,
+      targetKey: key,
+      provider,
+      model: undefined,
+      status: "healthy",
+      lastAttemptAt: nowIso,
+      cooldownUntil: undefined,
+      errorCategory: undefined,
+      configTag: configTag ?? prev?.configTag,
     });
   }
 
@@ -117,17 +141,22 @@ class ProviderHealthStore {
   }) {
     const prev = this.records.get(params.key);
     const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const failLatency = params.latencyMs !== undefined ? Math.max(0, Math.round(params.latencyMs)) : undefined;
     this.records.set(params.key, {
       ...prev,
       targetKey: params.key,
       provider: params.provider,
       model: params.model,
       status: params.disableUntilConfigChange ? "disabled" : params.cooldownMs ? "cooling_down" : "degraded",
-      lastFailureAt: new Date(now).toISOString(),
+      lastAttemptAt: nowIso,
+      lastFailureAt: nowIso,
+      lastFailureLatencyMs: failLatency ?? prev?.lastFailureLatencyMs,
       errorCategory: params.category,
       cooldownUntil: params.cooldownMs ? now + params.cooldownMs : undefined,
-      latencyMs: params.latencyMs !== undefined ? Math.round(params.latencyMs) : prev?.latencyMs,
-      configTag: params.configTag,
+      // Keep healthy latencyMs strictly bound to prior real successes (never overwrite with a 90s timeout failure)
+      latencyMs: prev?.lastSuccessLatencyMs,
+      configTag: params.configTag ?? prev?.configTag,
     });
   }
 

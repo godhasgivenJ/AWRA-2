@@ -37,7 +37,11 @@ export function checkApiAccess(req: Request, kind: "research" | "assist"): Respo
   const origin = req.headers.get("origin");
   if (origin) {
     try {
-      if (new URL(origin).host !== req.headers.get("host")) {
+      const originHost = new URL(origin).host;
+      const directHost = (req.headers.get("host") ?? "").split(",")[0].trim();
+      const forwardedHost = (req.headers.get("x-forwarded-host") ?? "").split(",")[0].trim();
+      const allowedHosts = [directHost, forwardedHost].filter(Boolean);
+      if (!allowedHosts.includes(originHost)) {
         return Response.json({ error: { code: "FORBIDDEN", message: "Cross-origin request rejected" } }, { status: 403 });
       }
     } catch {

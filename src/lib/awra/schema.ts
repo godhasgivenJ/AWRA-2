@@ -4,6 +4,7 @@ import { z } from "zod";
 export const MODE_IDS = [
   "website_summary",
   "company_profile",
+  "personal_profile",
   "product_pricing",
   "competitor",
   "comparison",
@@ -21,9 +22,55 @@ export type DepthId = (typeof DEPTH_IDS)[number];
 export const CITATION_IDS = ["list", "key", "full"] as const;
 export const LENGTH_IDS = ["concise", "standard", "detailed", "comprehensive", "custom"] as const;
 export type ReportLengthId = (typeof LENGTH_IDS)[number];
+export const URL_RELATIONSHIP_IDS = ["combined", "compare", "primary_references"] as const;
+export type UrlRelationshipId = (typeof URL_RELATIONSHIP_IDS)[number];
+
+export const ENTITY_KINDS = [
+  "website",
+  "person_profile",
+  "person_or_org_profile",
+  "company_profile",
+  "repository",
+  "creator_profile",
+  "author_profile",
+  "product_listing",
+  "article",
+] as const;
+export type EntityKind = (typeof ENTITY_KINDS)[number];
+
+export const TargetEntitySchema = z.object({
+  url: z.string(),
+  domain: z.string(),
+  name: z.string(),
+  kind: z.enum(ENTITY_KINDS),
+  isPlatformHosted: z.boolean(),
+  hostPlatform: z.string().optional(),
+  handle: z.string().optional(),
+  parent: z.string().optional(),
+  scopedPathPrefix: z.string().optional(),
+  ambiguous: z.boolean().optional(),
+  queryAnchor: z.string(),
+  terms: z.array(z.string()),
+  excludedPlatformTerms: z.array(z.string()).default([]),
+});
+export type TargetEntity = z.infer<typeof TargetEntitySchema>;
+
+export const UrlCoverageSchema = z.object({
+  url: z.string(),
+  role: z.enum(["primary", "combined", "compared", "reference"]),
+  entityName: z.string(),
+  entityKind: z.enum(ENTITY_KINDS).optional(),
+  pagesAttempted: z.number().int(),
+  pagesRetrieved: z.number().int(),
+  relevantSources: z.number().int(),
+  totalSources: z.number().int(),
+  accessLimitations: z.array(z.string()),
+});
+export type UrlCoverage = z.infer<typeof UrlCoverageSchema>;
 
 export const PlanEditsSchema = z.object({
   objective: z.string().trim().max(500).optional(),
+  targetSubject: z.string().trim().max(160).optional(),
   topics: z.array(z.string().trim().min(1).max(300)).max(40).optional(),
   searchQueries: z.array(z.string().trim().min(1).max(240)).max(8).optional(),
   sections: z.array(z.string().trim().min(1).max(140)).max(30).optional(),
@@ -32,7 +79,9 @@ export type PlanEdits = z.infer<typeof PlanEditsSchema>;
 
 export const RequestSchema = z.object({
   url: z.string().trim().min(3).max(2000),
-  extraUrls: z.array(z.string().trim().max(2000)).max(2).default([]),
+  extraUrls: z.array(z.string().trim().max(2000)).max(4).default([]),
+  urlRelationship: z.enum(URL_RELATIONSHIP_IDS).default("combined"),
+  targetSubject: z.string().trim().max(160).default(""),
   mode: z.enum(MODE_IDS),
   depth: z.enum(DEPTH_IDS).default("standard"),
   question: z.string().trim().max(1000).default(""),
@@ -54,6 +103,10 @@ export const PlanSchema = z.object({
   mode: z.enum(MODE_IDS),
   modeLabel: z.string(),
   sites: z.array(z.string()),
+  urlRelationship: z.enum(URL_RELATIONSHIP_IDS).optional(),
+  targetSubject: z.string().optional(),
+  targetEntities: z.array(TargetEntitySchema).optional(),
+  suggestedMode: z.object({ id: z.enum(MODE_IDS), label: z.string(), reason: z.string() }).optional(),
   topics: z.array(z.string()),
   priorityCategories: z.array(z.string()),
   searchQueries: z.array(z.string()),
@@ -192,6 +245,10 @@ export const ReportSchema = z.object({
   title: z.string(),
   researchDate: z.string(),
   websites: z.array(z.string()),
+  urlRelationship: z.enum(URL_RELATIONSHIP_IDS).optional(),
+  urlCoverage: z.array(UrlCoverageSchema).optional(),
+  coverageStatus: z.enum(["complete", "limited"]).optional(),
+  sourceStats: z.object({ collected: z.number().int(), relevant: z.number().int(), rejected: z.number().int() }).optional(),
   mode: z.enum(MODE_IDS),
   modeLabel: z.string(),
   depth: z.enum(DEPTH_IDS),

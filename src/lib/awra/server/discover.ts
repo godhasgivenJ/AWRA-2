@@ -80,35 +80,57 @@ const locs = (xml: string) => [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)]
  * Deterministic, non-recursive discovery from a homepage already extracted (so no extra page budget is spent),
  * robots.txt, and sitemap(s). Auxiliary fetches are hard-capped (1 robots + max 4 sitemaps) and do not use AI.
  */
-export async function discoverPages(home: ExtractedPage, mode: DiscoveryMode, budget: Budget, opts: { limit?: number } = {}): Promise<Discovery> {
+export async function discoverPages(
+  home: ExtractedPage,
+  mode: DiscoveryMode,
+  budget: Budget,
+  opts: { limit?: number; scopedPathPrefix?: string } = {},
+): Promise<Discovery> {
   const origin = new URL(home.url); const host = origin.hostname.replace(/^www\./, "");
-  const ck = `${host}|${mode}`;
+  const scopePrefix = opts.scopedPathPrefix?.replace(/\/+$/, "").toLowerCase();
+  const ck = `${host}|${scopePrefix ?? "*"}|${mode}`;
   const hit = caches.links.get(ck) as Discovery | undefined; if (hit) return hit;
   const warnings: string[] = [];
 
+  // When researching a platform-hosted profile/repository (e.g. github.com/username or linkedin.com/in/user),
+  // stay strictly scoped to the entity's own path prefix and do NOT crawl the hosting platform's sitemap/pricing pages.
   let rules: Rules = { disallow: [], allow: [], sitemaps: [] }; let robotsChecked = false;
-  const robots = await fetchText(new URL("/robots.txt", origin).toString(), budget, 200_000);
-  if (robots !== null) { rules = parseRobots(robots); robotsChecked = true; } else warnings.push("robots.txt unavailable; applying default crawl limits");
-
-  const sitemapUrls = [...new Set([...rules.sitemaps, new URL("/sitemap.xml", origin).toString()])].filter((s) => { try { parsePublicUrl(s); return true; } catch { return false; } }).slice(0, 2);
   const found: { url: string; anchor: string; src: "homepage" | "sitemap" }[] = home.internalLinks.map((l) => ({ url: l.url, anchor: l.text, src: "homepage" as const }));
-  let fetched = 0; const queue = [...sitemapUrls];
-  while (queue.length && fetched < 4) {
-    const s = queue.shift()!; fetched++;
-    const xml = await fetchText(s, budget, 2_000_000); if (!xml) continue;
-    const list = locs(xml);
-    if (/<sitemapindex/i.test(xml)) {
-      const kids = list.filter((k) => /(page|product|pricing|docs?|main|company|post|blog)/i.test(k) || list.length <= 3).slice(0, 2);
-      queue.push(...kids);
-    } else for (const u of list.slice(0, 2000)) found.push({ url: u, anchor: "", src: "sitemap" });
+  let fetched = 0;
+
+  if (!scopePrefix) {
+    const robots = await fetchText(new URL("/robots.txt", origin).toString(), budget, 200_000);
+    if (robots !== null) { rules = parseRobots(robots); robotsChecked = true; } else warnings.push("robots.txt unavailable; applying default crawl limits");
+
+    const sitemapUrls = [...new Set([...rules.sitemaps, new URL("/sitemap.xml", origin).toString()])].filter((s) => { try { parsePublicUrl(s); return true; } catch { return false; } }).slice(0, 2);
+    const queue = [...sitemapUrls];
+    while (queue.length && fetched < 4 && budget.remainingCollectionMs() > 6_000) {
+      const s = queue.shift()!; fetched++;
+      const xml = await fetchText(s, budget, 2_000_000); if (!xml) continue;
+      const list = locs(xml);
+      if (/<sitemapindex/i.test(xml)) {
+        const kids = list.filter((k) => /(page|product|pricing|docs?|main|company|post|blog)/i.test(k) || list.length <= 3).slice(0, 2);
+        queue.push(...kids);
+      } else for (const u of list.slice(0, 2000)) found.push({ url: u, anchor: "", src: "sitemap" });
+    }
   }
 
   const best = new Map<string, Candidate>(); const homeNorm = normalizeUrl(home.url);
   for (const f of found) {
-    let n: string; try { n = normalizeUrl(f.url); const u = new URL(n); const h = u.hostname; if (h !== host && !h.endsWith("." + host)) continue; if (!/^https?:$/.test(u.protocol)) continue; } catch { continue; }
+    let n: string; try { n = normalizeUrl(f.url); const u = new URL(n); const h = u.hostname.replace(/^www\./, ""); if (h !== host && !h.endsWith("." + host)) continue; if (!/^https?:$/.test(u.protocol)) continue; } catch { continue; }
     const u = new URL(n); const pq = u.pathname + u.search;
     if (n === homeNorm || ASSET.test(u.pathname) || /\.pdf$/i.test(u.pathname) || EXCLUDE.test(pq) || CALENDAR.test(pq) || PAGINATION.test(pq)) continue;
     if (u.search.length > 60 || [...u.searchParams.keys()].length > 2) continue;
+    if (scopePrefix) {
+      const lowPath = u.pathname.toLowerCase();
+      if (lowPath !== scopePrefix && !lowPath.startsWith(scopePrefix + "/")) continue;
+      // Ignore noisy GitHub/platform utility sub-views
+      if (/\/(stargazers|watchers|forks|network|pulse|graphs|actions|issues|pulls|commits|blame|raw|archive)\b/i.test(lowPath)) continue;
+      const depth = u.pathname.split("/").filter(Boolean).length;
+      const score = Math.max(2, 10 - Math.max(0, depth - 2) * 2) + (/readme|project|repo|tab=repositories/i.test(pq + " " + f.anchor) ? 3 : 0);
+      const cur = best.get(n); if (!cur || cur.score < score) best.set(n, { url: n, score, categories: ["about"], source: f.src });
+      continue;
+    }
     if (!robotsAllows(rules, u.pathname)) continue;
     const { score, cats } = scoreUrl(n, f.anchor, mode); if (score <= 0) continue;
     const cur = best.get(n); if (!cur || cur.score < score) best.set(n, { url: n, score: Math.round(score * 10) / 10, categories: cats, source: f.src });
