@@ -149,7 +149,7 @@ export function SourcesTab({
                         type="checkbox"
                         checked={ex}
                         onChange={() => commit(toggleExcluded(d, s.id))}
-                        className="h-4 w-4 accent-[#f54e00]"
+                        className="h-4 w-4 accent-aw-accent"
                       />
                       <span>Exclude source</span>
                     </label>

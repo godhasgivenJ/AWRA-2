@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   AlertCircle, BookmarkCheck, Check, CheckCircle2, Copy, Download, Eye, EyeOff, FileClock,
-  FolderCheck, History, Info, Link2, ListTree, Loader2, Palette, PanelRight, Pencil, Plus,
+  FolderCheck, History, Info, Link2, ListTree, Loader2, Palette, PanelLeft, PanelRight, Pencil, Plus,
   Quote, Redo2, RotateCw, Save, Settings2, Undo2,
 } from "lucide-react";
 import {
@@ -16,7 +16,7 @@ import { BUDGETS } from "@/lib/awra/modes";
 import type { ProgressEvent, Report } from "@/lib/awra/schema";
 import { loadSettings, saveSettings } from "@/lib/awra/settings";
 import { saveReportLocal, type SavedReport } from "@/lib/awra/storage";
-import { AppRightSidebar } from "./app-shell";
+import { AppLeftSidebar } from "./app-shell";
 import { useAwraShell } from "./awra-root";
 import { ExportDialog } from "./export-dialog";
 import { ReportDocument, type AiUi, type RetryAnalysisUi } from "./report-document";
@@ -414,14 +414,23 @@ export function ReportWorkspace({
 
   return (
     <div className="flex h-screen flex-col overflow-hidden text-[15px]">
-      <AppRightSidebar />
+      <AppLeftSidebar />
 
       {/* Top Navigation + Workspace Action Header */}
       <header className="relative z-30 shrink-0 border-b bg-aw-surface/92 px-3 py-2 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          {/* Left: Wordmark + host + live save status */}
-          <div className="flex min-w-0 items-center gap-2.5">
-            <Wordmark />
+          {/* Left: Main left-sidebar toggle + Wordmark + host + live save status */}
+          <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              className={iconBtn}
+              onClick={() => setSidebarOpen((v) => !v)}
+              aria-label="Toggle navigation sidebar"
+              title="Toggle navigation sidebar"
+            >
+              <PanelLeft size={19} />
+            </button>
+            <Wordmark compact />
             <span className="hidden min-w-0 items-center gap-1.5 truncate font-aw-mono text-[13px] text-aw-muted md:flex">
               <Link2 size={14} className="shrink-0" />
               <span className="max-w-40 truncate">{host}</span>
@@ -595,7 +604,7 @@ export function ReportWorkspace({
                 setMenu("export");
               }}
               title="Open Export & PDF Preview workspace (PDF, Markdown, HTML, JSON)"
-              className="inline-flex h-10 items-center gap-2 rounded-md bg-aw-accent px-4 text-[15px] font-semibold text-white shadow-md shadow-black/20 transition-all hover:brightness-110"
+              className="inline-flex h-10 items-center gap-2 rounded-md bg-aw-accent px-4 text-[15px] font-semibold text-white shadow-sm transition-colors hover:bg-aw-accent-hover"
             >
               <Download size={19} />
               <span>Export PDF</span>
@@ -605,17 +614,8 @@ export function ReportWorkspace({
             <button
               type="button"
               className={iconBtn}
-              onClick={() => setSidebarOpen((v) => !v)}
-              aria-label="Open saved reports drawer"
-              title="Saved reports drawer"
-            >
-              <BookmarkCheck size={18} />
-            </button>
-            <button
-              type="button"
-              className={iconBtn}
               onClick={toggleWorkspaceSidebar}
-              aria-label="Toggle workspace sidebar"
+              aria-label="Toggle workspace evidence sidebar"
               aria-expanded={right}
               title="Toggle document & sources sidebar (⌘J)"
             >
@@ -710,7 +710,7 @@ export function ReportWorkspace({
                   type="checkbox"
                   checked={style[k]}
                   onChange={(e) => updateStyle({ ...style, [k]: e.target.checked })}
-                  className="h-4 w-4 accent-[#f54e00]"
+                  className="h-4 w-4 accent-aw-accent"
                 />
               </label>
             ))}

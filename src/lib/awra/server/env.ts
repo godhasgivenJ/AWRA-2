@@ -132,10 +132,12 @@ export type ProviderStatus = {
   configured: boolean;
   model?: string;
   note?: string;
+  statusLabel?: string;
   availability?: "healthy" | "degraded" | "cooling_down" | "disabled" | "unconfirmed_skipped";
+  lastSuccessAt?: string;
   latencyMs?: number;
   cooldownSeconds?: number;
-  liveTested: false;
+  liveTested: boolean;
 };
 
 /** Safe-to-expose configuration & circuit-breaker summary (no secrets, zero live calls). */
@@ -163,18 +165,36 @@ export function providerStatuses(): ProviderStatus[] {
       active?.cooldownUntil && active.cooldownUntil > Date.now()
         ? Math.ceil((active.cooldownUntil - Date.now()) / 1000)
         : undefined;
+    const lastSuccessAt = modelRec?.lastSuccessAt ?? provWide?.lastSuccessAt;
+    const availability = active?.status ?? ("healthy" as const);
+    const statusLabel =
+      availability === "cooling_down"
+        ? "Cooling down"
+        : availability === "disabled"
+          ? "Unavailable"
+          : lastSuccessAt && availability === "healthy"
+            ? "Available"
+            : "Not yet tested";
     return {
-      availability: active?.status ?? ("healthy" as const),
+      availability,
+      statusLabel,
+      lastSuccessAt,
       latencyMs: modelRec?.latencyMs ?? provWide?.latencyMs,
       cooldownSeconds,
       errorNote:
         active && active.status !== "healthy" && active.errorCategory
-          ? `${active.status.replace("_", " ")} (${active.errorCategory}${cooldownSeconds ? `, ${cooldownSeconds}s` : ""})`
+          ? `${active.status.replace("_", " ")} (${active.errorCategory}${cooldownSeconds ? `, ${cooldownSeconds}s remaining` : ""})`
           : undefined,
     };
   };
 
+  const unconfirmedLabel = (model: string, reason: string) =>
+    /tts|text-generation|gemini-3\.8-flash-lite/i.test(`${model} ${reason}`)
+      ? "Unavailable for text generation"
+      : "Unsupported model";
+
   const gem1Health = healthFor("gemini", gemPrimary, gemKey);
+  const gem2Health = healthFor("gemini", gemNextLite, gemKey);
   const gem3Health = healthFor("gemini", gemFallback, gemKey);
   const groqHealth = healthFor("groq", groqModel, groqKey);
   const orHealth = healthFor("openrouter", orModel, orKey);
@@ -182,15 +202,17 @@ export function providerStatuses(): ProviderStatus[] {
   return [
     {
       id: "gemini",
-      label: "Gemini Primary",
+      label: "Gemini 3.8 Flash",
       role: "AI (1st)",
       configured: !!gemKey && gemPrimaryCheck.ok,
       model: gemPrimary,
+      statusLabel: !gemKey ? "Not configured" : !gemPrimaryCheck.ok ? unconfirmedLabel(gemPrimary, gemPrimaryCheck.reason) : gem1Health.statusLabel,
       availability: !gemPrimaryCheck.ok ? "unconfirmed_skipped" : gem1Health.availability,
+      lastSuccessAt: gem1Health.lastSuccessAt,
       latencyMs: gem1Health.latencyMs,
       cooldownSeconds: gem1Health.cooldownSeconds,
       note: !gemPrimaryCheck.ok ? gemPrimaryCheck.reason : gem1Health.errorNote,
-      liveTested: false,
+      liveTested: !!gem1Health.lastSuccessAt,
     },
     {
       id: "gemini_flash_lite_next",
@@ -198,33 +220,41 @@ export function providerStatuses(): ProviderStatus[] {
       role: "AI (2nd)",
       configured: !!gemKey && gemNextLiteCheck.ok,
       model: gemNextLite,
-      availability: !gemNextLiteCheck.ok ? "unconfirmed_skipped" : "healthy",
-      note: !gemNextLiteCheck.ok ? gemNextLiteCheck.reason : undefined,
-      liveTested: false,
+      statusLabel: !gemNextLiteCheck.ok ? unconfirmedLabel(gemNextLite, gemNextLiteCheck.reason) : !gemKey ? "Not configured" : gem2Health.statusLabel,
+      availability: !gemNextLiteCheck.ok ? "unconfirmed_skipped" : gem2Health.availability,
+      lastSuccessAt: gem2Health.lastSuccessAt,
+      latencyMs: gem2Health.latencyMs,
+      cooldownSeconds: gem2Health.cooldownSeconds,
+      note: !gemNextLiteCheck.ok ? gemNextLiteCheck.reason : gem2Health.errorNote,
+      liveTested: !!gem2Health.lastSuccessAt,
     },
     {
       id: "gemini_fallback",
-      label: "Gemini Flash-Lite",
+      label: "Gemini 3.5 Flash-Lite",
       role: "AI (3rd)",
       configured: !!gemKey && gemFallbackCheck.ok,
       model: gemFallback,
+      statusLabel: !gemKey ? "Not configured" : !gemFallbackCheck.ok ? unconfirmedLabel(gemFallback, gemFallbackCheck.reason) : gem3Health.statusLabel,
       availability: !gemFallbackCheck.ok ? "unconfirmed_skipped" : gem3Health.availability,
+      lastSuccessAt: gem3Health.lastSuccessAt,
       latencyMs: gem3Health.latencyMs,
       cooldownSeconds: gem3Health.cooldownSeconds,
       note: !gemFallbackCheck.ok ? gemFallbackCheck.reason : gem3Health.errorNote,
-      liveTested: false,
+      liveTested: !!gem3Health.lastSuccessAt,
     },
     {
       id: "groq",
-      label: "Groq",
+      label: "Groq GPT-OSS 120B",
       role: "AI (4th)",
       configured: !!groqKey && groqCheck.ok,
       model: groqModel,
+      statusLabel: !groqKey ? "Not configured" : !groqCheck.ok ? "Unsupported model" : groqHealth.statusLabel,
       availability: !groqCheck.ok ? "unconfirmed_skipped" : groqHealth.availability,
+      lastSuccessAt: groqHealth.lastSuccessAt,
       latencyMs: groqHealth.latencyMs,
       cooldownSeconds: groqHealth.cooldownSeconds,
       note: !groqCheck.ok ? groqCheck.reason : groqHealth.errorNote,
-      liveTested: false,
+      liveTested: !!groqHealth.lastSuccessAt,
     },
     {
       id: "openrouter",
@@ -232,17 +262,20 @@ export function providerStatuses(): ProviderStatus[] {
       role: "AI (5th)",
       configured: !!orKey && orOk,
       model: orModel,
+      statusLabel: !orKey ? "Not configured" : !orOk ? "Unsupported model" : orHealth.statusLabel,
       availability: !orOk ? "unconfirmed_skipped" : orHealth.availability,
+      lastSuccessAt: orHealth.lastSuccessAt,
       latencyMs: orHealth.latencyMs,
       cooldownSeconds: orHealth.cooldownSeconds,
       note: orKey && !orOk ? "Model not free-tier; blocked by FREE_TIER_ONLY" : orHealth.errorNote,
-      liveTested: false,
+      liveTested: !!orHealth.lastSuccessAt,
     },
     {
       id: "tavily",
       label: "Tavily",
       role: "Search (primary)",
       configured: !!env.tavilyKey(),
+      statusLabel: env.tavilyKey() ? "Configured" : "Not configured",
       liveTested: false,
     },
     {
@@ -250,6 +283,7 @@ export function providerStatuses(): ProviderStatus[] {
       label: "Firecrawl",
       role: "Search/extract (fallback)",
       configured: !!env.firecrawlKey(),
+      statusLabel: env.firecrawlKey() ? "Configured" : "Not configured",
       liveTested: false,
     },
   ];

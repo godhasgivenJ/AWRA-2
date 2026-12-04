@@ -25,7 +25,7 @@ const FORMATS: [ExportOptions["format"], string, string, "pdf" | "md" | "html" |
   ["json", "AWRA JSON", "Full local backup bundle", "json", FileCode2],
 ];
 
-const ACCENT_PRESETS = ["#1d4ed8", "#f54e00", "#0f766e", "#7f1d1d", "#18181b", "#4338ca"];
+const ACCENT_PRESETS = ["#1d4ed8", "#d96a32", "#bc572a", "#0f766e", "#7f1d1d", "#18181b"];
 
 function triggerDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -378,7 +378,7 @@ export function ExportDialog({ d, style, initialOpts, onOptsChange, onClose }: P
                     type="checkbox"
                     checked={opts[key]}
                     onChange={(e) => update({ [key]: e.target.checked })}
-                    className="h-4 w-4 accent-[#f54e00]"
+                    className="h-4 w-4 accent-aw-accent"
                   />
                 </label>
               ))}

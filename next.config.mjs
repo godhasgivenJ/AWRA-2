@@ -1,4 +1,5 @@
 const nextConfig = {
+  devIndicators: false,
   async rewrites() {
     return [{ source: "/", destination: "/awra" }];
   },

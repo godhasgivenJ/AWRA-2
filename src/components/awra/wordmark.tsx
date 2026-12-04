@@ -1,12 +1,18 @@
 import Link from "next/link";
 
-export function Wordmark() {
+export function Wordmark({ compact = false }: { compact?: boolean }) {
   return (
     <Link
       href="/awra"
-      className="inline-flex h-9 items-center gap-2 rounded-md border bg-aw-surface/85 px-3 font-medium tracking-[0.16em] text-[15px] text-aw-fg backdrop-blur-sm transition-colors hover:border-aw-muted hover:bg-aw-elevated"
+      aria-label="AWRA — Return to New Research homepage"
+      className={`inline-flex items-center gap-2.5 rounded-lg px-2 py-1 font-semibold leading-none tracking-[-0.04em] text-aw-fg transition-colors hover:bg-aw-surface/80 ${
+        compact ? "text-[22px] sm:text-[25px]" : "text-[26px] sm:text-[32px]"
+      }`}
     >
-      <span className="h-2 w-2 rounded-full bg-aw-accent" aria-hidden="true" />
+      <span
+        className={`rounded-full bg-aw-accent ${compact ? "h-2 w-2" : "h-2.5 w-2.5"}`}
+        aria-hidden="true"
+      />
       <span>AWRA</span>
     </Link>
   );

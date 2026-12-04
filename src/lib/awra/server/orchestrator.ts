@@ -10,6 +10,7 @@ import {
   type Report,
   type ResearchRequest,
   type Stage,
+  type WarningCategory,
 } from "../schema.ts";
 import { generate, type AiAttempt } from "./ai.ts";
 import { Budget } from "./budget.ts";
@@ -98,7 +99,7 @@ async function executeAiSynthesis(params: {
   domains: string[];
   budget: Budget;
   fetchImpl?: Fetch;
-  warn: (m: string) => void;
+  warn: (m: string, category?: WarningCategory, userMessage?: string) => void;
 }): Promise<{
   ai: AiReportT | null;
   aiAttempts: Report["usage"]["aiAttempts"];
@@ -168,9 +169,20 @@ async function executeAiSynthesis(params: {
       aiAttempts = [...aiAttempts, ...r.attempts];
       batchedCalls++;
       truncatedOutput = !!r.truncated;
+      if (r.attempts.some((a) => !a.ok)) {
+        warn(
+          `AI fallback succeeded on ${r.provider}/${r.model}`,
+          "provider_recoverable",
+          "Switching to an alternative AI provider...",
+        );
+      }
       ai = parseAiReport(r.json);
       if (ai) break;
-      warn("AI output did not match the report schema" + (correction ? "" : "; requesting one correction"));
+      warn(
+        "AI output did not match the report schema" + (correction ? "" : "; requesting one correction"),
+        "provider_recoverable",
+        "Refining structured report format...",
+      );
     } catch (e) {
       if (!isAwraError(e)) throw e;
       if (e.code === "CANCELLED") throw e;
@@ -190,7 +202,7 @@ async function executeAiSynthesis(params: {
         e.code === "BUDGET_EXHAUSTED"
           ? "AI request budget exhausted"
           : `AI analysis unavailable (${e.code}${e.opts.provider ? ` · ${e.opts.provider}` : ""}${e.opts.model ? `/${e.opts.model}` : ""}${e.opts.status ? ` HTTP ${e.opts.status}` : ""}): ${e.message}`;
-      warn(partialReason);
+      warn(partialReason, "blocking", "AI analysis could not be completed. Collected sources have been preserved.");
       break;
     }
   }
@@ -283,9 +295,9 @@ export async function runResearch(
     limits: { ...budget.limits },
   });
   const stage = (s: Stage, label: string, detail?: string) => emit({ type: "stage", stage: s, label, detail, counters: counters() });
-  const warn = (m: string) => {
+  const warn = (m: string, category: WarningCategory = "source_noncritical", userMessage?: string) => {
     if (!budget.warnings.includes(m)) budget.warnings.push(m);
-    emit({ type: "warning", message: m });
+    emit({ type: "warning", message: m, category, userMessage });
   };
   const fail = (code: string, message: string, s: Stage = "failed"): Outcome => {
     stage(s, message);
@@ -351,7 +363,7 @@ export async function runResearch(
   let aiAttempts: Report["usage"]["aiAttempts"] = [];
 
   try {
-    stage("planning", "Planning research");
+    stage("planning", "Preparing research plan...");
     plan = buildPlan({ ...req, url: sites[0], extraUrls: sites.slice(1) });
     plan.sites = sites;
     const terms = [...plan.topics.slice(0, 6)];
@@ -376,13 +388,14 @@ export async function runResearch(
         if (isAwraError(e) && e.code === "CANCELLED") throw e;
         if (isAwraError(e) && e.code === "BUDGET_EXHAUSTED") return null;
         failures.push({ url: u, code: isAwraError(e) ? e.code : "EXTRACTION_FAILED" });
-        warn(`Could not read ${hostOf(u)}${new URL(u).pathname} (${isAwraError(e) ? e.code : "error"})`);
+        // Category A: non-critical source failure — logged internally & in final report limitations, hidden from primary progress UI
+        warn(`Could not read ${hostOf(u)}${new URL(u).pathname} (${isAwraError(e) ? e.code : "error"})`, "source_noncritical");
         return null;
       }
     };
 
     // ---- Discover + extract official pages ----
-    stage("discovering", "Discovering pages", sites.map(hostOf).join(", "));
+    stage("discovering", "Discovering relevant information...", sites.map(hostOf).join(", "));
     const homes: ExtractedPage[] = [];
     for (const u of sites) {
       if (cancelled()) throw new AwraError("CANCELLED", "cancelled");
@@ -411,7 +424,7 @@ export async function runResearch(
     for (const h of homes) {
       try {
         const d = await (deps.discover ? deps.discover(h) : discoverPages(h, DISC[req.mode], budget, { limit: 24 }));
-        d.warnings.forEach(warn);
+        d.warnings.forEach((w) => warn(w, "source_noncritical"));
         cand.push(d.candidates.map((c) => c.url));
       } catch (e) {
         if (isAwraError(e) && e.code === "CANCELLED") throw e;
@@ -432,14 +445,14 @@ export async function runResearch(
     const pdfReserve = req.pdf ? Math.min(R.pdf, budget.limits.pdf) : 0;
     const indepReserve = req.external ? R.indep : 0;
     const target = Math.max(0, budget.limits.page - budget.used.page - pdfReserve - indepReserve);
-    stage("extracting", "Extracting content", `${Math.min(target, merged.length)} of ${found} discovered pages selected`);
+    stage("extracting", "Reading website content...", `${Math.min(target, merged.length)} of ${found} discovered pages selected`);
     const pick = merged.slice(0, target);
     for (let i = 0; i < pick.length; i += 3) {
       if (cancelled()) throw new AwraError("CANCELLED", "cancelled");
       if (store.all().reduce((n, s) => n + s.text.length, 0) >= 110_000) break;
       const batch = await Promise.all(pick.slice(i, i + 3).map((u) => tryPage(u, "site_discovery")));
       for (const r of batch) if (r) store.add(r.source);
-      stage("extracting", "Extracting content", `${budget.pagesRetrieved} retrieved`);
+      stage("extracting", "Reading website content...", `${budget.pagesRetrieved} pages analysed`);
     }
 
     if (pdfReserve) {
@@ -454,13 +467,14 @@ export async function runResearch(
           if (isAwraError(e) && e.code === "CANCELLED") throw e;
           if (isAwraError(e) && e.code === "BUDGET_EXHAUSTED") break;
           failures.push({ url: d.url, code: isAwraError(e) ? e.code : "EXTRACTION_FAILED" });
+          warn(`Could not extract PDF ${hostOf(d.url)} (${isAwraError(e) ? e.code : "error"})`, "source_noncritical");
         }
       }
     }
 
     // ---- External search (evidence-gap driven + deterministic entity relevance filtering) ----
     if (req.external) {
-      stage("searching", "Searching external sources");
+      stage("searching", "Cross-checking available sources...");
       let totalRejected = 0;
       for (let qi = 0; qi < plan.searchQueries.length; qi++) {
         if (cancelled()) throw new AwraError("CANCELLED", "cancelled");
@@ -475,23 +489,23 @@ export async function runResearch(
             entityTerms: primaryEntity.terms,
           });
           totalRejected += r.rejectedCount;
-          r.warnings.forEach(warn);
+          r.warnings.forEach((w) => warn(w, "provider_recoverable", "Continuing research with available sources..."));
           for (const x of r.results) store.add(snippetSource(x, domains[0]));
-          stage(
-            "searching",
-            "Searching external sources",
-            `${budget.used.search}/${budget.limits.search} searches · ${store.all().filter((s) => s.completeness === "search_snippet_only").length} relevant snippets`,
-          );
+          stage("searching", "Cross-checking available sources...", `${store.all().length} sources collected`);
         } catch (e) {
           if (!isAwraError(e)) throw e;
           if (e.code === "CANCELLED") throw e;
           if (e.code === "BUDGET_EXHAUSTED") break;
-          warn(e.code === "MISSING_API_KEY" ? "External search skipped: no search provider configured" : `Search failed (${e.code})`);
+          warn(
+            e.code === "MISSING_API_KEY" ? "External search skipped: no search provider configured" : `Search failed (${e.code})`,
+            "provider_recoverable",
+            "Continuing research with available sources...",
+          );
           if (e.code === "MISSING_API_KEY") break;
         }
       }
       if (totalRejected > 0) {
-        budget.warnings.push(`Filtered out ${totalRejected} off-topic search result(s) unrelated to ${primaryEntity.name}`);
+        warn(`Filtered out ${totalRejected} off-topic search result(s) unrelated to ${primaryEntity.name}`, "source_noncritical");
       }
 
       // Read the most relevant independent results in full (counted against remaining page budget).
@@ -513,13 +527,13 @@ export async function runResearch(
         }
       }
     } else {
-      stage("searching", "External search disabled", "Official pages only");
+      stage("searching", "Using official website sources", "External web search disabled");
     }
 
     if (cancelled()) throw new AwraError("CANCELLED", "cancelled");
 
     // ---- Evidence ----
-    stage("processing", "Processing evidence");
+    stage("processing", "Organising collected evidence...");
     const sources = store.all();
     if (!sources.length) {
       return fail("WEBSITE_INACCESSIBLE", `No sources could be collected. ${failures.map((f) => f.code).join(", ")}`);
@@ -529,7 +543,7 @@ export async function runResearch(
     const conflicts = detectConflicts(sources);
 
     // ---- AI Analysis (preserves collected evidence across all fallbacks) ----
-    stage("analysing", "Analysing and verifying findings", `${passages.length} evidence passages, ${conflicts.length} disagreements flagged`);
+    stage("analysing", "Analysing research findings...", `${passages.length} evidence passages across ${sources.length} sources`);
     const synth = await executeAiSynthesis({
       plan,
       req,
@@ -543,7 +557,7 @@ export async function runResearch(
     });
     aiAttempts = synth.aiAttempts;
 
-    stage("generating", "Generating report");
+    stage("generating", "Preparing your report...");
     const report = assembleReport({
       req,
       plan,
@@ -666,9 +680,9 @@ export async function retryReportAnalysis(
     },
   });
   const stage = (s: Stage, label: string, detail?: string) => emit({ type: "stage", stage: s, label, detail, counters: counters() });
-  const warn = (m: string) => {
+  const warn = (m: string, category: WarningCategory = "source_noncritical", userMessage?: string) => {
     if (!budget.warnings.includes(m)) budget.warnings.push(m);
-    emit({ type: "warning", message: m });
+    emit({ type: "warning", message: m, category, userMessage });
   };
 
   try {

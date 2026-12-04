@@ -145,30 +145,24 @@ export const MODE_DEFS: ModeDef[] = [
     disc: "company",
     categories: ["about", "news", "products", "services", "pricing", "case_studies", "legal"],
     objectives: [
-      "Identity & Governance: Legal company identity, brand names, and corporate structure",
-      "Identity & Governance: Founding year, founding story, and original thesis",
-      "Identity & Governance: Founders and executive leadership team",
-      "Identity & Governance: Headquarters location, office footprint, and geographic presence",
-      "Identity & Governance: Stated mission, vision, and long-term strategic charter",
-      "Offerings & Market: Core products, flagship platforms, and product portfolio",
-      "Offerings & Market: Professional services, enterprise solutions, or APIs",
-      "Offerings & Market: Target customer segments (B2B, B2C, SMB, enterprise, developers)",
-      "Commercial & Financials: Business model and primary monetization mechanics",
-      "Commercial & Financials: Revenue streams, subscription tiers, and usage-based pricing",
-      "Commercial & Financials: Published pricing structure and enterprise contracting",
-      "Commercial & Financials: Funding rounds, named investors, and capital raised when public",
-      "Commercial & Financials: Reported valuation, revenue milestones, or user scale metrics",
-      "Ecosystem & Technology: Strategic partnerships, cloud/channel alliances, and integrations",
-      "Ecosystem & Technology: Core technology architecture, proprietary R&D, or AI models",
-      "Competitive Position: Market category definition and competitive positioning",
-      "Competitive Position: Direct and adjacent competitors",
-      "Momentum: Recent product launches, press announcements, and corporate milestones",
-      "Traction: Named enterprise customers, case studies, and sector adoption",
-      "Assessment: Core organizational and product strengths",
-      "Assessment: Operational, commercial, or product weaknesses",
-      "Assessment: Competitive, regulatory, and execution risks",
-      "Outlook: Hiring signals, roadmap themes, and future strategic direction",
-      "Governance: Compliance, trust, safety, or regulatory disclosures",
+      "Company identity, founding history, leadership, and headquarters",
+      "Core products, services, and platform ecosystem",
+      "Main capabilities, workflows, and underlying technology",
+      "Target audience, customer segments, and notable case studies",
+      "Business model and primary revenue streams",
+      "Pricing structure, subscription plans, and enterprise terms",
+      "Market positioning and stated mission",
+      "Direct competitors and competitive differentiation",
+      "Recent announcements, product launches, and corporate developments",
+      "Key strengths, weaknesses, and operational or market risks",
+      "Funding rounds, named investors, and valuation when publicly available",
+      "Strategic partnerships, channel alliances, and integrations",
+      "Geographic presence and international reach",
+      "Governance, security, compliance, and trust disclosures",
+      "Customer perception and independent third-party reviews",
+      "Unit economics, expansion levers, and retention signals",
+      "Roadmap themes and future strategic direction",
+      "Publicly documented controversies, constraints, or information gaps",
     ],
     queries: [
       "{e} company profile founders leadership headquarters history",
@@ -178,20 +172,18 @@ export const MODE_DEFS: ModeDef[] = [
       "{e} latest news announcements strategic developments",
     ],
     sections: [
-      "Company Overview and Corporate Identity",
-      "Founding History and Milestones",
-      "Founders, Leadership, and Geographic Presence",
-      "Mission and Strategic Charter",
-      "Products, Services, and Platform Ecosystem",
-      "Target Customers and Market Segments",
-      "Business Model, Revenue Streams, and Pricing",
-      "Funding, Valuation, and Commercial Scale",
-      "Technology, Innovation, and R&D",
-      "Strategic Partnerships and Distribution",
-      "Market Positioning and Competitive Landscape",
-      "Recent Announcements and Developments",
-      "Organizational Strengths and Weaknesses",
-      "Key Risks and Future Strategic Direction",
+      "Company Overview and History",
+      "Products, Services, and Capabilities",
+      "Target Audience and Market Positioning",
+      "Business Model and Pricing",
+      "Competitive Landscape and Differentiation",
+      "Recent Developments and Milestones",
+      "Strengths, Weaknesses, and Risks",
+      "Strategic Conclusions and Outlook",
+      "Founders, Leadership, and Geographic Footprint",
+      "Funding, Scale, and Customer Traction",
+      "Technology, Partnerships, and Ecosystem",
+      "Governance, Trust, and Compliance Disclosures",
     ],
   },
   {
@@ -724,15 +716,15 @@ export const BUDGETS = {
 } as const;
 
 const OBJECTIVE_TARGETS: Record<DepthId, number> = {
-  quick: 10,     // 8–12 target band
-  standard: 16,  // 12–20 target band
-  deep: 24,      // 20–30 target band
+  quick: 6,      // 5–7 target band
+  standard: 10,  // 9–12 target band
+  deep: 18,      // 16–22 target band
 };
 
 const SECTION_TARGETS: Record<DepthId, number> = {
-  quick: 6,      // 5–8 target band
-  standard: 10,  // 8–12 target band
-  deep: 14,      // 12–18 target band
+  quick: 5,      // 4–6 target band
+  standard: 8,   // 7–9 target band
+  deep: 12,      // 10–14 target band
 };
 
 export type ReportLengthSpec = {

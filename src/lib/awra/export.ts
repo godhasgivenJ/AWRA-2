@@ -177,7 +177,7 @@ const TPL_HTML: Record<TemplateId, { font: string; accent: string; maxW: string;
   professional: { font: "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif", accent: "#1d4ed8", maxW: "46rem", line: "1.58", hRule: true,  hCaps: false, summaryBox: false },
   academic:     { font: "Georgia, 'IBM Plex Serif', 'Times New Roman', serif",               accent: "#7f1d1d", maxW: "43rem", line: "1.65", hRule: false, hCaps: false, summaryBox: false },
   corporate:    { font: "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif", accent: "#0f766e", maxW: "47rem", line: "1.56", hRule: true,  hCaps: true,  summaryBox: true },
-  technology:   { font: "-apple-system, BlinkMacSystemFont, 'Inter', sans-serif",             accent: "#f54e00", maxW: "47rem", line: "1.55", hRule: true,  hCaps: false, summaryBox: true },
+  technology:   { font: "-apple-system, BlinkMacSystemFont, 'Inter', sans-serif",             accent: "#d96a32", maxW: "47rem", line: "1.55", hRule: true,  hCaps: false, summaryBox: true },
   editorial:    { font: "Georgia, 'IBM Plex Serif', 'Times New Roman', serif",               accent: "#18181b", maxW: "42rem", line: "1.7",  hRule: false, hCaps: true,  summaryBox: false },
 };
 

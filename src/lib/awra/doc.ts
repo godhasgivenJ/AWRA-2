@@ -8,7 +8,7 @@ export const TEMPLATES: Record<TemplateId, { label: string; font: DocStyle["font
   professional: { label: "Professional", font: "sans", accent: "#1d4ed8", headings: "rule" },
   academic: { label: "Academic", font: "serif", accent: "#7f1d1d", headings: "normal" },
   corporate: { label: "Corporate", font: "sans", accent: "#0f766e", headings: "caps" },
-  technology: { label: "Technology", font: "mono", accent: "#f54e00", headings: "rule" },
+  technology: { label: "Technology", font: "mono", accent: "#d96a32", headings: "rule" },
   editorial: { label: "Editorial", font: "serif", accent: "#111111", headings: "caps" },
 };
 export const defaultStyle = (citation: DocStyle["citation"]): DocStyle => ({ template: "professional", accent: TEMPLATES.professional.accent, font: "sans", size: "md", showSummary: true, showToc: true, showSources: true, citation });

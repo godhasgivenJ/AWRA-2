@@ -2,16 +2,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Loader2 } from "lucide-react";
+import { Check, ChevronDown, FileText, Globe, Loader2 } from "lucide-react";
 import { buildPlan } from "@/lib/awra/modes";
 import { buildMockReport, MOCK_REPORT } from "@/lib/awra/mock-report";
 import { TIMELINE } from "@/lib/awra/mock";
 import type { Counters, Plan, ProgressEvent, Report, RequestInput, Stage } from "@/lib/awra/schema";
 import { getSavedReport, type SavedReport } from "@/lib/awra/storage";
-import { AppHeader, AppRightSidebar } from "./app-shell";
+import { AppHeader, AppLeftSidebar } from "./app-shell";
 import { useAwraShell } from "./awra-root";
 import { PlanEditor } from "./plan-editor";
 import { ReportWorkspace } from "./report-workspace";
+import { Reveal } from "./reveal";
 
 const STAGE_ORDER: Stage[] = [
   "understanding",
@@ -24,7 +25,35 @@ const STAGE_ORDER: Stage[] = [
   "generating",
 ];
 
-/** Setup → live/mock progress → structured report workspace, or local recovery via ?id=... */
+const PROGRESS_PHASES: { key: Stage[]; label: string }[] = [
+  { key: ["understanding", "planning", "discovering"], label: "Discovering relevant information..." },
+  { key: ["extracting"], label: "Reading website content..." },
+  { key: ["searching"], label: "Cross-checking available sources..." },
+  { key: ["processing", "analysing"], label: "Analysing research findings..." },
+  { key: ["generating"], label: "Preparing your report..." },
+];
+
+function friendlyStageLabel(stage?: Stage, fallback?: string): string {
+  switch (stage) {
+    case "understanding":
+    case "planning":
+    case "discovering":
+      return "Discovering relevant information...";
+    case "extracting":
+      return "Reading website content...";
+    case "searching":
+      return "Cross-checking available sources...";
+    case "processing":
+    case "analysing":
+      return "Analysing research findings...";
+    case "generating":
+      return "Preparing your report...";
+    default:
+      return fallback || "Discovering relevant information...";
+  }
+}
+
+/** Setup -> live/mock progress -> structured report workspace, or local recovery via ?id=... */
 export function Workspace() {
   const sp = useSearchParams();
   const { setActivity } = useAwraShell();
@@ -34,20 +63,23 @@ export function Workspace() {
   const question = sp.get("q") || "";
   const host = url.replace(/^https?:\/\//, "").split("/")[0];
 
-  const base = useMemo<RequestInput>(() => ({
-    url,
-    question,
-    mode: (sp.get("mode") || "website_summary") as RequestInput["mode"],
-    depth: (sp.get("depth") || "standard") as RequestInput["depth"],
-    citation: (sp.get("cite") || "key") as RequestInput["citation"],
-    reportLength: (sp.get("len") || "standard") as RequestInput["reportLength"],
-    customLength: sp.get("clen") || "",
-    external: sp.get("ext") !== "0",
-    pdf: sp.get("pdf") !== "0",
-    language: sp.get("lang") || "English",
-    tone: sp.get("tone") || "Neutral",
-    extraUrls: (sp.get("x") || "").split(/[\s,]+/).filter(Boolean).slice(0, 2),
-  }), [sp, url, question]);
+  const base = useMemo<RequestInput>(
+    () => ({
+      url,
+      question,
+      mode: (sp.get("mode") || "website_summary") as RequestInput["mode"],
+      depth: (sp.get("depth") || "standard") as RequestInput["depth"],
+      citation: (sp.get("cite") || "key") as RequestInput["citation"],
+      reportLength: (sp.get("len") || "standard") as RequestInput["reportLength"],
+      customLength: sp.get("clen") || "",
+      external: sp.get("ext") !== "0",
+      pdf: sp.get("pdf") !== "0",
+      language: sp.get("lang") || "English",
+      tone: sp.get("tone") || "Neutral",
+      extraUrls: (sp.get("x") || "").split(/[\s,]+/).filter(Boolean).slice(0, 2),
+    }),
+    [sp, url, question],
+  );
 
   const [plan, setPlan] = useState<Plan>(() => buildPlan(base));
   const [phase, setPhase] = useState<"loading" | "plan" | "running" | "done" | "error">(savedId ? "loading" : "plan");
@@ -64,24 +96,37 @@ export function Workspace() {
   const ctl = useRef<AbortController | null>(null);
   const submitting = useRef(false);
 
-  // Sync real research progress stages with the animated ASCII forest background
   const lastStageEvent = [...events].reverse().find((e) => e.type === "stage");
+  const currentStage = lastStageEvent?.type === "stage" ? lastStageEvent.stage : undefined;
+
+  // Synchronize real research stages with the ASCII forest background animation (including pulse during AI analysis)
   useEffect(() => {
     if (phase !== "running") {
-      setActivity({ active: false, stageIndex: 0 });
+      setActivity({ active: false, stageIndex: 0, analysing: false });
       return;
     }
     if (mock) {
-      setActivity({ active: true, stageIndex: step + 1, stageLabel: TIMELINE[Math.min(step, TIMELINE.length - 1)]?.label });
+      const mockLabel = TIMELINE[Math.min(step, TIMELINE.length - 1)]?.label;
+      setActivity({
+        active: true,
+        stageIndex: step + 1,
+        stageLabel: mockLabel,
+        analysing: step >= TIMELINE.length - 2,
+      });
     } else if (lastStageEvent && lastStageEvent.type === "stage") {
       const idx = Math.max(0, STAGE_ORDER.indexOf(lastStageEvent.stage));
-      setActivity({ active: true, stageIndex: idx + 1, stageLabel: lastStageEvent.label });
+      setActivity({
+        active: true,
+        stageIndex: idx + 1,
+        stageLabel: lastStageEvent.label,
+        analysing: lastStageEvent.stage === "analysing" || lastStageEvent.stage === "processing",
+      });
     } else {
-      setActivity({ active: true, stageIndex: 1, stageLabel: "Starting" });
+      setActivity({ active: true, stageIndex: 1, stageLabel: "Discovering relevant information...", analysing: false });
     }
   }, [phase, mock, step, lastStageEvent, setActivity]);
 
-  useEffect(() => () => setActivity({ active: false, stageIndex: 0 }), [setActivity]);
+  useEffect(() => () => setActivity({ active: false, stageIndex: 0, analysing: false }), [setActivity]);
 
   // Restore saved report from IndexedDB on mount/refresh when ?id=... is present (zero API calls).
   const loadedReportId = report?.id;
@@ -100,7 +145,9 @@ export function Workspace() {
         setPhase("error");
       }
     });
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [savedId, loadedReportId]);
 
   useEffect(() => {
@@ -198,10 +245,25 @@ export function Workspace() {
     );
   }
 
+  // Separate warnings cleanly: Category B friendly notices for primary UI; Category A non-critical technical details in collapsed drawer
+  const warningEvents = events.filter((e): e is Extract<ProgressEvent, { type: "warning" }> => e.type === "warning");
+  const recoverableNotices = [
+    ...new Set(
+      warningEvents
+        .filter((w) => w.category === "provider_recoverable" || w.category === "blocking")
+        .map((w) => w.userMessage || (w.category === "blocking" ? w.message : "Switching to an alternative AI provider...")),
+    ),
+  ];
+  const technicalLogs = warningEvents.map((w) => w.message);
+
+  const activePhaseIdx = mock
+    ? Math.min(PROGRESS_PHASES.length - 1, Math.floor((step / Math.max(1, TIMELINE.length)) * PROGRESS_PHASES.length))
+    : Math.max(0, PROGRESS_PHASES.findIndex((p) => currentStage && p.key.includes(currentStage)));
+
   return (
     <div className="flex min-h-screen flex-col">
       <AppHeader />
-      <AppRightSidebar />
+      <AppLeftSidebar />
 
       <main className="mx-auto w-full max-w-[980px] flex-1 px-4 py-10 sm:px-6">
         {phase === "loading" ? (
@@ -213,116 +275,180 @@ export function Workspace() {
           </div>
         ) : (
           <article>
-            <p className="font-aw-mono text-[14px] text-aw-muted">
-              {[url, ...(base.extraUrls ?? [])].join("  ·  ")}
-            </p>
-            <h1 className="mt-2 text-[32px] font-medium leading-tight tracking-[-0.03em] sm:text-[42px]">
-              {mock && question ? question : `Research Plan: ${host}`}
-            </h1>
-            {mock && (
-              <p className="mt-2 inline-block rounded-md border border-aw-accent/50 bg-aw-surface/80 px-2.5 py-1 font-aw-mono text-[13px] text-aw-accent">
-                Development mock mode · sample data · zero external requests
+            <Reveal>
+              <p className="font-aw-mono text-[14px] text-aw-muted">
+                {[url, ...(base.extraUrls ?? [])].join("  ·  ")}
               </p>
+              <h1 className="mt-2 text-[32px] font-medium leading-tight tracking-[-0.03em] sm:text-[42px]">
+                {mock && question ? question : `Research Plan: ${host}`}
+              </h1>
+              {mock && (
+                <p className="mt-2 inline-block rounded-md border border-aw-accent/45 bg-aw-surface/80 px-2.5 py-1 font-aw-mono text-[13px] text-aw-accent">
+                  Development mock mode · sample data · zero external requests
+                </p>
+              )}
+            </Reveal>
+
+            {phase === "plan" && (
+              <Reveal delayMs={60}>
+                <PlanEditor base={base} plan={plan} setPlan={setPlan} mock={mock} onStart={start} />
+              </Reveal>
             )}
 
-            {phase === "plan" && <PlanEditor base={base} plan={plan} setPlan={setPlan} mock={mock} onStart={start} />}
-
             {phase === "error" && (
-              <div role="alert" className="mt-8 space-y-4 rounded-xl border border-aw-accent/60 bg-aw-surface/92 p-6 backdrop-blur-md">
-                <p className="text-[17px] font-medium text-aw-accent">{liveErr || "Research did not complete."}</p>
-                <div className="flex flex-wrap items-center gap-3 text-[15px] text-aw-fg">
-                  {!savedId && (
-                    <button
-                      type="button"
-                      onClick={() => setPhase("plan")}
-                      className="h-10 rounded-md border bg-aw-bg px-4 hover:bg-aw-elevated"
-                    >
-                      Return to plan
-                    </button>
-                  )}
-                  <Link href="/awra/workspace?mock=1" className="inline-flex h-10 items-center rounded-md border bg-aw-bg px-4 hover:bg-aw-elevated">
-                    Open mock preview
-                  </Link>
-                  <Link href="/awra/history" className="px-2 text-aw-muted underline hover:text-aw-fg">
-                    View history
-                  </Link>
-                  <Link href="/awra" className="px-2 text-aw-muted underline hover:text-aw-fg">
-                    Start over
-                  </Link>
+              <Reveal>
+                <div role="alert" className="mt-8 space-y-4 rounded-xl border border-aw-accent/55 bg-aw-surface/92 p-6 backdrop-blur-md">
+                  <p className="text-[17px] font-medium text-aw-accent">{liveErr || "Research could not be completed."}</p>
+                  <div className="flex flex-wrap items-center gap-3 text-[15px] text-aw-fg">
+                    {!savedId && (
+                      <button
+                        type="button"
+                        onClick={() => setPhase("plan")}
+                        className="h-10 rounded-md border bg-aw-bg px-4 hover:bg-aw-elevated"
+                      >
+                        Return to plan
+                      </button>
+                    )}
+                    <Link href="/awra/workspace?mock=1" className="inline-flex h-10 items-center rounded-md border bg-aw-bg px-4 hover:bg-aw-elevated">
+                      Open sample preview
+                    </Link>
+                    <Link href="/awra/saved" className="px-2 text-aw-muted underline hover:text-aw-fg">
+                      Saved Reports
+                    </Link>
+                    <Link href="/awra" className="px-2 text-aw-muted underline hover:text-aw-fg">
+                      Start over
+                    </Link>
+                  </div>
                 </div>
-              </div>
+              </Reveal>
             )}
 
             {phase === "running" && (
-              <div
-                className="mt-8 space-y-4 rounded-xl border bg-aw-surface/88 p-6 backdrop-blur-md"
-                aria-live="polite"
-              >
-                <div className="flex items-center gap-3 text-[18px] font-medium">
-                  <Loader2 size={21} className="animate-spin text-aw-accent" />
-                  <span>
-                    {mock
-                      ? TIMELINE[Math.min(step, TIMELINE.length - 1)].label
-                      : lastStageEvent?.type === "stage"
-                        ? lastStageEvent.label
-                        : "Starting research"}
-                    …
-                  </span>
-                </div>
+              <Reveal>
+                <div
+                  className="mt-8 space-y-6 rounded-xl border bg-aw-surface/90 p-6 shadow-xl shadow-black/15 backdrop-blur-md sm:p-7"
+                  aria-live="polite"
+                >
+                  {/* Primary Friendly Stage Indicator */}
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex items-center gap-3">
+                      <span className="relative flex h-3.5 w-3.5 items-center justify-center">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-aw-accent opacity-45" />
+                        <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-aw-accent" />
+                      </span>
+                      <Loader2 size={20} className="animate-spin text-aw-accent" />
+                      <h2 className="text-[20px] font-medium text-aw-fg">
+                        {mock
+                          ? PROGRESS_PHASES[activePhaseIdx].label
+                          : friendlyStageLabel(currentStage, lastStageEvent?.type === "stage" ? lastStageEvent.label : undefined)}
+                      </h2>
+                    </div>
 
-                {!mock && counters && (
-                  <p className="font-aw-mono text-[14px] text-aw-muted">
-                    Pages {counters.pagesRetrieved}/{counters.pagesAttempted} read · {counters.pagesDiscovered} discovered · {counters.sources} sources · Searches {counters.used.search}/{counters.limits.search} · AI {counters.used.ai}/{counters.limits.ai}
-                  </p>
-                )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (mock) {
+                          setLiveErr("Mock research preview cancelled.");
+                          setPhase("error");
+                        } else {
+                          ctl.current?.abort();
+                        }
+                      }}
+                      className="h-10 rounded-md border bg-aw-bg/85 px-4 text-[14px] font-medium text-aw-fg transition-colors hover:bg-aw-elevated"
+                    >
+                      Cancel research
+                    </button>
+                  </div>
 
-                {mock && (
-                  <ol className="grid gap-2 sm:grid-cols-2">
-                    {TIMELINE.map((t, idx) => (
-                      <li
-                        key={t.label}
-                        className={`rounded-md border px-3 py-2 text-[14px] ${
-                          idx < step
-                            ? "border-aw-accent/40 bg-aw-elevated/70 text-aw-fg"
-                            : idx === step
-                              ? "border-aw-accent bg-aw-bg text-aw-fg"
-                              : "bg-aw-bg/40 text-aw-muted opacity-60"
-                        }`}
-                      >
-                        <p className="font-medium">{t.label}</p>
-                        <p className="font-aw-mono text-[12px] text-aw-muted">{t.detail}</p>
-                      </li>
-                    ))}
+                  {/* Clean Headline Progress Metrics */}
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="flex items-center gap-3 rounded-lg border bg-aw-bg/55 px-4 py-3">
+                      <Globe size={19} className="shrink-0 text-aw-accent" />
+                      <div>
+                        <p className="text-[12px] uppercase tracking-wider text-aw-muted">Website pages analysed</p>
+                        <p className="font-aw-mono text-[18px] font-medium text-aw-fg">
+                          {mock ? Math.min(step, 3) : counters?.pagesRetrieved ?? 0}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 rounded-lg border bg-aw-bg/55 px-4 py-3">
+                      <FileText size={19} className="shrink-0 text-aw-accent" />
+                      <div>
+                        <p className="text-[12px] uppercase tracking-wider text-aw-muted">Sources collected</p>
+                        <p className="font-aw-mono text-[18px] font-medium text-aw-fg">
+                          {mock ? Math.min(step + 1, 4) : counters?.sources ?? 0}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Clean Stage Progression Steps */}
+                  <ol className="space-y-2">
+                    {PROGRESS_PHASES.map((item, idx) => {
+                      const done = idx < activePhaseIdx;
+                      const active = idx === activePhaseIdx;
+                      return (
+                        <li
+                          key={item.label}
+                          className={`flex items-center gap-3 rounded-lg border px-3.5 py-2.5 text-[15px] transition-colors ${
+                            active
+                              ? "border-aw-accent/55 bg-aw-bg text-aw-fg"
+                              : done
+                                ? "bg-aw-elevated/55 text-aw-fg/90"
+                                : "bg-aw-bg/30 text-aw-muted opacity-65"
+                          }`}
+                        >
+                          <span
+                            className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] ${
+                              done
+                                ? "bg-aw-accent/20 text-aw-accent"
+                                : active
+                                  ? "border border-aw-accent text-aw-accent"
+                                  : "border border-aw-border text-aw-muted"
+                            }`}
+                          >
+                            {done ? <Check size={12} /> : idx + 1}
+                          </span>
+                          <span className="font-medium">{item.label}</span>
+                        </li>
+                      );
+                    })}
                   </ol>
-                )}
 
-                {!mock &&
-                  events
-                    .filter((e) => e.type === "warning")
-                    .slice(-3)
-                    .map((e, i) => e.type === "warning" && (
-                      <p key={i} className="text-[14px] text-aw-accent">
-                        Warning: {e.message}
-                      </p>
-                    ))}
+                  {/* Category B: Calm Recoverable Provider Status Notice (Never Raw Technical Source Errors) */}
+                  {!mock && recoverableNotices.length > 0 && (
+                    <div className="rounded-lg border bg-aw-bg/55 px-4 py-2.5 text-[14px] text-aw-muted">
+                      {recoverableNotices.slice(-2).map((msg, i) => (
+                        <p key={i}>{msg}</p>
+                      ))}
+                    </div>
+                  )}
 
-                <div className="pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (mock) {
-                        setLiveErr("Mock research preview cancelled.");
-                        setPhase("error");
-                      } else {
-                        ctl.current?.abort();
-                      }
-                    }}
-                    className="h-10 rounded-md border bg-aw-bg px-4 text-[15px] hover:bg-aw-elevated"
-                  >
-                    Cancel research
-                  </button>
+                  {/* Optional Collapsed Research Details (API Usage & Internal Non-Critical Logs) */}
+                  {!mock && (counters || technicalLogs.length > 0) && (
+                    <details className="rounded-lg border bg-aw-bg/45 px-4 py-2.5 text-[13px] text-aw-muted">
+                      <summary className="flex cursor-pointer list-none items-center justify-between font-medium text-aw-fg">
+                        <span>Research Details</span>
+                        <ChevronDown size={16} className="text-aw-muted" />
+                      </summary>
+                      <div className="mt-3 space-y-2 border-t pt-3">
+                        {counters && (
+                          <p className="font-aw-mono text-[12px]">
+                            Pages: {counters.pagesRetrieved} analysed / {counters.pagesAttempted} attempted ({counters.pagesDiscovered} discovered) · Searches: {counters.used.search}/{counters.limits.search} · AI attempts: {counters.used.ai}/{counters.limits.ai}
+                          </p>
+                        )}
+                        {technicalLogs.length > 0 && (
+                          <ul className="max-h-36 space-y-1 overflow-y-auto font-aw-mono text-[12px] opacity-85">
+                            {technicalLogs.slice(-8).map((log, i) => (
+                              <li key={i}>• {log}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </details>
+                  )}
                 </div>
-              </div>
+              </Reveal>
             )}
           </article>
         )}

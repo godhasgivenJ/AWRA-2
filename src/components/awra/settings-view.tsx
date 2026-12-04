@@ -5,7 +5,7 @@ import { TEMPLATES, type TemplateId } from "@/lib/awra/doc";
 import { MODE_DEFS } from "@/lib/awra/modes";
 import type { ModeId, ReportLengthId } from "@/lib/awra/schema";
 import { DEFAULT_SETTINGS, LANGUAGES, loadSettings, saveSettings, TONES, type UserSettings } from "@/lib/awra/settings";
-import { AppHeader, AppRightSidebar } from "./app-shell";
+import { AppHeader, AppLeftSidebar } from "./app-shell";
 import { useAwraTheme } from "./awra-root";
 import { ProviderStatus } from "./provider-status";
 import { Reveal } from "./reveal";
@@ -30,7 +30,7 @@ export function SettingsView() {
   return (
     <div className="flex min-h-screen flex-col text-[16px]">
       <AppHeader />
-      <AppRightSidebar />
+      <AppLeftSidebar />
 
       <main className="mx-auto w-full max-w-[880px] flex-1 space-y-6 px-4 py-10 sm:px-6">
         <Reveal>
@@ -143,7 +143,7 @@ export function SettingsView() {
                 type="checkbox"
                 checked={s.exportPrefs.includeSources}
                 onChange={(e) => update({ exportPrefs: { ...s.exportPrefs, includeSources: e.target.checked } })}
-                className="h-4 w-4 accent-[#f54e00]"
+                className="h-4 w-4 accent-aw-accent"
               />
             </label>
             <label className="flex items-center justify-between gap-4">
@@ -152,7 +152,7 @@ export function SettingsView() {
                 type="checkbox"
                 checked={s.exportPrefs.includePageNumbers}
                 onChange={(e) => update({ exportPrefs: { ...s.exportPrefs, includePageNumbers: e.target.checked } })}
-                className="h-4 w-4 accent-[#f54e00]"
+                className="h-4 w-4 accent-aw-accent"
               />
             </label>
             <label className="flex items-center justify-between gap-4">
@@ -161,7 +161,7 @@ export function SettingsView() {
                 type="checkbox"
                 checked={s.exportPrefs.includeBranding}
                 onChange={(e) => update({ exportPrefs: { ...s.exportPrefs, includeBranding: e.target.checked } })}
-                className="h-4 w-4 accent-[#f54e00]"
+                className="h-4 w-4 accent-aw-accent"
               />
             </label>
             <label className="flex items-center justify-between gap-4">
@@ -170,7 +170,7 @@ export function SettingsView() {
                 type="checkbox"
                 checked={s.workspaceSidebarOpen}
                 onChange={(e) => update({ workspaceSidebarOpen: e.target.checked })}
-                className="h-4 w-4 accent-[#f54e00]"
+                className="h-4 w-4 accent-aw-accent"
               />
             </label>
           </section>

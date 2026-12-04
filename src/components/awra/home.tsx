@@ -1,14 +1,12 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlignLeft, ArrowRight, ArrowUp, BookMarked, FileText, Gauge, Link2, Plus, Settings2, ShieldCheck, Telescope, X } from "lucide-react";
+import { AlignLeft, ArrowUp, BookMarked, Gauge, Link2, Plus, Settings2, ShieldCheck, Telescope, X } from "lucide-react";
 import { CITATION_STYLES, DEPTHS, MODES } from "@/lib/awra/mock";
 import { modeByLabel, modeDef } from "@/lib/awra/modes";
 import type { ReportLengthId } from "@/lib/awra/schema";
 import { LANGUAGES, loadSettings, REPORT_LENGTH_LABELS, saveSettings, TONES } from "@/lib/awra/settings";
-import { listSavedReports, type SavedReport } from "@/lib/awra/storage";
-import { AppHeader, AppRightSidebar } from "./app-shell";
+import { AppHeader, AppLeftSidebar } from "./app-shell";
 import { Menu } from "./menu";
 import { ProviderStatus } from "./provider-status";
 import { Reveal } from "./reveal";
@@ -42,7 +40,7 @@ export function Home() {
   const [pdf, setPdf] = useState(true);
   const [mock, setMock] = useState(false);
   const [error, setError] = useState("");
-  const [recent, setRecent] = useState<SavedReport[] | null>(null);
+  const [submitted, setSubmitted] = useState(false);
   const urlRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -55,7 +53,6 @@ export function Home() {
     setCustomLength(s.defaultCustomLength || "1200 words");
     setLanguage(s.defaultLanguage);
     setTone(s.defaultTone);
-    listSavedReports().then((list) => setRecent(list.slice(0, 6)));
   }, []);
 
   function onLengthChange(next: (typeof REPORT_LENGTH_LABELS)[number]) {
@@ -75,26 +72,29 @@ export function Home() {
 
   function updateExtraUrl(idx: number, val: string) {
     setExtraUrls((prev) => prev.map((u, i) => (i === idx ? val : u)));
+    if (error) setError("");
   }
 
   function removeExtraUrl(idx: number) {
     setExtraUrls((prev) => prev.filter((_, i) => i !== idx));
+    if (error) setError("");
   }
 
   function start() {
+    setSubmitted(true);
     if (!url.trim()) {
-      setError("Enter a primary website URL to research.");
+      setError("Enter a website URL to begin research.");
       urlRef.current?.focus();
       return;
     }
     if (!URL_RE.test(url.trim())) {
-      setError("That doesn't look like a valid website URL.");
+      setError("Enter a valid public website address (for example, https://example.com).");
       urlRef.current?.focus();
       return;
     }
     const extras = extraUrls.map((u) => u.trim()).filter(Boolean);
     if (extras.some((u) => !URL_RE.test(u))) {
-      setError("One of the additional URLs doesn't look valid.");
+      setError("One of the additional website URLs is not a valid address.");
       return;
     }
     setError("");
@@ -123,12 +123,12 @@ export function Home() {
   return (
     <div className="flex min-h-screen flex-col">
       <AppHeader />
-      <AppRightSidebar />
+      <AppLeftSidebar />
 
-      <main className="mx-auto flex w-full max-w-[1040px] flex-1 flex-col px-4 pt-10 pb-20 sm:px-6 sm:pt-16">
+      <main className="mx-auto flex w-full max-w-[1040px] flex-1 flex-col justify-center px-4 pt-12 pb-28 sm:px-6 sm:pt-20 sm:pb-36">
         <Reveal>
           <div className="max-w-3xl">
-            <p className="mb-3 inline-flex items-center gap-2 rounded-md border bg-aw-surface/80 px-3 py-1 font-aw-mono text-[13px] text-aw-muted backdrop-blur-sm">
+            <p className="mb-4 inline-flex items-center gap-2 rounded-md border bg-aw-surface/82 px-3 py-1 font-aw-mono text-[13px] text-aw-muted backdrop-blur-sm">
               <ShieldCheck size={15} className="text-aw-accent" />
               <span>Evidence-grounded website intelligence · Citation-verified reports</span>
             </p>
@@ -142,23 +142,27 @@ export function Home() {
           </div>
         </Reveal>
 
-        <Reveal className="relative z-20 mt-9">
+        <Reveal delayMs={80} className="relative z-20 mt-10">
           <form
+            noValidate
             onSubmit={(e) => {
               e.preventDefault();
               start();
             }}
-            className="rounded-xl border bg-aw-surface/92 shadow-2xl shadow-black/25 backdrop-blur-md transition-colors focus-within:border-aw-muted"
+            className="rounded-xl border bg-aw-surface/92 shadow-2xl shadow-black/20 backdrop-blur-md transition-colors focus-within:border-aw-muted"
           >
             {/* Primary URL bar + Add URL action */}
-            <div className="flex flex-wrap items-center gap-3 border-b px-4 py-2.5 sm:px-5">
+            <div className="flex flex-wrap items-center gap-3 border-b px-4 py-3 sm:px-5">
               <Link2 size={20} className="shrink-0 text-aw-accent" />
               <input
                 ref={urlRef}
                 value={url}
-                onChange={(e) => setUrl(e.target.value)}
+                onChange={(e) => {
+                  setUrl(e.target.value);
+                  if (error) setError("");
+                }}
                 aria-label="Website URL"
-                aria-invalid={!!error}
+                aria-invalid={submitted && !!error}
                 placeholder="https://example.com"
                 spellCheck={false}
                 className="h-11 min-w-[200px] flex-1 bg-transparent font-aw-mono text-[17px] text-aw-fg outline-none placeholder:text-aw-muted/55"
@@ -167,9 +171,9 @@ export function Home() {
                 <button
                   type="button"
                   onClick={addExtraUrl}
-                  className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-md border bg-aw-bg/80 px-3 text-[14px] font-medium text-aw-muted transition-colors hover:border-aw-muted hover:bg-aw-elevated hover:text-aw-fg"
+                  className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border bg-aw-bg/80 px-3.5 text-[14px] font-medium text-aw-muted transition-colors hover:border-aw-muted hover:bg-aw-elevated hover:text-aw-fg"
                 >
-                  <Plus size={16} />
+                  <Plus size={17} />
                   <span>Add URL</span>
                 </button>
               )}
@@ -177,7 +181,7 @@ export function Home() {
 
             {/* Compact editable rows for additional URLs */}
             {extraUrls.map((u, idx) => (
-              <div key={idx} className="flex items-center gap-3 border-b bg-aw-bg/35 px-4 py-2 sm:px-5">
+              <div key={idx} className="flex items-center gap-3 border-b bg-aw-bg/35 px-4 py-2.5 sm:px-5">
                 <span className="w-14 shrink-0 font-aw-mono text-[12px] uppercase tracking-wider text-aw-muted">
                   URL {idx + 2}
                 </span>
@@ -200,8 +204,8 @@ export function Home() {
               </div>
             ))}
 
-            {/* Prominent research instruction textarea */}
-            <div className="px-4 pt-4 pb-2 sm:px-5">
+            {/* Large optional research instruction textarea */}
+            <div className="px-4 pt-4 pb-3 sm:px-5">
               <textarea
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
@@ -211,18 +215,18 @@ export function Home() {
                   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) start();
                 }}
                 placeholder="What do you want to know?"
-                className="block min-h-[118px] w-full resize-y bg-transparent text-[17px] leading-relaxed text-aw-fg outline-none placeholder:text-aw-muted/65"
+                className="block min-h-[124px] w-full resize-y bg-transparent text-[17px] leading-relaxed text-aw-fg outline-none placeholder:text-aw-muted/65"
               />
-              <p className="mt-1 text-[13px] text-aw-muted">
+              <p className="mt-1.5 text-[13px] text-aw-muted">
                 Optional — tell AWRA what you want to investigate or focus on.
               </p>
             </div>
 
-            {/* Research controls toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t bg-aw-bg/30 px-4 py-3 sm:px-5">
+            {/* Aligned research controls toolbar & prominent Start Research CTA */}
+            <div className="flex flex-col gap-3 border-t bg-aw-bg/30 px-4 py-3.5 sm:px-5 lg:flex-row lg:items-center lg:justify-between">
               <div className="flex flex-wrap items-center gap-2">
                 <Menu
-                  icon={<Telescope size={19} />}
+                  icon={<Telescope size={18} />}
                   label="Research mode"
                   shortLabel="Mode"
                   value={mode}
@@ -237,7 +241,7 @@ export function Home() {
                   }}
                 />
                 <Menu
-                  icon={<Gauge size={19} />}
+                  icon={<Gauge size={18} />}
                   label="Research depth (evidence budget)"
                   shortLabel="Depth"
                   value={depth}
@@ -248,7 +252,7 @@ export function Home() {
                   }}
                 />
                 <Menu
-                  icon={<AlignLeft size={19} />}
+                  icon={<AlignLeft size={18} />}
                   label="Report length (written detail)"
                   shortLabel="Length"
                   value={lengthLabel}
@@ -260,13 +264,13 @@ export function Home() {
                     value={customLength}
                     onChange={(e) => onCustomLengthChange(e.target.value)}
                     aria-label="Custom report length target"
-                    placeholder="e.g. 1500 words or 5 pages"
+                    placeholder="e.g. 1500 words"
                     maxLength={50}
-                    className="h-10 w-44 rounded-md border bg-aw-bg px-3 font-aw-mono text-[14px] text-aw-fg outline-none focus:border-aw-muted"
+                    className="h-10 w-40 rounded-md border bg-aw-bg px-3 font-aw-mono text-[14px] text-aw-fg outline-none focus:border-aw-muted"
                   />
                 )}
                 <Menu
-                  icon={<BookMarked size={19} />}
+                  icon={<BookMarked size={18} />}
                   label="Citation level"
                   shortLabel="Citations"
                   value={cite}
@@ -283,13 +287,13 @@ export function Home() {
                   onClick={() => setAdv((a) => !a)}
                   aria-label="Advanced preferences"
                   aria-expanded={adv}
-                  className={`flex h-10 items-center gap-2 rounded-md border px-3 text-[15px] transition-colors ${
+                  className={`flex h-10 shrink-0 items-center gap-2 rounded-md border px-3 text-[15px] transition-colors ${
                     adv
                       ? "border-aw-muted bg-aw-elevated text-aw-fg"
                       : "border-aw-border/80 bg-aw-bg/70 text-aw-muted hover:border-aw-muted hover:bg-aw-elevated hover:text-aw-fg"
                   }`}
                 >
-                  <Settings2 size={19} />
+                  <Settings2 size={18} />
                   <span>Advanced</span>
                 </button>
               </div>
@@ -298,10 +302,10 @@ export function Home() {
                 type="submit"
                 aria-label="Start Research"
                 title="Start Research (⌘↵)"
-                className="inline-flex h-11 items-center gap-2 rounded-md bg-aw-accent px-5 text-[16px] font-medium text-white shadow-sm transition-all hover:brightness-110"
+                className="inline-flex h-11 w-full shrink-0 items-center justify-center gap-2 rounded-md bg-aw-accent px-5 text-[16px] font-semibold text-white shadow-sm transition-colors hover:bg-aw-accent-hover lg:w-auto"
               >
                 <span>Start Research</span>
-                <ArrowUp size={20} />
+                <ArrowUp size={19} />
               </button>
             </div>
 
@@ -343,7 +347,7 @@ export function Home() {
                     type="checkbox"
                     checked={ext}
                     onChange={(e) => setExt(e.target.checked)}
-                    className="h-4 w-4 accent-[#f54e00]"
+                    className="h-4 w-4 accent-aw-accent"
                   />
                 </label>
                 <label className="flex items-center justify-between gap-3">
@@ -352,7 +356,7 @@ export function Home() {
                     type="checkbox"
                     checked={pdf}
                     onChange={(e) => setPdf(e.target.checked)}
-                    className="h-4 w-4 accent-[#f54e00]"
+                    className="h-4 w-4 accent-aw-accent"
                   />
                 </label>
                 <label className="flex items-center justify-between gap-3 sm:col-span-2">
@@ -361,64 +365,18 @@ export function Home() {
                     type="checkbox"
                     checked={mock}
                     onChange={(e) => setMock(e.target.checked)}
-                    className="h-4 w-4 accent-[#f54e00]"
+                    className="h-4 w-4 accent-aw-accent"
                   />
                 </label>
                 <ProviderStatus />
               </div>
             )}
           </form>
-          {error && (
-            <p role="alert" className="mt-3 rounded-md border border-aw-accent/60 bg-aw-surface/90 px-4 py-2.5 text-[15px] text-aw-accent">
+
+          {submitted && error && (
+            <p role="alert" className="mt-3 rounded-md border border-aw-accent/60 bg-aw-surface/92 px-4 py-2.5 text-[15px] text-aw-accent">
               {error}
             </p>
-          )}
-        </Reveal>
-
-        {/* Recent local reports + workflow overview */}
-        <Reveal className="mt-14">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-[22px] font-medium tracking-[-0.02em]">Recent saved reports</h2>
-            <Link href="/awra/saved" className="inline-flex items-center gap-1.5 text-[15px] text-aw-muted transition-colors hover:text-aw-fg">
-              <span>Open Saved Reports</span>
-              <ArrowRight size={16} />
-            </Link>
-          </div>
-          {recent && recent.length > 0 ? (
-            <ul className="grid gap-3 sm:grid-cols-2">
-              {recent.map((r) => (
-                <li key={r.id}>
-                  <Link
-                    href={`/awra/workspace?id=${encodeURIComponent(r.id)}`}
-                    className="group flex h-full flex-col justify-between rounded-lg border bg-aw-surface/88 p-4 backdrop-blur-sm transition-colors hover:border-aw-muted hover:bg-aw-elevated/80"
-                  >
-                    <div className="flex items-start gap-2.5">
-                      <FileText size={19} className="mt-0.5 shrink-0 text-aw-muted group-hover:text-aw-accent" />
-                      <span className="line-clamp-2 text-[17px] font-medium leading-snug text-aw-fg">
-                        {r.title}
-                      </span>
-                    </div>
-                    <div className="mt-3 flex items-center justify-between font-aw-mono text-[13px] text-aw-muted">
-                      <span className="truncate">{r.primaryDomain} · {r.modeLabel}</span>
-                      <span className="shrink-0">{r.updatedAt.slice(0, 10)}</span>
-                    </div>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border bg-aw-surface/88 px-5 py-5 text-[15px] text-aw-muted backdrop-blur-sm">
-              <span>
-                No saved reports in this browser yet. Completed reports save locally in IndexedDB with zero cloud uploads.
-              </span>
-              <Link
-                href="/awra/workspace?mock=1"
-                className="inline-flex h-9 items-center gap-1.5 rounded-md border bg-aw-bg px-3.5 text-[14px] font-medium text-aw-fg transition-colors hover:border-aw-muted hover:bg-aw-elevated"
-              >
-                <span>Open Sample Workspace</span>
-                <ArrowRight size={16} />
-              </Link>
-            </div>
           )}
         </Reveal>
       </main>

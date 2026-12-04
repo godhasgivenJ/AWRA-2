@@ -171,9 +171,9 @@ assert.equal(urlsCalled.length, 2);
 // 3. Expanded Objectives, Sections, Length Config & Search Query Relevance
 // ============================================================================
 for (const [depth, minObj, maxObj, minSec, maxSec] of [
-  ["quick", 8, 12, 5, 8],
-  ["standard", 12, 20, 8, 12],
-  ["deep", 20, 30, 12, 18],
+  ["quick", 5, 7, 4, 6],
+  ["standard", 9, 12, 7, 9],
+  ["deep", 16, 22, 10, 14],
 ] as const) {
   const cpPlan = buildPlan({ url: "https://stripe.com", mode: "company_profile", depth });
   const brandPlan = buildPlan({ url: "https://chatgpt.com/", mode: "brand", depth });

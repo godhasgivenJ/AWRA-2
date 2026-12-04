@@ -17,7 +17,7 @@ import {
   deleteSavedReport, duplicateSavedReport, importReportBackup, listSavedReports,
   renameSavedReport, saveReportLocal, type HistorySort, type HistoryStatusFilter, type SavedReport,
 } from "@/lib/awra/storage";
-import { AppHeader, AppRightSidebar } from "./app-shell";
+import { AppHeader, AppLeftSidebar } from "./app-shell";
 import { ExportDialog } from "./export-dialog";
 import { Reveal } from "./reveal";
 
@@ -205,7 +205,7 @@ export function HistoryView({ heading = "Saved Reports" }: { heading?: string })
   return (
     <div className="flex min-h-screen flex-col text-[16px]">
       <AppHeader />
-      <AppRightSidebar />
+      <AppLeftSidebar />
 
       <main className="mx-auto w-full max-w-[1140px] flex-1 px-4 py-10 sm:px-6">
         <Reveal>

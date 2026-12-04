@@ -248,8 +248,10 @@ export type Counters = {
   used: Record<string, number>;
   limits: Record<string, number>;
 };
+export type WarningCategory = "source_noncritical" | "provider_recoverable" | "blocking";
+
 export type ProgressEvent =
   | { type: "stage"; stage: Stage; label: string; detail?: string; counters: Counters }
-  | { type: "warning"; message: string }
+  | { type: "warning"; message: string; category?: WarningCategory; userMessage?: string }
   | { type: "report"; report: Report }
   | { type: "error"; error: { code: string; message: string } };
