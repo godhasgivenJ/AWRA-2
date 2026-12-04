@@ -13,14 +13,15 @@ export type ExtractedPage = {
   url: string; canonicalUrl: string; title: string; description?: string; meta: Record<string, string>;
   text: string; headings: { level: number; text: string }[]; paragraphs: string[]; lists: string[];
   tables: string[][][]; internalLinks: Link[]; externalLinks: Link[]; documentLinks: Link[];
-  pricing: PriceHint[]; techHints: string[]; publishedDate?: string; modifiedDate?: string;
+  pricing: PriceHint[]; techHints: string[]; entityOrg?: string; entityName?: string; publishedDate?: string; modifiedDate?: string;
   method: ExtractionMethod; fetchedAt: string; truncated: boolean;
 };
 
 const MAX_TEXT = 40_000;
 const PRICE = /(?:US\$|\$|€|£|₹|\b(?:USD|EUR|GBP|INR)\s?)\d[\d,]*(?:\.\d+)?(?:\s?\/\s?\w+|\s?per\s\w+(?:\s\w+)?)?/g;
 const REMOVE = "script,style,noscript,svg,iframe,template,form,nav,footer,aside,[role=navigation],[role=banner],[role=contentinfo],[aria-hidden=true],[hidden]";
-const BANNER = "[id*=cookie i],[class*=cookie i],[id*=consent i],[class*=consent i],[class*=gdpr i],[id*=gdpr i],[aria-label*=cookie i]";
+const BANNER = "[id*=cookie i],[class*=cookie i],[id*=consent i],[class*=consent i],[class*=gdpr i],[id*=gdpr i],[aria-label*=cookie i],[class*=newsletter i],[id*=modal i]";
+const UI_NOISE_LINE = /^(?:skip to (?:main )?content|accept (?:all )?cookies|reject (?:all|non-essential)|manage (?:cookies|preferences)|cookie (?:settings|policy)|log\s?in|sign\s?in|sign\s?up(?: for free)?|get started(?: for free)?|start free trial|book a demo|contact sales|toggle (?:menu|theme|navigation)|all rights reserved\.?)$/i;
 const BOT = /(captcha|verify you are (a )?human|just a moment|enable javascript and cookies|access denied)/i;
 
 const clean = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -53,6 +54,20 @@ export function extractHtml(html: string, pageUrl: string, method: ExtractionMet
     try { const j = JSON.parse($(el).text()); (Array.isArray(j) ? j : [j]).forEach((x) => jsonld.push(x)); } catch { /* ignore */ }
   });
   const ld = (k: string) => jsonld.map((x) => x?.[k]).find((v) => typeof v === "string") as string | undefined;
+  const ldNestedName = (k: string) => {
+    for (const x of jsonld) {
+      const v = x?.[k];
+      if (v && typeof v === "object" && typeof (v as { name?: unknown }).name === "string") {
+        return clean((v as { name: string }).name).slice(0, 80);
+      }
+    }
+    return undefined;
+  };
+  const orgLd = jsonld.find((x) => /organization|corporation/i.test(String(x?.["@type"] ?? "")));
+  const entityOrg = (typeof orgLd?.name === "string" ? clean(orgLd.name).slice(0, 80) : undefined) ?? ldNestedName("publisher") ?? ldNestedName("author") ?? meta["application-name"];
+  const entityName = meta["og:site_name"] ?? (typeof jsonld.find((x) => /website|softwareapplication|product/i.test(String(x?.["@type"] ?? "")))?.name === "string"
+    ? clean(String(jsonld.find((x) => /website|softwareapplication|product/i.test(String(x?.["@type"] ?? "")))!.name)).slice(0, 80)
+    : undefined);
   const validDate = (d?: string) => (d && !Number.isNaN(Date.parse(d)) ? d : undefined);
   const publishedDate = validDate(meta["article:published_time"] ?? ld("datePublished") ?? $("time[datetime]").first().attr("datetime"));
   const modifiedDate = validDate(meta["article:modified_time"] ?? meta["og:updated_time"] ?? ld("dateModified"));
@@ -81,7 +96,7 @@ export function extractHtml(html: string, pageUrl: string, method: ExtractionMet
   const lines: string[] = []; const seen = new Set<string>();
   root.find("h1,h2,h3,h4,p,li").each((_, el) => {
     const t = clean($(el).text()); const tag = el.tagName.toLowerCase();
-    if (!t || seen.has(t.toLowerCase())) return;
+    if (!t || UI_NOISE_LINE.test(t) || seen.has(t.toLowerCase())) return;
     if (tag[0] === "h") { seen.add(t.toLowerCase()); headings.push({ level: Number(tag[1]), text: t.slice(0, 200) }); lines.push("#".repeat(Number(tag[1])) + " " + t); }
     else if (tag === "p" && (t.length >= 12 || PRICE.test(t))) { PRICE.lastIndex = 0; seen.add(t.toLowerCase()); paragraphs.push(t); lines.push(t); }
     else if (tag === "li" && (t.length >= 6 || PRICE.test(t)) && t.length <= 400 && !$(el).find("p,li").length) { PRICE.lastIndex = 0; seen.add(t.toLowerCase()); lists.push(t); lines.push("- " + t); }
@@ -104,7 +119,7 @@ export function extractHtml(html: string, pageUrl: string, method: ExtractionMet
   }
   return { url: pageUrl, canonicalUrl, title, description: meta["description"] ?? meta["og:description"], meta, text, headings, paragraphs: paragraphs.slice(0, 200),
     lists: lists.slice(0, 200), tables, internalLinks: [...internal.values()], externalLinks: [...external.values()].slice(0, 100),
-    documentLinks: [...docs.values()], pricing, techHints: techHintsOf(rawHtmlHead, meta["generator"]), publishedDate, modifiedDate, method, fetchedAt: new Date().toISOString(), truncated };
+    documentLinks: [...docs.values()], pricing, techHints: techHintsOf(rawHtmlHead, meta["generator"]), entityOrg, entityName, publishedDate, modifiedDate, method, fetchedAt: new Date().toISOString(), truncated };
 }
 
 function markdownToPage(md: string, url: string, title: string | undefined, method: ExtractionMethod): ExtractedPage {

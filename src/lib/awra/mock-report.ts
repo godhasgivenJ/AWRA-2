@@ -73,6 +73,10 @@ export function buildMockReport(base: RequestInput, plan: Plan): Report {
     mode: base.mode,
     modeLabel: def.label,
     depth,
+    reportLength: base.reportLength ?? "standard",
+    customLength: base.customLength || undefined,
+    question: base.question || undefined,
+    plan,
     citationStyle,
     usage: {
       ...MOCK_REPORT.usage,

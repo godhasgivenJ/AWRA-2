@@ -10,8 +10,7 @@ import {
   toggleExcluded, toggleHidden, toMarkdown, undo, worstStatus,
 } from "../src/lib/awra/doc.ts";
 import { ReportDocument, type AiUi } from "../src/components/awra/report-document.tsx";
-import { segmentsToBlocks } from "../src/components/awra/side-panel.tsx";
-import { buildEditMessages, runChat, runEdit } from "../src/lib/awra/server/assist.ts";
+import { buildEditMessages, runEdit } from "../src/lib/awra/server/assist.ts";
 import { caches } from "../src/lib/awra/server/cache.ts";
 
 // 1. Canonical mock report schema & structured document rendering
@@ -69,9 +68,9 @@ h = commit(h, renameSection(h.present, addedId, "Renamed Section"));
 h = commit(h, moveSection(h.present, addedId, -1));
 assert.equal(h.present.report.sections.at(-2)!.heading, "Renamed Section");
 h = commit(h, toggleHidden(h.present, addedId));
-assert.ok(!toMarkdown(h.present, defaultStyle("full")).includes("## Renamed Section"));
+assert.ok(!/## \d+\. Renamed Section/.test(toMarkdown(h.present, defaultStyle("full"))));
 h = commit(h, toggleHidden(h.present, addedId));
-assert.ok(toMarkdown(h.present, defaultStyle("full")).includes("## Renamed Section"));
+assert.ok(/## \d+\. Renamed Section/.test(toMarkdown(h.present, defaultStyle("full"))));
 h = commit(h, removeSection(h.present, addedId));
 assert.equal(h.present.report.sections.length, baseCount);
 
@@ -123,32 +122,11 @@ assert.deepEqual((h.present.report.sections[2].blocks[0] as { cites: number[] })
 const regenMsg = buildEditMessages({ ...editPayload, action: "regenerate", section: { heading: sec3.heading, blocks: [] } });
 assert.ok(!regenMsg.user.includes("currentSection"));
 
-// 6. Research follow-up chat + insert into report preserving citations & status
+// 6. Deterministic evidence retrieval for section regeneration (shared helper preserved; chat removed)
 caches.availability.clear();
 const ctx = retrieve(h.present, "What are the pricing differences and enterprise pricing?");
 assert.ok(ctx.sections.length <= 4 && ctx.conflicts.length >= 1);
-const mockChatFetch = (async () => new Response(JSON.stringify({
-  choices: [{ message: { content: JSON.stringify({
-    answer: [
-      { text: "Pro is listed at $29/mo on the homepage and $39/mo on the pricing page.", claimRefs: ["clm_2", "clm_3"], kind: "fact" },
-      { text: "Enterprise pricing is not published.", claimRefs: [], kind: "fact" }, // fact without evidence -> must downgrade to gap
-      { text: "This price split likely reflects an outdated landing page.", claimRefs: ["clm_2"], kind: "inference" },
-    ],
-    needsResearch: true,
-    researchSuggestion: "Acme enterprise pricing",
-  }) } }],
-}))) as typeof fetch;
-
-const chatRes = await runChat({ question: "Pricing differences?", history: [{ role: "user", text: "Hi" }], context: ctx }, { fetchImpl: mockChatFetch });
-assert.equal(chatRes.segments[0].kind, "fact");
-assert.deepEqual(chatRes.segments[0].claimIds, ["clm_2", "clm_3"]);
-assert.equal(chatRes.segments[1].kind, "gap", "Unsupported fact downgraded to gap");
-assert.equal(chatRes.segments[2].kind, "inference");
-assert.equal(chatRes.needsResearch, true);
-
-h = commit(h, insertSection(h.present, "Pricing Q&A", segmentsToBlocks(chatRes.segments)));
-const inserted = h.present.report.sections.at(-1)!;
-assert.deepEqual((inserted.blocks[0] as { cites: number[] }).cites, [1, 2]);
-assert.equal(inserted.blocks[1].type, "callout");
+h = commit(h, insertSection(h.present, "Pricing Notes", [{ type: "paragraph", text: "Verified pricing note.", claimIds: ["clm_2"], cites: [1] }]));
+assert.deepEqual((h.present.report.sections.at(-1)!.blocks[0] as { cites: number[] }).cites, [1]);
 
 console.log("phase4 validation OK");

@@ -1,67 +1,307 @@
 "use client";
 import { useState } from "react";
-import { Plus, X } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronRight, Layers, ListChecks, Plus, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { buildPlan, questionsFor } from "@/lib/awra/modes";
 import type { Plan, RequestInput } from "@/lib/awra/schema";
+import { Reveal } from "./reveal";
 
-function List({ label, items, onChange, hint }: { label: string; items: string[]; onChange: (v: string[]) => void; hint?: string }) {
+function PlanGroup({
+  icon,
+  title,
+  subtitle,
+  items,
+  onChange,
+  numbered = false,
+  maxItems = 30,
+  defaultOpen = true,
+}: {
+  icon: React.ReactNode;
+  title: string;
+  subtitle?: string;
+  items: string[];
+  onChange: (v: string[]) => void;
+  numbered?: boolean;
+  maxItems?: number;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
   const [draft, setDraft] = useState("");
+
+  function addItem() {
+    const clean = draft.trim();
+    if (!clean || items.length >= maxItems) return;
+    onChange([...items, clean]);
+    setDraft("");
+    setOpen(true);
+  }
+
   return (
-    <div>
-      <p className="mb-1 text-xs text-aw-muted">{label} {hint && <span className="opacity-70">· {hint}</span>}</p>
-      <ul className="space-y-1">
-        {items.map((t, i) => (
-          <li key={i} className="flex items-center gap-1">
-            <input value={t} onChange={(e) => onChange(items.map((x, j) => (j === i ? e.target.value : x)))} aria-label={`${label} ${i + 1}`}
-              className="h-7 min-w-0 flex-1 rounded border bg-aw-bg px-2 text-xs outline-none focus:border-aw-muted" />
-            <button onClick={() => onChange(items.filter((_, j) => j !== i))} aria-label="Remove" className="flex h-7 w-7 items-center justify-center rounded text-aw-muted hover:bg-aw-elevated"><X size={12} /></button>
-          </li>
-        ))}
-      </ul>
-      <form onSubmit={(e) => { e.preventDefault(); if (draft.trim()) { onChange([...items, draft.trim()]); setDraft(""); } }} className="mt-1 flex gap-1">
-        <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Add…" aria-label={`Add to ${label}`} className="h-7 min-w-0 flex-1 rounded border bg-aw-bg px-2 text-xs outline-none placeholder:text-aw-muted/60 focus:border-aw-muted" />
-        <button type="submit" aria-label="Add" className="flex h-7 w-7 items-center justify-center rounded border text-aw-muted hover:bg-aw-elevated"><Plus size={12} /></button>
-      </form>
-    </div>
+    <section className="rounded-xl border bg-aw-surface/90 backdrop-blur-md">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-aw-elevated/50"
+      >
+        <div className="flex items-center gap-3">
+          <span className="text-aw-accent">{icon}</span>
+          <div>
+            <h2 className="text-[20px] font-medium tracking-[-0.02em] text-aw-fg">{title}</h2>
+            {subtitle && <p className="text-[13px] text-aw-muted">{subtitle}</p>}
+          </div>
+        </div>
+        <div className="flex items-center gap-2.5">
+          <span className="rounded-md border bg-aw-bg px-2.5 py-0.5 font-aw-mono text-[13px] text-aw-muted">
+            {items.length}
+          </span>
+          {open ? <ChevronDown size={20} className="text-aw-muted" /> : <ChevronRight size={20} className="text-aw-muted" />}
+        </div>
+      </button>
+
+      {open && (
+        <div className="border-t px-5 py-4">
+          {items.length === 0 ? (
+            <p className="py-2 text-[15px] text-aw-muted">No items configured. Add an item below.</p>
+          ) : (
+            <ul className="max-h-[420px] space-y-2 overflow-y-auto pr-1">
+              {items.map((t, i) => {
+                const isExpanded = expandedIdx === i;
+                return (
+                  <li
+                    key={i}
+                    className="rounded-lg border bg-aw-bg/75 p-2.5 transition-colors focus-within:border-aw-muted"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedIdx(isExpanded ? null : i)}
+                        aria-label={isExpanded ? `Collapse ${title} ${i + 1}` : `Expand ${title} ${i + 1}`}
+                        title={isExpanded ? "Collapse objective" : "Expand objective for multi-line editing"}
+                        className="mt-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded text-aw-muted hover:bg-aw-elevated hover:text-aw-fg"
+                      >
+                        {numbered ? (
+                          <span className="font-aw-mono text-[13px]">{i + 1}.</span>
+                        ) : isExpanded ? (
+                          <ChevronDown size={15} />
+                        ) : (
+                          <ChevronRight size={15} />
+                        )}
+                      </button>
+
+                      {isExpanded ? (
+                        <textarea
+                          value={t}
+                          rows={3}
+                          aria-label={`${title} ${i + 1}`}
+                          onChange={(e) => onChange(items.map((x, j) => (j === i ? e.target.value : x)))}
+                          className="min-w-0 flex-1 resize-y bg-transparent py-1 text-[16px] leading-relaxed text-aw-fg outline-none"
+                        />
+                      ) : (
+                        <input
+                          value={t}
+                          aria-label={`${title} ${i + 1}`}
+                          onChange={(e) => onChange(items.map((x, j) => (j === i ? e.target.value : x)))}
+                          className="h-9 min-w-0 flex-1 bg-transparent text-[16px] text-aw-fg outline-none"
+                        />
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => onChange(items.filter((_, j) => j !== i))}
+                        aria-label={`Remove ${title} ${i + 1}`}
+                        className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-aw-muted transition-colors hover:bg-aw-elevated hover:text-aw-accent"
+                      >
+                        <X size={17} />
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {items.length < maxItems && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                addItem();
+              }}
+              className="mt-3 flex gap-2"
+            >
+              <input
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                placeholder={`Add to ${title.toLowerCase()}…`}
+                aria-label={`Add to ${title}`}
+                className="h-10 min-w-0 flex-1 rounded-md border bg-aw-bg px-3.5 text-[16px] text-aw-fg outline-none placeholder:text-aw-muted/60 focus:border-aw-muted"
+              />
+              <button
+                type="submit"
+                aria-label={`Add ${title}`}
+                className="inline-flex h-10 items-center gap-1.5 rounded-md border bg-aw-bg px-3.5 text-[15px] font-medium text-aw-fg transition-colors hover:border-aw-muted hover:bg-aw-elevated"
+              >
+                <Plus size={18} />
+                <span>Add</span>
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 
-export function PlanEditor({ base, plan, setPlan, mock, onStart }: { base: RequestInput; plan: Plan; setPlan: (p: Plan) => void; mock: boolean; onStart: (answers: Record<string, string>) => void }) {
+export function PlanEditor({
+  base,
+  plan,
+  setPlan,
+  mock,
+  onStart,
+}: {
+  base: RequestInput;
+  plan: Plan;
+  setPlan: (p: Plan) => void;
+  mock: boolean;
+  onStart: (answers: Record<string, string>) => void;
+}) {
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [qOpen, setQOpen] = useState(false);
   const b = plan.budget;
+
   return (
     <div className="mt-8 space-y-5">
-      {mock ? <p className="rounded border border-aw-accent/50 p-2 text-xs">Development mock mode: sample data only. No external requests are made.</p>
-        : <p className="rounded border p-2 text-xs text-aw-muted">Live research. Starting makes real provider requests within the budget below.</p>}
-      <div>
-        <p className="mb-1 text-xs text-aw-muted">Research objective · {plan.modeLabel}</p>
-        <input value={plan.objective} onChange={(e) => setPlan({ ...plan, objective: e.target.value })} className="h-8 w-full rounded border bg-aw-bg px-2 text-sm outline-none focus:border-aw-muted" />
-      </div>
-      <List label="Topics to investigate" items={plan.topics} onChange={(topics) => setPlan({ ...plan, topics })} />
-      <List label="External search queries" items={plan.searchQueries} onChange={(searchQueries) => setPlan({ ...plan, searchQueries: searchQueries.slice(0, b.searches) })} hint={plan.options.external ? `max ${b.searches}` : "external search off"} />
-      <List label="Expected report sections" items={plan.sections} onChange={(sections) => setPlan({ ...plan, sections })} />
-      <p className="text-xs text-aw-muted">Priority pages: {plan.priorityCategories.join(", ")}. Budget: {b.pages} pages, {b.searches} searches, {b.aiAttempts} AI attempts{plan.options.pdf ? `, up to ${b.pdfs} PDFs` : ""}.</p>
-      <div className="rounded border">
-        <button onClick={() => setQOpen((v) => !v)} aria-expanded={qOpen} className="flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-aw-surface">
-          <span>Optional questions</span><span className="text-aw-muted">{qOpen ? "Hide (skip)" : "Show"}</span>
-        </button>
-        {qOpen && (
-          <div className="space-y-2 border-t p-3 text-xs">
-            {questionsFor(plan.mode).map((q) => (
-              <label key={q.id} className="block"><span className="text-aw-muted">{q.label}</span>
-                {q.kind === "choice" ? (
-                  <select value={answers[q.id] ?? ""} onChange={(e) => setAnswers({ ...answers, [q.id]: e.target.value })} className="mt-1 h-7 w-full rounded border bg-aw-bg px-2"><option value="">—</option>{q.options!.map((o) => <option key={o}>{o}</option>)}</select>
-                ) : (
-                  <input value={answers[q.id] ?? ""} onChange={(e) => setAnswers({ ...answers, [q.id]: e.target.value })} maxLength={500} className="mt-1 h-7 w-full rounded border bg-aw-bg px-2 outline-none focus:border-aw-muted" />
-                )}
-              </label>
-            ))}
-            <button onClick={() => setPlan(buildPlan({ ...base, answers }))} className="rounded border px-2 py-1 hover:bg-aw-elevated">Rebuild plan from answers</button>
+      <Reveal>
+        <div
+          className={`rounded-xl border px-5 py-3.5 text-[15px] backdrop-blur-md ${
+            mock ? "border-aw-accent/55 bg-aw-surface/90 text-aw-fg" : "bg-aw-surface/88 text-aw-muted"
+          }`}
+        >
+          {mock
+            ? "Development mock mode: uses deterministic sample data only. Zero external API requests will be made."
+            : `Live research mode: executes within strict per-report caps (${b.pages} pages, ${b.searches} searches, ${b.aiAttempts} AI attempts${plan.options.pdf ? `, up to ${b.pdfs} PDFs` : ""}).`}
+        </div>
+      </Reveal>
+
+      <Reveal>
+        <div className="rounded-xl border bg-aw-surface/90 p-5 backdrop-blur-md">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="plan-objective" className="text-[14px] font-medium text-aw-muted">
+              Primary research objective · {plan.modeLabel}
+            </label>
+            <span className="font-aw-mono text-[13px] text-aw-muted">
+              Length: {plan.detail} · Priority: {plan.priorityCategories.join(", ")}
+            </span>
           </div>
-        )}
+          <input
+            id="plan-objective"
+            value={plan.objective}
+            onChange={(e) => setPlan({ ...plan, objective: e.target.value })}
+            className="mt-2 h-11 w-full rounded-md border bg-aw-bg px-3.5 text-[17px] font-medium text-aw-fg outline-none focus:border-aw-muted"
+          />
+        </div>
+      </Reveal>
+
+      <Reveal className="grid gap-5 lg:grid-cols-2">
+        <PlanGroup
+          icon={<ListChecks size={22} />}
+          title="Topics to Investigate"
+          subtitle="Click any item arrow to expand multi-line notes, edit, reorder, or add objectives"
+          items={plan.topics}
+          maxItems={30}
+          onChange={(topics) => setPlan({ ...plan, topics })}
+        />
+        <PlanGroup
+          icon={<Layers size={22} />}
+          title="Expected Report Sections"
+          subtitle="Controls the target section outline of your generated report"
+          items={plan.sections}
+          numbered
+          maxItems={25}
+          onChange={(sections) => setPlan({ ...plan, sections })}
+        />
+      </Reveal>
+
+      <Reveal>
+        <PlanGroup
+          icon={<Search size={21} />}
+          title="External Search Queries"
+          subtitle={plan.options.external ? `Up to ${b.searches} targeted search query(s)` : "External web search disabled"}
+          items={plan.searchQueries}
+          maxItems={b.searches}
+          defaultOpen={false}
+          onChange={(searchQueries) => setPlan({ ...plan, searchQueries: searchQueries.slice(0, b.searches) })}
+        />
+      </Reveal>
+
+      <Reveal>
+        <div className="rounded-xl border bg-aw-surface/90 backdrop-blur-md">
+          <button
+            type="button"
+            onClick={() => setQOpen((v) => !v)}
+            aria-expanded={qOpen}
+            className="flex w-full items-center justify-between px-5 py-4 text-left transition-colors hover:bg-aw-elevated/50"
+          >
+            <span className="flex items-center gap-3 text-[18px] font-medium">
+              <SlidersHorizontal size={20} className="text-aw-accent" />
+              <span>Optional Research Questionnaire</span>
+            </span>
+            <span className="text-[14px] text-aw-muted">{qOpen ? "Hide (skip)" : "Customize context"}</span>
+          </button>
+          {qOpen && (
+            <div className="grid gap-4 border-t p-5 text-[15px] sm:grid-cols-2">
+              {questionsFor(plan.mode).map((q) => (
+                <label key={q.id} className="block">
+                  <span className="text-[14px] text-aw-muted">{q.label}</span>
+                  {q.kind === "choice" ? (
+                    <select
+                      value={answers[q.id] ?? ""}
+                      onChange={(e) => setAnswers({ ...answers, [q.id]: e.target.value })}
+                      className="mt-1.5 h-10 w-full rounded-md border bg-aw-bg px-3 text-[15px] text-aw-fg"
+                    >
+                      <option value="">—</option>
+                      {q.options!.map((o) => (
+                        <option key={o}>{o}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      value={answers[q.id] ?? ""}
+                      onChange={(e) => setAnswers({ ...answers, [q.id]: e.target.value })}
+                      maxLength={500}
+                      className="mt-1.5 h-10 w-full rounded-md border bg-aw-bg px-3 text-[15px] text-aw-fg outline-none focus:border-aw-muted"
+                    />
+                  )}
+                </label>
+              ))}
+              <div className="sm:col-span-2">
+                <button
+                  type="button"
+                  onClick={() => setPlan(buildPlan({ ...base, answers }))}
+                  className="inline-flex h-10 items-center gap-2 rounded-md border bg-aw-bg px-4 text-[15px] hover:bg-aw-elevated"
+                >
+                  <RefreshCw size={16} />
+                  <span>Rebuild Plan from Answers</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </Reveal>
+
+      <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
+        <p className="font-aw-mono text-[13px] text-aw-muted">
+          Sites: {plan.sites.join(", ")} · Budget: {b.pages}p / {b.searches}s / {b.aiAttempts} AI
+        </p>
+        <button
+          type="button"
+          onClick={() => onStart(answers)}
+          className="inline-flex h-12 items-center gap-2.5 rounded-lg bg-aw-accent px-6 text-[17px] font-medium text-white shadow-lg shadow-black/20 transition-all hover:brightness-110"
+        >
+          <span>{mock ? "Run Mock Preview" : "Start Research"}</span>
+          <ArrowRight size={21} />
+        </button>
       </div>
-      <button onClick={() => onStart(answers)} className="h-8 rounded bg-aw-accent px-4 text-xs font-medium text-white hover:brightness-110">{mock ? "Run mock preview" : "Start research"}</button>
     </div>
   );
 }

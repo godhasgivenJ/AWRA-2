@@ -1,7 +1,17 @@
 "use client";
 import { useEffect, useState } from "react";
 
-type P = { id: string; label: string; role: string; configured: boolean; model?: string; note?: string };
+type P = {
+  id: string;
+  label: string;
+  role: string;
+  configured: boolean;
+  model?: string;
+  note?: string;
+  availability?: string;
+  latencyMs?: number;
+  cooldownSeconds?: number;
+};
 type Payload = {
   freeTierOnly: boolean;
   liveResearchEnabled: boolean;
@@ -57,7 +67,13 @@ export function ProviderStatus() {
                 {p.label} <span className="text-aw-muted">· {p.role}</span>
               </span>
               <span className={p.configured ? "text-aw-fg" : "text-aw-muted"}>
-                {p.configured ? "Configured · not live-tested" : "Not configured"}
+                {p.configured
+                  ? p.availability && p.availability !== "healthy"
+                    ? p.availability.replace(/_/g, " ")
+                    : `Ready${p.latencyMs ? ` · ${p.latencyMs}ms` : ""}`
+                  : p.availability === "unconfirmed_skipped"
+                    ? "Skipped"
+                    : "Not configured"}
               </span>
             </div>
             {p.model && <p className="mt-0.5 truncate font-aw-mono text-[10px] text-aw-muted">Model: {p.model}</p>}

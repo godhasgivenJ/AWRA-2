@@ -40,8 +40,17 @@ export function recite(r: Report): Report {
     if ("claimIds" in b) return { ...b, cites: f(b.claimIds) };
     return b;
   });
+  const seenIds = new Set<string>();
+  const dedupedSections = r.sections.map((s, idx) => {
+    const base = s.id?.trim() || `sec_${idx + 1}`;
+    let id = base;
+    let suffix = 2;
+    while (seenIds.has(id)) id = `${base}_${suffix++}`;
+    seenIds.add(id);
+    return { ...s, id, blocks: blocks(s.blocks) };
+  });
   return { ...r, executiveSummary: { ...r.executiveSummary, cites: f(r.executiveSummary.claimIds) }, keyFindings: r.keyFindings.map((k) => ({ ...k, cites: f(k.claimIds) })),
-    sections: r.sections.map((s) => ({ ...s, blocks: blocks(s.blocks) })) };
+    sections: dedupedSections };
 }
 
 const markEdited = (r: Report, ids: string[]): Report => (ids.length ? { ...r, claims: r.claims.map((c) => (ids.includes(c.id) ? { ...c, userEdited: true } : c)) } : r);
@@ -120,16 +129,50 @@ export function filterSources(src: SourceOut[], f: SourceFilter, q: string): Sou
     return ok && (!t || s.title.toLowerCase().includes(t) || s.domain.toLowerCase().includes(t));
   });
 }
-export const safeHref = (u: string) => { try { const x = new URL(u); return x.protocol === "http:" || x.protocol === "https:" ? x.toString() : undefined; } catch { return undefined; } };
+const LOCAL_OR_PRIVATE_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[0-1])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|.*\.localhost|.*\.local|.*\.internal)$/i;
+
+/** Validates external http/https URLs and strictly blocks localhost/loopback/private links from appearing in exports. */
+export const safeHref = (u: string): string | undefined => {
+  try {
+    const x = new URL(u);
+    if (x.protocol !== "http:" && x.protocol !== "https:") return undefined;
+    if (LOCAL_OR_PRIVATE_HOST.test(x.hostname)) return undefined;
+    return x.toString();
+  } catch {
+    return undefined;
+  }
+};
+
+/** Scrubs any localhost/loopback URLs from metadata labels before rendering in exported documents. */
+export function sanitizeExternalLabel(text: string): string {
+  return String(text ?? "")
+    .replace(/https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?[^\s,)]*/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Distinguishes unanalysed evidence-only partial reports from completed or partially analysed reports. */
+export function isEvidenceOnlyReport(r: Report): boolean {
+  if (r.analysisStatus === "evidence_only") return true;
+  if (r.analysisStatus === "complete") return false;
+  if (r.status !== "partial") return false;
+  return (
+    r.sections.length === 0 ||
+    r.sections.every((s) => /collected evidence|unanalysed/i.test(s.heading)) ||
+    /ai analysis was not completed/i.test(r.executiveSummary.text)
+  );
+}
 
 // ---- markdown (shared document → text; reused by Phase 5 exports) ----
 export function toMarkdown(d: DocData, st: DocStyle): string {
-  const r = d.report; const m = (c: number[], key: boolean) => ((st.citation === "full" || (st.citation === "key" && key)) && c.length ? " " + c.map((n) => `[${n}]`).join("") : "");
-  const out: string[] = [`# ${r.title}`, `*${r.modeLabel} · ${r.researchDate.slice(0, 10)} · ${r.websites.join(", ")}${r.status === "partial" ? " · PARTIAL" : ""}*`];
+  const r = d.report; const m = (c: number[], key: boolean) => ((st.citation === "full" || (st.citation === "key" && key)) && c.length ? " " + c.map((n) => `[${n}]`).join(" ") : "");
+  const cleanSites = r.websites.map(sanitizeExternalLabel).filter(Boolean).join(", ");
+  const out: string[] = [`# ${r.title}`, `*${r.modeLabel} · ${r.researchDate.slice(0, 10)}${cleanSites ? ` · ${cleanSites}` : ""}${r.status === "partial" ? (isEvidenceOnlyReport(r) ? " · EVIDENCE-ONLY PARTIAL" : " · PARTIAL") : ""}*`];
   if (st.showSummary && r.executiveSummary.text) out.push(`## Executive summary\n\n${r.executiveSummary.text}${m(r.executiveSummary.cites, true)}`);
   if (r.keyFindings.length) out.push("## Key findings\n\n" + r.keyFindings.map((k) => `- ${k.text}${m(k.cites, true)}`).join("\n"));
-  for (const s of r.sections.filter((x) => !d.hidden.includes(x.id))) {
-    out.push(`## ${s.heading}\n\n` + s.blocks.map((b) => {
+  const vis = r.sections.filter((x) => !d.hidden.includes(x.id));
+  vis.forEach((s, si) => {
+    out.push(`## ${si + 1}. ${s.heading}\n\n` + s.blocks.map((b) => {
       switch (b.type) {
         case "paragraph": return b.text + m(b.cites, false);
         case "subheading": return `### ${b.text}`;
@@ -140,16 +183,19 @@ export function toMarkdown(d: DocData, st: DocStyle): string {
         case "table": {
           const hasCell = b.cellClaims?.some((row) => row.some((c) => c.length > 0));
           const cap = b.caption || (!hasCell && b.cites.length) ? `*${b.caption ?? "Source"}*${!hasCell ? m(b.cites, true) : ""}\n\n` : "";
-          return cap + `| ${b.columns.join(" | ")} |\n|${b.columns.map(() => "---").join("|")}|\n` + b.rows.map((row, ri) => `| ${row.map((c, ci) => c + m(citesOf(r, b.cellClaims?.[ri]?.[ci] ?? []), true)).join(" | ")} |`).join("\n");
+          return cap + `| ${b.columns.join(" | ")} |\n| ${b.columns.map(() => "---").join(" | ")} |\n` + b.rows.map((row, ri) => `| ${row.map((c, ci) => c + m(citesOf(r, b.cellClaims?.[ri]?.[ci] ?? []), true)).join(" | ")} |`).join("\n");
         }
         case "chart": return `**${b.title}**${b.unit ? ` (${b.unit})` : ""}\n` + b.data.map((x) => `- ${x.label}: ${x.value}${m(x.cites, true)}`).join("\n");
       }
     }).join("\n\n"));
-  }
+  });
   if (r.conflicts.length) out.push("## Conflicting information\n\n" + r.conflicts.map((c) => `**${c.topic}**\n` + c.values.map((v) => `- ${v.value} [${r.sources.find((s) => s.id === v.sourceId)?.n}]`).join("\n")).join("\n\n"));
   if (r.missingInformation.length) out.push("## Missing information\n\n" + r.missingInformation.map((x) => `- ${x}`).join("\n"));
   out.push("## Research limitations\n\n" + r.limitations.map((x) => `- ${x}`).join("\n"));
-  if (st.showSources) out.push("## Sources\n\n" + r.sources.map((s) => `${s.n}. ${s.title} — ${s.url} (${s.domain}; accessed ${s.accessDate.slice(0, 10)}${d.excluded.includes(s.id) ? "; EXCLUDED" : ""})`).join("\n"));
+  if (st.showSources) out.push("## Sources\n\n" + r.sources.map((s) => {
+    const href = safeHref(s.url);
+    return `${s.n}. ${s.title.replace(/\s+/g, " ").trim()} — ${href ?? s.domain} (${s.domain}; accessed ${s.accessDate.slice(0, 10)}${d.excluded.includes(s.id) ? "; EXCLUDED" : ""})`;
+  }).join("\n"));
   return out.join("\n\n");
 }
 

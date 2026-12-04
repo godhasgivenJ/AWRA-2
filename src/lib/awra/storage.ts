@@ -1,12 +1,9 @@
 // Browser-local IndexedDB persistence via Dexie. Zero cloud sync, zero API calls, never stores secrets.
 import Dexie, { type Table } from "dexie";
-import { defaultStyle, recite, type DocData, type DocStyle } from "./doc";
-import { ChatMsgSchema, defaultExportOptions, parseImportedJson, type ExportOptions } from "./export";
+import { defaultStyle, isEvidenceOnlyReport, recite, type DocData, type DocStyle } from "./doc";
+import { defaultExportOptions, parseImportedJson, type ExportOptions } from "./export";
 import { hostOf } from "./modes";
-import type { ModeId } from "./schema";
-import type { z } from "zod";
-
-export type StoredChatMsg = z.infer<typeof ChatMsgSchema>;
+import type { DepthId, ModeId, ReportLengthId } from "./schema";
 
 export type SavedReport = {
   id: string;
@@ -15,15 +12,18 @@ export type SavedReport = {
   primaryDomain: string;
   mode: ModeId;
   modeLabel: string;
-  depth: "quick" | "standard" | "deep";
+  depth: DepthId;
+  reportLength?: ReportLengthId;
+  customLength?: string;
+  question?: string;
   createdAt: string;
   updatedAt: string;
   status: "complete" | "partial";
+  analysisStatus?: "complete" | "evidence_only" | "partial_analysis";
   sourceCount: number;
   doc: DocData;
   style: DocStyle;
   exportOptions?: Partial<ExportOptions>;
-  chat: StoredChatMsg[];
 };
 
 const MAX_REPORTS = 100;
@@ -43,6 +43,7 @@ export function getLocalDb(): AwraLocalDb {
   if (!dbInstance) dbInstance = new AwraLocalDb();
   return dbInstance;
 }
+
 /** Resets singleton handle (used in tests when cycling IndexedDB instances). */
 export function resetLocalDbForTest() {
   dbInstance?.close();
@@ -59,7 +60,6 @@ export async function saveReportLocal(input: {
   doc: DocData;
   style: DocStyle;
   exportOptions?: Partial<ExportOptions>;
-  chat?: StoredChatMsg[];
   createdAt?: string;
 }): Promise<{ ok: true; record: SavedReport } | { ok: false; error: string; quota?: boolean }> {
   try {
@@ -69,10 +69,16 @@ export async function saveReportLocal(input: {
     if (!existing) {
       const count = await db.reports.count();
       if (count >= MAX_REPORTS) {
-        return { ok: false, quota: true, error: `Local history limit reached (${MAX_REPORTS} reports). Delete older reports to save new ones.` };
+        return {
+          ok: false,
+          quota: true,
+          error: `Local storage limit reached (${MAX_REPORTS} reports). Delete older reports to save new ones.`,
+        };
       }
     }
     const now = new Date().toISOString();
+    const analysisStatus: SavedReport["analysisStatus"] =
+      rep.analysisStatus ?? (isEvidenceOnlyReport(rep) ? "evidence_only" : rep.status === "partial" ? "partial_analysis" : "complete");
     const record: SavedReport = {
       id: rep.id,
       title: rep.title,
@@ -81,20 +87,30 @@ export async function saveReportLocal(input: {
       mode: rep.mode,
       modeLabel: rep.modeLabel,
       depth: rep.depth,
+      reportLength: rep.reportLength ?? existing?.reportLength ?? "standard",
+      customLength: rep.customLength ?? existing?.customLength,
+      question: rep.question ?? existing?.question,
       createdAt: existing?.createdAt ?? input.createdAt ?? rep.researchDate ?? now,
       updatedAt: now,
       status: rep.status,
+      analysisStatus,
       sourceCount: rep.sources.length,
       doc: { report: rep, hidden: input.doc.hidden, excluded: input.doc.excluded },
       style: input.style,
-      exportOptions: input.exportOptions,
-      chat: (input.chat ?? existing?.chat ?? []).slice(-80),
+      exportOptions: input.exportOptions ?? existing?.exportOptions,
     };
     await db.reports.put(record);
-    return { ok: true, record };
+    // Verify write actually persisted in IndexedDB before reporting success
+    const verified = await db.reports.get(rep.id);
+    if (!verified || verified.updatedAt !== now) {
+      return { ok: false, error: "Report could not be verified in browser IndexedDB storage." };
+    }
+    return { ok: true, record: verified };
   } catch (e) {
-    if (isQuotaError(e)) return { ok: false, quota: true, error: "Browser storage quota exceeded. Export a JSON backup or delete older reports." };
-    return { ok: false, error: e instanceof Error ? e.message : "Unable to save locally." };
+    if (isQuotaError(e)) {
+      return { ok: false, quota: true, error: "Browser storage quota exceeded. Export a JSON backup or delete older reports." };
+    }
+    return { ok: false, error: e instanceof Error ? e.message : "Unable to save report in browser storage." };
   }
 }
 
@@ -107,19 +123,34 @@ export async function getSavedReport(id: string): Promise<SavedReport | undefine
   }
 }
 
-export type HistorySort = "updated" | "created";
+export type HistorySort = "updated" | "created" | "title" | "sources";
+export type HistoryStatusFilter = "all" | "complete" | "partial";
 
-export async function listSavedReports(opts: { query?: string; mode?: ModeId | "all"; sort?: HistorySort } = {}): Promise<SavedReport[]> {
+export async function listSavedReports(
+  opts: { query?: string; mode?: ModeId | "all"; status?: HistoryStatusFilter; sort?: HistorySort } = {},
+): Promise<SavedReport[]> {
   try {
     const all = await getLocalDb().reports.toArray();
     const q = (opts.query ?? "").trim().toLowerCase();
     const filtered = all.filter((r) => {
       if (opts.mode && opts.mode !== "all" && r.mode !== opts.mode) return false;
+      if (opts.status === "complete" && r.status !== "complete") return false;
+      if (opts.status === "partial" && r.status !== "partial") return false;
       if (!q) return true;
-      return r.title.toLowerCase().includes(q) || r.primaryDomain.toLowerCase().includes(q) || r.websites.some((w) => w.toLowerCase().includes(q));
+      return (
+        r.title.toLowerCase().includes(q) ||
+        r.primaryDomain.toLowerCase().includes(q) ||
+        r.modeLabel.toLowerCase().includes(q) ||
+        r.websites.some((w) => w.toLowerCase().includes(q))
+      );
     });
-    const key = opts.sort === "created" ? "createdAt" : "updatedAt";
-    return filtered.sort((a, b) => b[key].localeCompare(a[key]));
+    const sort = opts.sort ?? "updated";
+    return filtered.sort((a, b) => {
+      if (sort === "title") return a.title.localeCompare(b.title);
+      if (sort === "sources") return b.sourceCount - a.sourceCount || b.updatedAt.localeCompare(a.updatedAt);
+      if (sort === "created") return b.createdAt.localeCompare(a.createdAt);
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
   } catch {
     return [];
   }
@@ -134,7 +165,6 @@ export async function renameSavedReport(id: string, title: string): Promise<Save
     doc: { ...cur.doc, report: { ...cur.doc.report, title: clean } },
     style: cur.style,
     exportOptions: cur.exportOptions,
-    chat: cur.chat,
     createdAt: cur.createdAt,
   });
   return res.ok ? res.record : undefined;
@@ -152,7 +182,6 @@ export async function duplicateSavedReport(id: string): Promise<{ ok: true; reco
     doc: { ...cur.doc, report: { ...cur.doc.report, id: newId, title: newTitle } },
     style: cur.style,
     exportOptions: cur.exportOptions,
-    chat: cur.chat,
     createdAt: new Date().toISOString(),
   });
 }
@@ -167,7 +196,9 @@ export async function deleteSavedReport(id: string): Promise<boolean> {
 }
 
 /** Validates & imports an AWRA JSON backup without overwriting any existing report on ID collision. */
-export async function importReportBackup(rawText: string): Promise<{ ok: true; record: SavedReport; collided: boolean } | { ok: false; error: string }> {
+export async function importReportBackup(
+  rawText: string,
+): Promise<{ ok: true; record: SavedReport; collided: boolean } | { ok: false; error: string }> {
   let bundle;
   try {
     bundle = parseImportedJson(rawText);
@@ -185,7 +216,6 @@ export async function importReportBackup(rawText: string): Promise<{ ok: true; r
     doc: { ...bundle.doc, report: { ...orig, id: safeId, title: safeTitle } },
     style,
     exportOptions: bundle.exportOptions ?? defaultExportOptions(style),
-    chat: bundle.chat,
     createdAt: orig.researchDate,
   });
   if (!res.ok) return res;

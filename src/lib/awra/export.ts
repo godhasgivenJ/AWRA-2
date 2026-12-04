@@ -1,6 +1,6 @@
 // Canonical multi-format export & JSON backup/import engine. Pure & client-safe; zero AI or network calls.
 import { z } from "zod";
-import { citesOf, defaultStyle, recite, safeHref, STATUS_LABEL, TEMPLATES, type DocData, type DocStyle, type TemplateId } from "./doc";
+import { citesOf, defaultStyle, isEvidenceOnlyReport, recite, safeHref, sanitizeExternalLabel, STATUS_LABEL, TEMPLATES, type DocData, type DocStyle, type TemplateId } from "./doc";
 import { CITATION_IDS, ReportSchema, type Block, type Report } from "./schema";
 import { TEMPLATE_IDS } from "./settings";
 
@@ -90,18 +90,30 @@ export const sourceTypeLabel = (t: string) => TYPE_LABEL[t] ?? t.replace(/_/g, "
 export const completenessLabel = (c: Report["sources"][number]["completeness"]) =>
   c === "search_snippet_only" ? "Search snippet only (page not read in full)" : c === "partial_page" ? "Partial webpage content" : "Full webpage content";
 
+export function formatSourceTitle(s: Pick<Report["sources"][number], "title" | "domain" | "url">): string {
+  const raw = String(s.title ?? "").replace(/\s+/g, " ").replace(/^https?:\/\/[^\s]+$/i, "").trim();
+  if (raw && !/^(untitled|index|page)$/i.test(raw)) {
+    return /^(home|welcome)$/i.test(raw) ? `${s.domain} — ${raw}` : raw;
+  }
+  return s.domain || "Public web source";
+}
+
 // ---- Markdown export ----
 export function exportMarkdown(d: DocData, style: DocStyle, opts?: Partial<ExportOptions>): string {
   const o = { ...defaultExportOptions(style), ...opts };
   const r = d.report;
-  const title = o.customTitle || r.title;
+  const title = sanitizeExternalLabel(o.customTitle || r.title) || "AWRA Research Report";
   const secs = visibleSections(d);
-  const m = (c: number[], key: boolean) => (showCite(style.citation, key) && c.length ? " " + c.map((n) => `[${n}]`).join("") : "");
-  const headerMeta = [o.orgName, o.includeBranding ? "AWRA Research" : "", r.modeLabel, r.researchDate.slice(0, 10), r.websites.join(", "), r.status === "partial" ? "PARTIAL REPORT" : ""].filter(Boolean).join(" · ");
+  const m = (c: number[], key: boolean) => (showCite(style.citation, key) && c.length ? " " + c.map((n) => `[${n}]`).join(" ") : "");
+  const cleanSites = r.websites.map(sanitizeExternalLabel).filter(Boolean).join(", ");
+  const partialTag = r.status === "partial" ? (isEvidenceOnlyReport(r) ? "EVIDENCE-ONLY PARTIAL REPORT" : "PARTIAL REPORT") : "";
+  const headerMeta = [o.orgName, o.includeBranding ? "AWRA Research" : "", r.modeLabel, r.researchDate.slice(0, 10), cleanSites, partialTag].filter(Boolean).join(" · ");
   const out: string[] = [`# ${title}`, `*${headerMeta}*`];
-  if (r.status === "partial") out.push(`> **Partial report:** ${r.partialReason ?? "Research did not complete."} Do not treat as comprehensive.`);
+  if (r.status === "partial") {
+    out.push(`> **${isEvidenceOnlyReport(r) ? "Evidence-only partial report" : "Partial report"}:** ${sanitizeExternalLabel(r.partialReason ?? "Research did not complete.")} Do not treat as comprehensive.`);
+  }
   if (o.includeToc && secs.length > 1) {
-    out.push("## Table of contents\n\n" + secs.map((s, i) => `${i + 1}. [${s.heading}](#sec-${i + 1})`).join("\n"));
+    out.push("## Table of contents\n\n" + secs.map((s, i) => `${i + 1}. [${s.heading}](#section-${i + 1})`).join("\n"));
   }
   if (o.includeSummary && r.executiveSummary.text.trim()) {
     out.push(`## Executive summary\n\n${r.executiveSummary.text.trim()}${m(r.executiveSummary.cites, true)}`);
@@ -129,7 +141,7 @@ export function exportMarkdown(d: DocData, style: DocStyle, opts?: Partial<Expor
         case "chart": return [`**${b.title}**${b.unit ? ` (${b.unit})` : ""}\n` + b.data.map((x) => `- ${x.label}: ${x.value}${b.unit ? ` ${b.unit}` : ""}${m(x.cites, true)}`).join("\n")];
       }
     }).join("\n\n");
-    out.push(`<a id="sec-${si + 1}"></a>\n## ${si + 1}. ${s.heading}\n\n${body}`);
+    out.push(`<a id="section-${si + 1}"></a>\n## ${si + 1}. ${s.heading}\n\n${body}`);
   });
   if (r.conflicts.length) {
     out.push("## Conflicting information\n\n" + r.conflicts.map((c) => `**${c.topic}**\n` + c.values.map((v) => {
@@ -138,17 +150,18 @@ export function exportMarkdown(d: DocData, style: DocStyle, opts?: Partial<Expor
     }).join("\n") + `\n*${c.note}*`).join("\n\n"));
   }
   if (r.missingInformation.length) out.push("## Missing information\n\n" + r.missingInformation.map((x) => `- ${x}`).join("\n"));
-  if (r.limitations.length) out.push("## Research limitations\n\n" + r.limitations.map((x) => `- ${x}`).join("\n"));
+  if (r.limitations.length) out.push("## Research limitations\n\n" + r.limitations.map((x) => `- ${sanitizeExternalLabel(x)}`).join("\n"));
   if (o.includeMethodology && r.methodology.length) {
-    out.push("## Research methodology & transparency\n\n" + r.methodology.map((x) => `- ${x}`).join("\n"));
+    out.push("## Research methodology & transparency\n\n" + r.methodology.map((x) => `- ${sanitizeExternalLabel(x)}`).join("\n"));
   }
   if (o.includeSources && r.sources.length) {
     out.push("## Sources\n\n" + r.sources.map((s) => {
       const href = safeHref(s.url);
+      const cleanTitle = formatSourceTitle(s);
       const link = href ? `[${href}](${href})` : s.domain;
       const meta = [s.domain, sourceTypeLabel(s.type), s.publishedDate ? `published ${s.publishedDate.slice(0, 10)}` : "publication date unknown", `accessed ${s.accessDate.slice(0, 10)}`, completenessLabel(s.completeness), d.excluded.includes(s.id) ? "EXCLUDED BY USER" : ""].filter(Boolean).join(" · ");
       const ex = o.includeExcerpts && s.excerpts.length ? "\n" + s.excerpts.map((t) => `   > ${t.replace(/\n+/g, " ")}`).join("\n") : "";
-      return `${s.n}. **${s.title}** — ${link}\n   *${meta}*${ex}`;
+      return `${s.n}. **${cleanTitle}** — ${link}\n   *${meta}*${ex}`;
     }).join("\n\n"));
   }
   return out.join("\n\n") + "\n";
@@ -173,18 +186,19 @@ export function exportHtml(d: DocData, style: DocStyle, opts?: Partial<ExportOpt
   const r = d.report;
   const tpl = TPL_HTML[o.template];
   const accent = HEX_RE.test(o.accent) ? o.accent : tpl.accent;
-  const title = o.customTitle || r.title;
+  const title = sanitizeExternalLabel(o.customTitle || r.title) || "AWRA Research Report";
   const secs = visibleSections(d);
   const logo = safeLogoDataUrl(o.logoDataUrl);
+  const cleanSites = r.websites.map(sanitizeExternalLabel).filter(Boolean).join(", ");
 
   const citeLinks = (ns: number[], isKey: boolean) => {
     if (!showCite(style.citation, isKey) || !ns.length) return "";
     return " " + ns.map((n) => {
       const s = r.sources.find((x) => x.n === n);
-      const target = o.includeSources ? `#src-${n}` : (s && safeHref(s.url)) || "";
+      const target = o.includeSources && s ? `#source-${n}` : (s && safeHref(s.url)) || "";
       const cls = s && d.excluded.includes(s.id) ? "cite excluded" : "cite";
       return target ? `<a class="${cls}" href="${escapeHtml(target)}"${target.startsWith("http") ? ' target="_blank" rel="noopener noreferrer nofollow"' : ""}>[${n}]</a>` : `<sup class="${cls}">[${n}]</sup>`;
-    }).join("");
+    }).join(" ");
   };
 
   const renderChartSvg = (b: Extract<Block, { type: "chart" }>) => {
@@ -271,20 +285,21 @@ export function exportHtml(d: DocData, style: DocStyle, opts?: Partial<ExportOpt
   <header class="doc-head">
     ${(logo || o.orgName || o.includeBranding) ? `<div class="brand">${logo ? `<img src="${logo}" alt="Logo">` : ""}${o.orgName ? `<span>${escapeHtml(o.orgName)}</span>` : ""}${o.orgName && o.includeBranding ? "<span>·</span>" : ""}${o.includeBranding ? "<span>AWRA</span>" : ""}</div>` : ""}
     <h1>${escapeHtml(title)}</h1>
-    <p class="meta">${escapeHtml(r.modeLabel)} · Prepared ${escapeHtml(r.researchDate.slice(0, 10))} · ${escapeHtml(r.websites.join(", "))} · ${escapeHtml(r.depth)} depth</p>
-    ${r.status === "partial" ? `<div class="callout warning"><strong>Partial report:</strong> ${escapeHtml(r.partialReason ?? "Research did not complete.")} Do not treat as comprehensive.</div>` : ""}
+    <p class="meta">${escapeHtml(r.modeLabel)} · Prepared ${escapeHtml(r.researchDate.slice(0, 10))}${cleanSites ? ` · ${escapeHtml(cleanSites)}` : ""} · ${escapeHtml(r.depth)} depth</p>
+    ${r.status === "partial" ? `<div class="callout warning"><strong>${isEvidenceOnlyReport(r) ? "Evidence-only partial report:" : "Partial report:"}</strong> ${escapeHtml(sanitizeExternalLabel(r.partialReason ?? "Research did not complete."))} Do not treat as comprehensive.</div>` : ""}
   </header>
-  ${o.includeToc && secs.length > 1 ? `<nav class="toc" aria-label="Table of contents"><h2>Contents</h2><ol>${secs.map((s, i) => `<li><a href="#sec-${i + 1}">${escapeHtml(s.heading)}</a></li>`).join("")}</ol></nav>` : ""}
+  ${o.includeToc && secs.length > 1 ? `<nav class="toc" aria-label="Table of contents"><h2>Contents</h2><ol>${secs.map((s, i) => `<li><a href="#section-${i + 1}">${escapeHtml(s.heading)}</a></li>`).join("")}</ol></nav>` : ""}
   ${o.includeSummary && r.executiveSummary.text.trim() ? `<section class="summary-box"><h2>Executive summary</h2><p>${escapeHtml(r.executiveSummary.text.trim())}${citeLinks(r.executiveSummary.cites, true)}</p></section>` : ""}
   ${r.keyFindings.length ? `<section><h2>Key findings</h2><ul>${r.keyFindings.map((k) => `<li>${escapeHtml(k.text)}${citeLinks(k.cites, true)}</li>`).join("")}</ul></section>` : ""}
-  ${secs.map((s, i) => `<section id="sec-${i + 1}"><h2>${i + 1}. ${escapeHtml(s.heading)}</h2>${s.blocks.map(renderBlock).join("")}</section>`).join("")}
+  ${secs.map((s, i) => `<section id="section-${i + 1}"><h2>${i + 1}. ${escapeHtml(s.heading)}</h2>${s.blocks.map(renderBlock).join("")}</section>`).join("")}
   ${r.conflicts.length ? `<section><h2>Conflicting information</h2>${r.conflicts.map((c) => `<p><strong>${escapeHtml(c.topic)}</strong></p><ul>${c.values.map((v) => { const n = r.sources.find((s) => s.id === v.sourceId)?.n; return `<li>${escapeHtml(v.value)}${n ? citeLinks([n], true) : ""} <span class="muted">(${escapeHtml(v.date ? `published ${v.date.slice(0, 10)}` : `accessed ${v.accessDate.slice(0, 10)}`)})</span></li>`; }).join("")}</ul><p class="muted">${escapeHtml(c.note)}</p>`).join("")}</section>` : ""}
   ${r.missingInformation.length ? `<section><h2>Missing information</h2><ul>${r.missingInformation.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}</ul></section>` : ""}
-  ${r.limitations.length ? `<section><h2>Research limitations</h2><ul>${r.limitations.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}</ul></section>` : ""}
-  ${o.includeMethodology ? `<section><h2>Research methodology &amp; transparency</h2><ul>${r.methodology.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}</ul><dl class="kv"><dt>Sources collected</dt><dd>${r.sources.length} (${retrieved} page/document reads, ${r.sources.length - retrieved} search snippets only)</dd><dt>Evidence breakdown</dt><dd>${escapeHtml((["SUPPORTED", "CORROBORATED", "SOURCE_REPORTED", "CONFLICTING", "INFERENCE", "UNVERIFIED"] as const).map((k) => `${STATUS_LABEL[k]}: ${r.claims.filter((c) => c.status === k).length}`).join(" · "))}</dd></dl></section>` : ""}
+  ${r.limitations.length ? `<section><h2>Research limitations</h2><ul>${r.limitations.map((m) => `<li>${escapeHtml(sanitizeExternalLabel(m))}</li>`).join("")}</ul></section>` : ""}
+  ${o.includeMethodology ? `<section><h2>Research methodology &amp; transparency</h2><ul>${r.methodology.map((m) => `<li>${escapeHtml(sanitizeExternalLabel(m))}</li>`).join("")}</ul><dl class="kv"><dt>Sources collected</dt><dd>${r.sources.length} (${retrieved} page/document reads, ${r.sources.length - retrieved} search snippets only)</dd><dt>Evidence breakdown</dt><dd>${escapeHtml((["SUPPORTED", "CORROBORATED", "SOURCE_REPORTED", "CONFLICTING", "INFERENCE", "UNVERIFIED"] as const).map((k) => `${STATUS_LABEL[k]}: ${r.claims.filter((c) => c.status === k).length}`).join(" · "))}</dd></dl></section>` : ""}
   ${o.includeSources && r.sources.length ? `<section class="sources"><h2>Sources</h2><ol>${r.sources.map((s) => {
     const href = safeHref(s.url);
-    return `<li id="src-${s.n}" value="${s.n}"${d.excluded.includes(s.id) ? ' class="excluded"' : ""}><strong>${escapeHtml(s.title)}</strong> — ${href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer nofollow">${escapeHtml(href)}</a>` : escapeHtml(s.domain)}<div class="muted">${escapeHtml([s.domain, sourceTypeLabel(s.type), s.publishedDate ? `published ${s.publishedDate.slice(0, 10)}` : "publication date unknown", `accessed ${s.accessDate.slice(0, 10)}`, completenessLabel(s.completeness)].join(" · "))}</div>${o.includeExcerpts ? s.excerpts.map((ex) => `<div class="src-ex">${escapeHtml(ex)}</div>`).join("") : ""}</li>`;
+    const cleanTitle = formatSourceTitle(s);
+    return `<li id="source-${s.n}" value="${s.n}"${d.excluded.includes(s.id) ? ' class="excluded"' : ""}><strong>${escapeHtml(cleanTitle)}</strong> — ${href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer nofollow">${escapeHtml(href)}</a>` : escapeHtml(s.domain)}<div class="muted">${escapeHtml([s.domain, sourceTypeLabel(s.type), s.publishedDate ? `published ${s.publishedDate.slice(0, 10)}` : "publication date unknown", `accessed ${s.accessDate.slice(0, 10)}`, completenessLabel(s.completeness)].join(" · "))}</div>${o.includeExcerpts ? s.excerpts.map((ex) => `<div class="src-ex">${escapeHtml(ex)}</div>`).join("") : ""}</li>`;
   }).join("")}</ol></section>` : ""}
 </main>
 </body>
@@ -303,16 +318,6 @@ export const DocStyleSchema = z.object({
   citation: z.enum(CITATION_IDS).default("key"),
 });
 
-export const ChatSegSchema = z.object({
-  text: z.string().max(4000),
-  claimIds: z.array(z.string().max(60)).max(30),
-  kind: z.enum(["fact", "inference", "gap"]),
-});
-export const ChatMsgSchema = z.discriminatedUnion("role", [
-  z.object({ role: z.literal("user"), text: z.string().max(2000) }),
-  z.object({ role: z.literal("assistant"), question: z.string().max(500), segments: z.array(ChatSegSchema).max(30), needsResearch: z.boolean(), suggestion: z.string().max(300) }),
-]);
-
 export const ExportBundleSchema = z.object({
   schemaVersion: z.literal("awra.report.v1"),
   exportedAt: z.string(),
@@ -323,11 +328,10 @@ export const ExportBundleSchema = z.object({
   }),
   style: DocStyleSchema.optional(),
   exportOptions: ExportOptionsSchema.partial().optional(),
-  chat: z.array(ChatMsgSchema).max(100).default([]),
 });
 export type ExportBundle = z.infer<typeof ExportBundleSchema>;
 
-export function exportJson(d: DocData, style: DocStyle, opts?: Partial<ExportOptions>, chat: z.infer<typeof ChatMsgSchema>[] = []): string {
+export function exportJson(d: DocData, style: DocStyle, opts?: Partial<ExportOptions>): string {
   const cleanOpts = opts ? ExportOptionsSchema.partial().parse(opts) : undefined;
   const bundle: ExportBundle = {
     schemaVersion: "awra.report.v1",
@@ -335,7 +339,6 @@ export function exportJson(d: DocData, style: DocStyle, opts?: Partial<ExportOpt
     doc: { report: d.report, hidden: d.hidden, excluded: d.excluded },
     style: DocStyleSchema.parse(style),
     exportOptions: cleanOpts,
-    chat: chat.slice(0, 100),
   };
   return JSON.stringify(bundle, null, 2) + "\n";
 }
@@ -345,8 +348,10 @@ export const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 function sanitizeImportedReport(r: Report): Report {
   return recite({
     ...r,
+    websites: r.websites.map(sanitizeExternalLabel).filter(Boolean),
     sources: r.sources.map((s) => ({
       ...s,
+      title: formatSourceTitle(s),
       url: safeHref(s.url) ?? "",
       canonicalUrl: safeHref(s.canonicalUrl) ?? "",
     })),
@@ -379,7 +384,6 @@ export function parseImportedJson(rawText: string): ExportBundle {
       exportedAt: new Date().toISOString(),
       doc: { report: rep, hidden: [], excluded: [] },
       style: defaultStyle(rep.citationStyle),
-      chat: [],
     };
   }
   throw new Error("JSON does not match the AWRA report schema.");

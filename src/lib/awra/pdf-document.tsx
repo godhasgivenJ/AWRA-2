@@ -1,8 +1,8 @@
 // Client-side A4 PDF document renderer (@react-pdf/renderer) with 6 shared design templates & local bundled fonts.
 import React from "react";
 import { Circle, Document, Font, Image, Line, Link, Page, Path, Polyline, Rect, Svg, Text, View, pdf } from "@react-pdf/renderer";
-import { citesOf, safeHref, STATUS_LABEL, type DocData, type DocStyle, type TemplateId } from "./doc";
-import { completenessLabel, defaultExportOptions, safeLogoDataUrl, showCite, sourceTypeLabel, splitWideTable, visibleSections, type ExportOptions } from "./export";
+import { citesOf, isEvidenceOnlyReport, safeHref, sanitizeExternalLabel, STATUS_LABEL, type DocData, type DocStyle, type TemplateId } from "./doc";
+import { completenessLabel, defaultExportOptions, formatSourceTitle, safeLogoDataUrl, showCite, sourceTypeLabel, splitWideTable, visibleSections, type ExportOptions } from "./export";
 import type { Block } from "./schema";
 
 let registeredBase = "";
@@ -89,12 +89,12 @@ type PdfTheme = {
 };
 
 export const PDF_TEMPLATES: Record<TemplateId, PdfTheme> = {
-  minimal:      { bodyFont: "AwraSans",  headingFont: "AwraSans",  marginH: 52, marginTop: 52, marginBottom: 52, titlePt: 24, h1Pt: 15,   h2Pt: 12,   bodyPt: 10,   lineHeight: 1.45, paraGap: 6, sectionRule: false, uppercaseHeadings: false, summaryBox: false, defaultAccent: "#18181b" },
-  professional: { bodyFont: "AwraSans",  headingFont: "AwraSans",  marginH: 54, marginTop: 56, marginBottom: 54, titlePt: 25, h1Pt: 15.5, h2Pt: 12.5, bodyPt: 10.2, lineHeight: 1.48, paraGap: 7, sectionRule: true,  uppercaseHeadings: false, summaryBox: false, defaultAccent: "#1d4ed8" },
-  academic:     { bodyFont: "AwraSerif", headingFont: "AwraSerif", marginH: 58, marginTop: 58, marginBottom: 56, titlePt: 24, h1Pt: 15,   h2Pt: 12.5, bodyPt: 10.5, lineHeight: 1.54, paraGap: 7, sectionRule: false, uppercaseHeadings: false, summaryBox: false, defaultAccent: "#7f1d1d" },
-  corporate:    { bodyFont: "AwraSans",  headingFont: "AwraSans",  marginH: 54, marginTop: 56, marginBottom: 54, titlePt: 26, h1Pt: 15,   h2Pt: 12.5, bodyPt: 10.2, lineHeight: 1.48, paraGap: 7, sectionRule: true,  uppercaseHeadings: true,  summaryBox: true,  defaultAccent: "#0f766e" },
-  technology:   { bodyFont: "AwraSans",  headingFont: "AwraMono",  marginH: 52, marginTop: 54, marginBottom: 54, titlePt: 24, h1Pt: 15,   h2Pt: 12,   bodyPt: 10,   lineHeight: 1.46, paraGap: 6.5, sectionRule: true, uppercaseHeadings: false, summaryBox: true, defaultAccent: "#f54e00" },
-  editorial:    { bodyFont: "AwraSerif", headingFont: "AwraSerif", marginH: 60, marginTop: 60, marginBottom: 58, titlePt: 27, h1Pt: 16,   h2Pt: 13,   bodyPt: 10.5, lineHeight: 1.58, paraGap: 8, sectionRule: false, uppercaseHeadings: true,  summaryBox: false, defaultAccent: "#18181b" },
+  minimal:      { bodyFont: "AwraSans",  headingFont: "AwraSans",  marginH: 52, marginTop: 58, marginBottom: 56, titlePt: 25, h1Pt: 15.5, h2Pt: 12.5, bodyPt: 10.4, lineHeight: 1.52, paraGap: 6.5, sectionRule: false, uppercaseHeadings: false, summaryBox: false, defaultAccent: "#18181b" },
+  professional: { bodyFont: "AwraSans",  headingFont: "AwraSans",  marginH: 54, marginTop: 60, marginBottom: 58, titlePt: 26, h1Pt: 16,   h2Pt: 12.8, bodyPt: 10.6, lineHeight: 1.54, paraGap: 7.5, sectionRule: true,  uppercaseHeadings: false, summaryBox: false, defaultAccent: "#1d4ed8" },
+  academic:     { bodyFont: "AwraSerif", headingFont: "AwraSerif", marginH: 58, marginTop: 60, marginBottom: 58, titlePt: 25, h1Pt: 15.5, h2Pt: 12.8, bodyPt: 10.8, lineHeight: 1.58, paraGap: 7.5, sectionRule: false, uppercaseHeadings: false, summaryBox: false, defaultAccent: "#7f1d1d" },
+  corporate:    { bodyFont: "AwraSans",  headingFont: "AwraSans",  marginH: 54, marginTop: 60, marginBottom: 58, titlePt: 26, h1Pt: 15.5, h2Pt: 12.8, bodyPt: 10.5, lineHeight: 1.54, paraGap: 7.5, sectionRule: true,  uppercaseHeadings: true,  summaryBox: true,  defaultAccent: "#0f766e" },
+  technology:   { bodyFont: "AwraSans",  headingFont: "AwraMono",  marginH: 52, marginTop: 58, marginBottom: 58, titlePt: 25, h1Pt: 15.5, h2Pt: 12.5, bodyPt: 10.4, lineHeight: 1.52, paraGap: 7,   sectionRule: true,  uppercaseHeadings: false, summaryBox: true,  defaultAccent: "#f54e00" },
+  editorial:    { bodyFont: "AwraSerif", headingFont: "AwraSerif", marginH: 60, marginTop: 62, marginBottom: 60, titlePt: 27, h1Pt: 16.2, h2Pt: 13.2, bodyPt: 10.8, lineHeight: 1.62, paraGap: 8,   sectionRule: false, uppercaseHeadings: true,  summaryBox: false, defaultAccent: "#18181b" },
 };
 
 function colFlexWeights(columns: string[], rows: string[][]): number[] {
@@ -109,10 +109,11 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
   const r = d.report;
   const T = PDF_TEMPLATES[o.template];
   const accent = o.template === "minimal" && o.accent === "#1d4ed8" ? T.defaultAccent : /^#[0-9a-fA-F]{6}$/.test(o.accent) ? o.accent : T.defaultAccent;
-  const title = safePdfText(o.customTitle || r.title);
+  const title = safePdfText(sanitizeExternalLabel(o.customTitle || r.title) || "AWRA Research Report");
   const secs = visibleSections(d);
   const logo = safeLogoDataUrl(o.logoDataUrl);
   const retrieved = r.sources.filter((s) => s.completeness !== "search_snippet_only").length;
+  const cleanSites = r.websites.map(sanitizeExternalLabel).filter(Boolean).join(", ");
 
   const InlineCites = ({ ns, isKey }: { ns: number[]; isKey: boolean }) => {
     if (!showCite(style.citation, isKey) || !ns.length) return null;
@@ -120,12 +121,12 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
       <>
         {ns.map((n) => {
           const src = r.sources.find((s) => s.n === n);
-          const href = o.includeSources ? `#src-${n}` : (src && safeHref(src.url)) || "";
+          const href = o.includeSources && src ? `#source-${n}` : (src && safeHref(src.url)) || "";
           const label = `[${n}]`;
           return href ? (
-            <Link key={n} src={href} style={{ color: accent, fontSize: 8.2, textDecoration: "none", fontWeight: 600 }}> {label}</Link>
+            <Link key={n} src={href} style={{ color: accent, fontSize: 8.2, textDecoration: "none", fontWeight: 600 }}>{` ${label}`}</Link>
           ) : (
-            <Text key={n} style={{ color: accent, fontSize: 8.2, fontWeight: 600 }}> {label}</Text>
+            <Text key={n} style={{ color: accent, fontSize: 8.2, fontWeight: 600 }}>{` ${label}`}</Text>
           );
         })}
       </>
@@ -141,7 +142,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
         letterSpacing: T.uppercaseHeadings ? 0.9 : -0.2,
         color: "#111111",
       }}>
-        {num ? <Text style={{ color: "#71717a", fontWeight: 400 }}>{num}. </Text> : null}
+        {num ? <Text style={{ color: "#71717a", fontWeight: 400 }}>{`${num}. `}</Text> : null}
         {safePdfText(T.uppercaseHeadings ? text.toUpperCase() : text)}
       </Text>
     </View>
@@ -240,7 +241,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
           <View style={{ marginBottom: T.paraGap }}>
             {b.items.filter((i) => i.text.trim()).map((item, idx) => (
               <View key={idx} style={{ flexDirection: "row", marginBottom: 3, paddingLeft: 4 }}>
-                <Text style={{ width: 15, color: "#52525b" }}>{b.type === "bullets" ? "•" : `${idx + 1}.`}</Text>
+                <Text style={{ width: 16, color: "#52525b" }}>{b.type === "bullets" ? "• " : `${idx + 1}. `}</Text>
                 <Text style={{ flex: 1, lineHeight: T.lineHeight }}>
                   {safePdfText(item.text)}<InlineCites ns={item.cites} isKey={false} />
                 </Text>
@@ -357,27 +358,27 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
             {title}
           </Text>
           <Text style={{ marginTop: 5, fontSize: 8.5, fontFamily: "AwraMono", color: "#52525b" }}>
-            {safePdfText(`${r.modeLabel}  ·  Prepared ${r.researchDate.slice(0, 10)}  ·  ${r.websites.join(", ")}  ·  ${r.depth.toUpperCase()} depth`)}
+            {safePdfText(`${r.modeLabel}  ·  Prepared ${r.researchDate.slice(0, 10)}${cleanSites ? `  ·  ${cleanSites}` : ""}  ·  ${r.depth.toUpperCase()} depth`)}
           </Text>
           {r.status === "partial" ? (
             <View style={{ marginTop: 6, borderLeftWidth: 3, borderLeftColor: "#b45309", backgroundColor: "#fffbeb", padding: 6 }}>
               <Text style={{ fontSize: 8.8, color: "#78350f" }}>
-                <Text style={{ fontWeight: 600 }}>Partial report: </Text>
-                {safePdfText(r.partialReason ?? "Research did not complete.")} Do not treat as comprehensive.
+                <Text style={{ fontWeight: 600 }}>{isEvidenceOnlyReport(r) ? "Evidence-only partial report: " : "Partial report: "}</Text>
+                {safePdfText(sanitizeExternalLabel(r.partialReason ?? "Research did not complete."))} Do not treat as comprehensive.
               </Text>
             </View>
           ) : null}
         </View>
 
-        {/* Compact 2-column Table of contents */}
+        {/* Compact 2-column Table of contents (wraps naturally when sections > 10 to prevent blank page jumps) */}
         {o.includeToc && secs.length > 1 ? (
-          <View wrap={false} style={{ marginBottom: 6, paddingVertical: 5, paddingHorizontal: 8, backgroundColor: "#fafafa", borderWidth: 0.5, borderColor: "#e4e4e7" }}>
-            <Text style={{ fontSize: 8.5, fontWeight: 600, marginBottom: 2.5, color: "#18181b" }}>Contents</Text>
+          <View wrap={secs.length > 10} style={{ marginBottom: 8, paddingVertical: 6, paddingHorizontal: 9, backgroundColor: "#fafafa", borderWidth: 0.5, borderColor: "#e4e4e7" }}>
+            <Text style={{ fontSize: 9, fontWeight: 600, marginBottom: 3, color: "#18181b" }}>Contents</Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
               {secs.map((s, i) => (
-                <View key={s.id} style={{ flexDirection: "row", width: "50%", marginBottom: 1.5, paddingRight: 6 }}>
-                  <Text style={{ width: 15, fontSize: 8.3, color: "#71717a", fontFamily: "AwraMono" }}>{i + 1}.</Text>
-                  <Link src={`#sec-${s.id}`} style={{ fontSize: 8.4, color: accent, textDecoration: "none", flex: 1 }}>
+                <View key={s.id} style={{ flexDirection: "row", width: "50%", marginBottom: 2, paddingRight: 6 }}>
+                  <Text style={{ width: 18, fontSize: 8.5, color: "#71717a", fontFamily: "AwraMono" }}>{`${i + 1}. `}</Text>
+                  <Link src={`#section-${i + 1}`} style={{ fontSize: 8.6, color: accent, textDecoration: "none", flex: 1 }}>
                     {safePdfText(s.heading)}
                   </Link>
                 </View>
@@ -428,12 +429,12 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
           if (first && (first.type === "bullets" || first.type === "numbered")) {
             const validItems = first.items.filter((it) => it.text.trim());
             return (
-              <View key={s.id} id={`sec-${s.id}`}>
+              <View key={s.id} id={`section-${i + 1}`}>
                 <View wrap={false}>
                   <SectionHeading num={i + 1} text={s.heading} />
                   {validItems[0] ? (
                     <View style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
-                      <Text style={{ width: 15, color: "#52525b" }}>{first.type === "bullets" ? "•" : "1."}</Text>
+                      <Text style={{ width: 16, color: "#52525b" }}>{first.type === "bullets" ? "• " : "1. "}</Text>
                       <Text style={{ flex: 1, lineHeight: T.lineHeight }}>
                         {safePdfText(validItems[0].text)}<InlineCites ns={validItems[0].cites} isKey={false} />
                       </Text>
@@ -442,7 +443,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
                 </View>
                 {validItems.slice(1).map((item, idx) => (
                   <View key={idx} wrap={false} style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
-                    <Text style={{ width: 15, color: "#52525b" }}>{first.type === "bullets" ? "•" : `${idx + 2}.`}</Text>
+                    <Text style={{ width: 16, color: "#52525b" }}>{first.type === "bullets" ? "• " : `${idx + 2}. `}</Text>
                     <Text style={{ flex: 1, lineHeight: T.lineHeight }}>
                       {safePdfText(item.text)}<InlineCites ns={item.cites} isKey={false} />
                     </Text>
@@ -454,7 +455,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
           }
           const glueFirst = first && (first.type === "paragraph" || first.type === "quote" || first.type === "callout" || (first.type === "table" && first.rows.length <= 6));
           return (
-            <View key={s.id} id={`sec-${s.id}`}>
+            <View key={s.id} id={`section-${i + 1}`}>
               {glueFirst ? (
                 <>
                   <View wrap={false}>
@@ -512,13 +513,19 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
           </View>
         ) : null}
 
-        {/* Missing information */}
+        {/* Missing information (glue heading + first item only so multi-item lists never force blank pages) */}
         {r.missingInformation.length > 0 ? (
-          <View wrap={false}>
-            <SectionHeading text="Missing information" />
-            {r.missingInformation.map((m, i) => (
-              <View key={i} style={{ flexDirection: "row", marginBottom: 2, paddingLeft: 4 }}>
-                <Text style={{ width: 14, color: "#52525b" }}>•</Text>
+          <View>
+            <View wrap={false}>
+              <SectionHeading text="Missing information" />
+              <View style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
+                <Text style={{ width: 14, color: "#52525b" }}>{"• "}</Text>
+                <Text style={{ flex: 1, lineHeight: T.lineHeight }}>{safePdfText(r.missingInformation[0])}</Text>
+              </View>
+            </View>
+            {r.missingInformation.slice(1).map((m, i) => (
+              <View key={i} wrap={false} style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
+                <Text style={{ width: 14, color: "#52525b" }}>{"• "}</Text>
                 <Text style={{ flex: 1, lineHeight: T.lineHeight }}>{safePdfText(m)}</Text>
               </View>
             ))}
@@ -527,28 +534,40 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
 
         {/* Research limitations */}
         {r.limitations.length > 0 ? (
-          <View wrap={false}>
-            <SectionHeading text="Research limitations" />
-            {r.limitations.map((m, i) => (
-              <View key={i} style={{ flexDirection: "row", marginBottom: 2, paddingLeft: 4 }}>
-                <Text style={{ width: 14, color: "#52525b" }}>•</Text>
-                <Text style={{ flex: 1, fontSize: 9.2, color: "#3f3f46", lineHeight: 1.4 }}>{safePdfText(m)}</Text>
+          <View>
+            <View wrap={false}>
+              <SectionHeading text="Research limitations" />
+              <View style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
+                <Text style={{ width: 14, color: "#52525b" }}>{"• "}</Text>
+                <Text style={{ flex: 1, fontSize: 9.4, color: "#3f3f46", lineHeight: 1.44 }}>{safePdfText(sanitizeExternalLabel(r.limitations[0]))}</Text>
+              </View>
+            </View>
+            {r.limitations.slice(1).map((m, i) => (
+              <View key={i} wrap={false} style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
+                <Text style={{ width: 14, color: "#52525b" }}>{"• "}</Text>
+                <Text style={{ flex: 1, fontSize: 9.4, color: "#3f3f46", lineHeight: 1.44 }}>{safePdfText(sanitizeExternalLabel(m))}</Text>
               </View>
             ))}
           </View>
         ) : null}
 
         {/* Methodology & transparency */}
-        {o.includeMethodology ? (
-          <View wrap={false}>
-            <SectionHeading text="Research methodology & transparency" />
-            {r.methodology.map((m, i) => (
-              <View key={i} style={{ flexDirection: "row", marginBottom: 2, paddingLeft: 4 }}>
-                <Text style={{ width: 14, color: "#52525b" }}>•</Text>
-                <Text style={{ flex: 1, fontSize: 9, color: "#3f3f46", lineHeight: 1.38 }}>{safePdfText(m)}</Text>
+        {o.includeMethodology && r.methodology.length > 0 ? (
+          <View>
+            <View wrap={false}>
+              <SectionHeading text="Research methodology & transparency" />
+              <View style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
+                <Text style={{ width: 14, color: "#52525b" }}>{"• "}</Text>
+                <Text style={{ flex: 1, fontSize: 9.2, color: "#3f3f46", lineHeight: 1.42 }}>{safePdfText(sanitizeExternalLabel(r.methodology[0]))}</Text>
+              </View>
+            </View>
+            {r.methodology.slice(1).map((m, i) => (
+              <View key={i} wrap={false} style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
+                <Text style={{ width: 14, color: "#52525b" }}>{"• "}</Text>
+                <Text style={{ flex: 1, fontSize: 9.2, color: "#3f3f46", lineHeight: 1.42 }}>{safePdfText(sanitizeExternalLabel(m))}</Text>
               </View>
             ))}
-            <Text style={{ marginTop: 2.5, fontSize: 8.2, fontFamily: "AwraMono", color: "#52525b" }}>
+            <Text style={{ marginTop: 3, fontSize: 8.4, fontFamily: "AwraMono", color: "#52525b" }}>
               {safePdfText(`Sources: ${r.sources.length} (${retrieved} page/document reads, ${r.sources.length - retrieved} search snippets)  ·  Pages: ${r.usage.pagesRetrieved}/${r.usage.used.page ?? 0}  ·  Evidence: ` +
                 (["SUPPORTED", "CORROBORATED", "SOURCE_REPORTED", "CONFLICTING", "INFERENCE", "UNVERIFIED"] as const)
                   .map((k) => `${STATUS_LABEL[k]} ${r.claims.filter((c) => c.status === k).length}`).join(", "))}
@@ -571,12 +590,12 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
                 excluded ? "Excluded by user" : "",
               ].filter(Boolean).join(" · ");
               const entry = (
-                <View key={s.id} id={`src-${s.n}`} wrap={false} style={{ marginBottom: 4.5, paddingLeft: 2 }}>
+                <View key={s.id} id={`source-${s.n}`} wrap={false} style={{ marginBottom: 4.5, paddingLeft: 2 }}>
                   <View style={{ flexDirection: "row" }}>
-                    <Text style={{ width: 22, fontSize: 8.6, fontFamily: "AwraMono", fontWeight: 600, color: accent }}>[{s.n}]</Text>
+                    <Text style={{ width: 24, fontSize: 8.6, fontFamily: "AwraMono", fontWeight: 600, color: accent }}>{`[${s.n}] `}</Text>
                     <View style={{ flex: 1 }}>
                       <Text style={{ fontSize: 9, fontWeight: 600, color: excluded ? "#71717a" : "#18181b" }}>
-                        {safePdfText(s.title)}
+                        {safePdfText(formatSourceTitle(s))}
                       </Text>
                       {href ? (
                         <Link src={href} style={{ fontSize: 8, fontFamily: "AwraMono", color: accent, textDecoration: "none", marginTop: 0.5 }}>

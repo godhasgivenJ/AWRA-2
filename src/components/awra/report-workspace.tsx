@@ -1,91 +1,211 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { Check, ChevronRight, Copy, Download, Eye, EyeOff, History, Info, Link2, MessageSquare, PanelLeft, PanelRight, Pencil, Plus, Quote, Redo2, Palette, Settings2, Undo2 } from "lucide-react";
-import { addSection, commit as commitHist, defaultStyle, insertSection, newHist, recite, redo, replaceBlocks, retrieve, TEMPLATES, undo, type DocData, type DocStyle, type TemplateId } from "@/lib/awra/doc";
+import { useRouter } from "next/navigation";
+import {
+  AlertCircle, BookmarkCheck, Check, CheckCircle2, Copy, Download, Eye, EyeOff, FileClock,
+  FolderCheck, History, Info, Link2, ListTree, Loader2, Palette, PanelRight, Pencil, Plus,
+  Quote, Redo2, RotateCw, Save, Settings2, Undo2,
+} from "lucide-react";
+import {
+  addSection, commit as commitHist, defaultStyle, isEvidenceOnlyReport, newHist, recite,
+  redo, replaceBlocks, retrieve, TEMPLATES, undo, type DocData, type DocStyle, type TemplateId,
+} from "@/lib/awra/doc";
 import { defaultExportOptions, exportMarkdown, type ExportOptions } from "@/lib/awra/export";
-import type { Report } from "@/lib/awra/schema";
-import { loadSettings } from "@/lib/awra/settings";
+import { BUDGETS } from "@/lib/awra/modes";
+import type { ProgressEvent, Report } from "@/lib/awra/schema";
+import { loadSettings, saveSettings } from "@/lib/awra/settings";
 import { saveReportLocal, type SavedReport } from "@/lib/awra/storage";
+import { AppRightSidebar } from "./app-shell";
+import { useAwraShell } from "./awra-root";
 import { ExportDialog } from "./export-dialog";
-import { ReportDocument, type AiUi } from "./report-document";
+import { ReportDocument, type AiUi, type RetryAnalysisUi } from "./report-document";
 import { Handle, useResize } from "./resize";
-import { ChatTab, InfoTab, segmentsToBlocks, SourcesTab, type ChatMsg } from "./side-panel";
+import { InfoTab, SourcesTab } from "./side-panel";
 import { ThemeToggle } from "./theme-toggle";
 import { Wordmark } from "./wordmark";
 
 const MOCK_REASON = "Mock mode: AI actions are disabled (no API calls).";
 
-export function ReportWorkspace({ report, saved, mock, host }: { report: Report; saved?: SavedReport; mock: boolean; host: string }) {
+export function ReportWorkspace({
+  report,
+  saved,
+  mock,
+  host,
+  autoRetryOnOpen = false,
+}: {
+  report: Report;
+  saved?: SavedReport;
+  mock: boolean;
+  host: string;
+  autoRetryOnOpen?: boolean;
+}) {
+  const router = useRouter();
+  const { setSidebarOpen, setActivity } = useAwraShell();
+
   const [hist, setHist] = useState(() =>
-    saved ? { past: [], present: { report: recite(saved.doc.report), hidden: saved.doc.hidden, excluded: saved.doc.excluded }, future: [] } : newHist(report),
+    saved
+      ? { past: [], present: { report: recite(saved.doc.report), hidden: saved.doc.hidden, excluded: saved.doc.excluded }, future: [] }
+      : newHist(report),
   );
   const [style, setStyle] = useState<DocStyle>(() => {
     if (saved?.style) return saved.style;
-    const pref = loadSettings().defaultTemplate;
-    return { ...defaultStyle(report.citationStyle), template: pref, font: TEMPLATES[pref].font, accent: TEMPLATES[pref].accent };
+    const prefs = loadSettings();
+    const pref = prefs.defaultTemplate;
+    return {
+      ...defaultStyle(report.citationStyle),
+      template: pref,
+      font: TEMPLATES[pref].font,
+      accent: TEMPLATES[pref].accent,
+      showSummary: prefs.exportPrefs.includeSummary,
+      showToc: prefs.exportPrefs.includeToc,
+      showSources: prefs.exportPrefs.includeSources,
+    };
   });
-  const [exportOpts, setExportOpts] = useState<Partial<ExportOptions>>(() => saved?.exportOptions ?? defaultExportOptions());
+  const [exportOpts, setExportOpts] = useState<Partial<ExportOptions>>(() => {
+    if (saved?.exportOptions) return saved.exportOptions;
+    const prefs = loadSettings();
+    return {
+      ...defaultExportOptions(),
+      ...prefs.exportPrefs,
+      template: prefs.defaultTemplate,
+      accent: TEMPLATES[prefs.defaultTemplate].accent,
+    };
+  });
+
   const [editing, setEditing] = useState(false);
-  const [left, setLeft] = useState(true);
   const [right, setRight] = useState(true);
-  const [tab, setTab] = useState<"sources" | "chat" | "info">("sources");
+  const [tab, setTab] = useState<"outline" | "sources" | "info">("sources");
   const [activeN, setActiveN] = useState<number | null>(null);
-  const [msgs, setMsgs] = useState<ChatMsg[]>(() => (saved?.chat as ChatMsg[] | undefined) ?? []);
   const [menu, setMenu] = useState<"style" | "export" | null>(null);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [pending, setPending] = useState<AiUi["pending"]>(null);
   const [aiErr, setAiErr] = useState("");
+  const [retryingAi, setRetryingAi] = useState(false);
+  const [retryStage, setRetryStage] = useState("");
   const [saveState, setSaveState] = useState<"saving" | "saved" | "error">(saved ? "saved" : "saving");
+  const [savedTime, setSavedTime] = useState<string>(() => (saved?.updatedAt ? saved.updatedAt.slice(11, 16) : ""));
   const [saveErr, setSaveErr] = useState("");
+  const [bannerNotice, setBannerNotice] = useState("");
+
+  const retryCtl = useRef<AbortController | null>(null);
   const skipFirstSave = useRef(!!saved);
   const needsImmediateSave = useRef(!saved);
   const lock = useRef(false);
   const ctl = useRef<AbortController | null>(null);
   const initial = useRef(report);
-  const lw = useResize(250, 190, 360, "left");
-  const rw = useResize(380, 300, 560, "right");
+  const autoRetryTriggered = useRef(false);
+  const rw = useResize(420, 320, 620, "right");
   const d = hist.present;
   const commit = useCallback((n: DocData, key?: string) => setHist((h) => commitHist(h, n, key)), []);
 
-  // Debounced local IndexedDB auto-save (immediate on initial save of new report, 600 ms on edits). Zero network/AI calls.
+  // Hydrate persisted workspace sidebar open/collapsed state after mount
+  useEffect(() => {
+    const prefs = loadSettings();
+    setRight(prefs.workspaceSidebarOpen);
+  }, []);
+
+  const toggleWorkspaceSidebar = useCallback(() => {
+    setRight((prev) => {
+      const next = !prev;
+      saveSettings({ workspaceSidebarOpen: next });
+      return next;
+    });
+  }, []);
+
+  const updateStyle = useCallback((nextStyle: DocStyle) => {
+    setStyle(nextStyle);
+    saveSettings({
+      defaultTemplate: nextStyle.template,
+      exportPrefs: {
+        ...loadSettings().exportPrefs,
+        includeSummary: nextStyle.showSummary,
+        includeToc: nextStyle.showToc,
+        includeSources: nextStyle.showSources,
+      },
+    });
+  }, []);
+
+  const persistNow = useCallback(async (showFeedback = false): Promise<boolean> => {
+    setSaveState("saving");
+    setSaveErr("");
+    const res = await saveReportLocal({ doc: d, style, exportOptions: exportOpts });
+    if (res.ok) {
+      setSaveState("saved");
+      setSavedTime(res.record.updatedAt.slice(11, 16));
+      setSaveErr("");
+      if (showFeedback) {
+        setBannerNotice("Report and document preferences saved locally in IndexedDB.");
+        setTimeout(() => setBannerNotice(""), 2600);
+      }
+      if (typeof window !== "undefined") {
+        const sp = new URLSearchParams(window.location.search);
+        if (sp.get("id") !== d.report.id) {
+          const next = new URLSearchParams();
+          next.set("id", d.report.id);
+          if (mock) next.set("mock", "1");
+          window.history.replaceState(null, "", `${window.location.pathname}?${next.toString()}`);
+        }
+      }
+      return true;
+    }
+    setSaveState("error");
+    setSaveErr(res.error);
+    return false;
+  }, [d, style, exportOpts, mock]);
+
+  // Automatic local IndexedDB save on arrival (completed & partial reports) and debounced 600ms on edits.
   useEffect(() => {
     if (skipFirstSave.current) {
       skipFirstSave.current = false;
       return;
     }
-    setSaveState("saving");
     const delay = needsImmediateSave.current ? 0 : 600;
     needsImmediateSave.current = false;
-    const timer = setTimeout(async () => {
-      const res = await saveReportLocal({ doc: d, style, exportOptions: exportOpts, chat: msgs });
-      if (res.ok) {
-        setSaveState("saved");
-        setSaveErr("");
-        if (typeof window !== "undefined") {
-          const sp = new URLSearchParams(window.location.search);
-          if (sp.get("id") !== d.report.id) {
-            const next = new URLSearchParams();
-            next.set("id", d.report.id);
-            if (mock) next.set("mock", "1");
-            window.history.replaceState(null, "", `${window.location.pathname}?${next.toString()}`);
-          }
-        }
-      } else {
-        setSaveState("error");
-        setSaveErr(res.error);
-      }
+    setSaveState("saving");
+    const timer = setTimeout(() => {
+      void persistNow(false);
     }, delay);
     return () => clearTimeout(timer);
-  }, [d, style, exportOpts, msgs, mock]);
+  }, [persistNow]);
+
+  const onSaveAndClose = useCallback(async () => {
+    const ok = await persistNow(false);
+    if (ok) {
+      router.push("/awra/history");
+    }
+  }, [persistNow, router]);
+
+  const onExportLater = useCallback(async () => {
+    saveSettings({
+      defaultTemplate: style.template,
+      exportPrefs: {
+        format: exportOpts.format ?? "pdf",
+        includeSummary: style.showSummary,
+        includeToc: style.showToc,
+        includeMethodology: exportOpts.includeMethodology ?? true,
+        includeSources: style.showSources,
+        includeExcerpts: exportOpts.includeExcerpts ?? false,
+        includePageNumbers: exportOpts.includePageNumbers ?? true,
+        includeBranding: exportOpts.includeBranding ?? true,
+        orgName: exportOpts.orgName ?? "",
+      },
+    });
+    const ok = await persistNow(false);
+    if (ok) {
+      router.push("/awra/history?saved=later");
+    }
+  }, [persistNow, router, style, exportOpts]);
 
   const onCite = useCallback((n: number) => {
     setRight(true);
+    saveSettings({ workspaceSidebarOpen: true });
     setTab("sources");
     setActiveN(n);
     setTimeout(() => document.getElementById(`src-${n}`)?.scrollIntoView({ block: "nearest" }), 30);
   }, []);
+
   const jumpClaim = useCallback((id: string) => {
     const el = document.querySelector(`#report-doc [data-claims~="${id}"]`) as HTMLElement | null;
     el?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -100,17 +220,113 @@ export function ReportWorkspace({ report, saved, mock, host }: { report: Report;
       if (e.key === "Escape") setMenu(null);
       if (!(e.metaKey || e.ctrlKey) || typing) return;
       const k = e.key.toLowerCase();
-      if (k === "z") { e.preventDefault(); setHist((h) => (e.shiftKey ? redo(h) : undo(h))); }
-      else if (k === "b") { e.preventDefault(); setLeft((v) => !v); }
-      else if (k === "j") { e.preventDefault(); setRight((v) => !v); }
+      if (k === "z") {
+        e.preventDefault();
+        setHist((h) => (e.shiftKey ? redo(h) : undo(h)));
+      } else if (k === "s") {
+        e.preventDefault();
+        void persistNow(true);
+      } else if (k === "b") {
+        e.preventDefault();
+        setRight(true);
+        saveSettings({ workspaceSidebarOpen: true });
+        setTab("outline");
+      } else if (k === "j") {
+        e.preventDefault();
+        toggleWorkspaceSidebar();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [persistNow, toggleWorkspaceSidebar]);
+
+  useEffect(
+    () => () => {
+      ctl.current?.abort();
+      retryCtl.current?.abort();
+      setActivity({ active: false, stageIndex: 0 });
+    },
+    [setActivity],
+  );
+
+  // ---- Explicit Retry AI Analysis without re-scraping or re-searching ----
+  const retryAiAnalysis = useCallback(async () => {
+    if (retryingAi || lock.current || mock) return;
+    setRetryingAi(true);
+    setRetryStage("Restoring saved evidence…");
+    setAiErr("");
+    setActivity({ active: true, stageIndex: 6, stageLabel: "Retrying AI Analysis" });
+    const c = new AbortController();
+    retryCtl.current = c;
+    let nextReport: Report | null = null;
+    try {
+      const res = await fetch("/api/awra/retry", {
+        method: "POST",
+        signal: c.signal,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          report: d.report,
+          reportLength: d.report.reportLength ?? loadSettings().defaultLength,
+          customLength: d.report.customLength ?? loadSettings().defaultCustomLength,
+        }),
+      });
+      if (!res.ok || !res.body) {
+        const j = await res.json().catch(() => null);
+        throw new Error(j?.error?.message ?? `Retry request failed (${res.status})`);
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() ?? "";
+        for (const l of lines) {
+          if (!l.trim()) continue;
+          const ev = JSON.parse(l) as ProgressEvent;
+          if (ev.type === "stage") {
+            setRetryStage(ev.label);
+            setActivity({ active: true, stageIndex: 7, stageLabel: ev.label });
+          } else if (ev.type === "report") {
+            nextReport = ev.report;
+          } else if (ev.type === "error") {
+            setAiErr(ev.error.message);
+          }
+        }
+      }
+      if (nextReport) {
+        initial.current = nextReport;
+        commit({ ...d, report: recite(nextReport) });
+      }
+    } catch (e) {
+      setAiErr(c.signal.aborted ? "Retry AI Analysis cancelled." : e instanceof Error ? e.message : "Retry AI Analysis failed");
+    } finally {
+      setRetryingAi(false);
+      setRetryStage("");
+      setActivity({ active: false, stageIndex: 0 });
+    }
+  }, [retryingAi, mock, d, commit, setActivity]);
+
+  // Support explicit user-initiated Retry AI Analysis navigated from Saved Reports (?retry=1)
   useEffect(() => {
-    if (typeof window !== "undefined" && window.innerWidth < 1024) setLeft(false);
-  }, []);
-  useEffect(() => () => ctl.current?.abort(), []);
+    if (autoRetryOnOpen && !autoRetryTriggered.current && d.report.status === "partial" && !mock) {
+      autoRetryTriggered.current = true;
+      void retryAiAnalysis();
+    }
+  }, [autoRetryOnOpen, d.report.status, mock, retryAiAnalysis]);
+
+  const retryUi: RetryAnalysisUi | undefined =
+    d.report.status === "partial"
+      ? {
+          running: retryingAi,
+          stageLabel: retryStage,
+          disabledReason: mock ? MOCK_REASON : null,
+          onRetry: () => void retryAiAnalysis(),
+          onCancel: () => retryCtl.current?.abort(),
+        }
+      : undefined;
 
   // ---- AI-assisted section editing / regeneration: explicit action, one request ----
   const ai: AiUi = {
@@ -167,7 +383,12 @@ export function ReportWorkspace({ report, saved, mock, host }: { report: Report;
       }
     },
     cancel: () => ctl.current?.abort(),
-    accept: () => { if (pending) { commit(replaceBlocks(d, pending.secId, pending.blocks)); setPending(null); } },
+    accept: () => {
+      if (pending) {
+        commit(replaceBlocks(d, pending.secId, pending.blocks));
+        setPending(null);
+      }
+    },
     reject: () => setPending(null),
     canRestore: (id) => {
       const o = initial.current.sections.find((s) => s.id === id);
@@ -185,116 +406,512 @@ export function ReportWorkspace({ report, saved, mock, host }: { report: Report;
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
   };
-  const icon = "flex h-7 w-7 items-center justify-center rounded text-aw-muted hover:bg-aw-elevated hover:text-aw-fg disabled:opacity-30 disabled:hover:bg-transparent";
-  const lab = `${icon} w-auto gap-1.5 px-2 text-xs`;
+
+  const iconBtn =
+    "flex h-9 w-9 items-center justify-center rounded-md text-aw-muted transition-colors hover:bg-aw-elevated hover:text-aw-fg disabled:opacity-30 disabled:hover:bg-transparent";
+  const labBtn = `${iconBtn} w-auto gap-1.5 px-3 text-[14px] font-medium`;
   const visible = d.report.sections;
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden text-sm">
-      <header className="relative flex h-10 shrink-0 items-center gap-1 border-b px-2">
-        <button className={icon} onClick={() => setLeft((v) => !v)} aria-label="Toggle outline" title="Outline (⌘B)"><PanelLeft size={15} /></button>
-        <span className="shrink-0"><Wordmark /></span>
-        <ChevronRight size={12} className="mx-0.5 hidden shrink-0 text-aw-muted sm:inline" />
-        <span className="hidden min-w-0 items-center gap-1.5 truncate font-aw-mono text-xs text-aw-muted sm:flex"><Link2 size={12} className="shrink-0" /><span className="truncate">{host}</span></span>
-        {mock && <span title="Mock sample · no API calls" className="ml-1 hidden shrink-0 whitespace-nowrap rounded border border-aw-accent/50 px-1.5 py-0.5 text-[10px] leading-none text-aw-accent sm:inline">Mock</span>}
-        <span
-          title={saveErr || "Stored locally in this browser (IndexedDB)"}
-          className={`ml-1.5 hidden shrink-0 whitespace-nowrap text-[11px] xl:inline ${saveState === "error" ? "text-aw-accent" : "text-aw-muted"}`}
-        >
-          {saveState === "saving" ? "Saving…" : saveState === "saved" ? "Saved locally" : "Unable to save"}
-        </span>
-        <div className="ml-auto flex shrink-0 items-center gap-0.5">
-          <button className={lab} onClick={() => setEditing((v) => !v)} aria-pressed={editing} title={editing ? "Switch to preview" : "Edit report (free, no API use)"}>{editing ? <Eye size={14} /> : <Pencil size={14} />}<span className="hidden md:inline">{editing ? "Preview" : "Edit"}</span></button>
-          <button className={`${lab} hidden sm:flex`} onClick={() => { commit(addSection(d)); setEditing(true); }} title="Add section"><Plus size={14} /><span className="hidden md:inline">Section</span></button>
-          <button className={icon} disabled={!hist.past.length} onClick={() => setHist(undo)} aria-label="Undo" title="Undo (⌘Z)"><Undo2 size={14} /></button>
-          <button className={icon} disabled={!hist.future.length} onClick={() => setHist(redo)} aria-label="Redo" title="Redo (⇧⌘Z)"><Redo2 size={14} /></button>
-          <button className={lab} onClick={() => setMenu(menu === "style" ? null : "style")} aria-expanded={menu === "style"} title="Document style"><Palette size={14} /><span className="hidden md:inline">Style</span></button>
-          <button className={`${lab} hidden sm:flex`} onClick={copy} title="Copy report as Markdown">{copied ? <Check size={14} className="text-aw-accent" /> : <Copy size={14} />}<span className="hidden md:inline">{copied ? "Copied" : "Copy"}</span></button>
-          <button className={lab} onClick={() => setMenu("export")} title="Export PDF, Markdown, HTML, or JSON"><Download size={14} /><span className="hidden md:inline">Export</span></button>
-          <Link href="/awra/history" className={`${icon} hidden sm:flex`} aria-label="Research history" title="Research history"><History size={14} /></Link>
-          <Link href="/awra/settings" className={`${icon} hidden sm:flex`} aria-label="Settings" title="Settings"><Settings2 size={14} /></Link>
-          <ThemeToggle />
-          <button className={`${icon} hidden sm:flex`} onClick={() => { if (right && tab === "sources") setRight(false); else { setRight(true); setTab("sources"); } }} aria-label="Toggle sources panel" title="Sources panel"><Quote size={14} /></button>
-          <button className={`${icon} hidden sm:flex`} onClick={() => { if (right && tab === "chat") setRight(false); else { setRight(true); setTab("chat"); } }} aria-label="Toggle chat panel" title="Chat panel"><MessageSquare size={14} /></button>
-          <button className={icon} onClick={() => setRight((v) => !v)} aria-label="Toggle side panel" title="Side panel (⌘J)"><PanelRight size={15} /></button>
+    <div className="flex h-screen flex-col overflow-hidden text-[15px]">
+      <AppRightSidebar />
+
+      {/* Top Navigation + Workspace Action Header */}
+      <header className="relative z-30 shrink-0 border-b bg-aw-surface/92 px-3 py-2 backdrop-blur-md">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Left: Wordmark + host + live save status */}
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Wordmark />
+            <span className="hidden min-w-0 items-center gap-1.5 truncate font-aw-mono text-[13px] text-aw-muted md:flex">
+              <Link2 size={14} className="shrink-0" />
+              <span className="max-w-40 truncate">{host}</span>
+            </span>
+            {mock && (
+              <span
+                title="Mock sample · zero external API calls"
+                className="hidden shrink-0 whitespace-nowrap rounded border border-aw-accent/50 px-2 py-0.5 text-[11px] text-aw-accent sm:inline"
+              >
+                Mock
+              </span>
+            )}
+            <span
+              role="status"
+              aria-live="polite"
+              title={saveErr || (saveState === "saved" ? "Stored locally in browser IndexedDB" : "Saving to IndexedDB…")}
+              className={`hidden items-center gap-1.5 rounded-md border px-2.5 py-1 font-aw-mono text-[12px] 2xl:inline-flex ${
+                saveState === "error"
+                  ? "border-red-500/60 bg-red-500/10 text-red-400"
+                  : "bg-aw-bg/65 text-aw-muted"
+              }`}
+            >
+              {saveState === "saving" ? (
+                <>
+                  <Loader2 size={13} className="animate-spin text-aw-accent" />
+                  <span>Saving…</span>
+                </>
+              ) : saveState === "saved" ? (
+                <>
+                  <CheckCircle2 size={13} className="text-emerald-500" />
+                  <span>Saved{savedTime ? ` · ${savedTime}` : ""}</span>
+                </>
+              ) : (
+                <>
+                  <AlertCircle size={13} className="text-red-400" />
+                  <span>Save failed</span>
+                </>
+              )}
+            </span>
+          </div>
+
+          {/* Center: Compact Navigation Pill */}
+          <nav aria-label="Main navigation" className="mx-auto hidden items-center gap-1 rounded-lg border bg-aw-bg/70 p-1 xl:flex">
+            <Link href="/awra" className="inline-flex h-8 items-center gap-1.5 rounded px-2.5 text-[14px] text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+              <Plus size={16} />
+              <span>New Research</span>
+            </Link>
+            <Link href="/awra/saved" className="inline-flex h-8 items-center gap-1.5 rounded px-2.5 text-[14px] text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+              <BookmarkCheck size={16} />
+              <span>Saved Reports</span>
+            </Link>
+            <Link href="/awra/history" className="inline-flex h-8 items-center gap-1.5 rounded px-2.5 text-[14px] text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+              <History size={16} />
+              <span>History</span>
+            </Link>
+            <Link href="/awra/settings" className="inline-flex h-8 items-center gap-1.5 rounded px-2.5 text-[14px] text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+              <Settings2 size={16} />
+              <span>Settings</span>
+            </Link>
+          </nav>
+
+          {/* Right: Document Editing, Save, Save & Close, Export Later, Prominent Export PDF & Sidebar Controls */}
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              className={labBtn}
+              onClick={() => setEditing((v) => !v)}
+              aria-pressed={editing}
+              title={editing ? "Switch to preview" : "Edit report manually (0 API calls)"}
+            >
+              {editing ? <Eye size={17} /> : <Pencil size={17} />}
+              <span className="hidden sm:inline">{editing ? "Preview" : "Edit"}</span>
+            </button>
+            <button
+              type="button"
+              className={`${labBtn} hidden lg:flex`}
+              onClick={() => {
+                commit(addSection(d));
+                setEditing(true);
+              }}
+              title="Add section"
+            >
+              <Plus size={17} />
+              <span>Section</span>
+            </button>
+            <button type="button" className={iconBtn} disabled={!hist.past.length} onClick={() => setHist(undo)} aria-label="Undo" title="Undo (⌘Z)">
+              <Undo2 size={17} />
+            </button>
+            <button type="button" className={iconBtn} disabled={!hist.future.length} onClick={() => setHist(redo)} aria-label="Redo" title="Redo (⇧⌘Z)">
+              <Redo2 size={17} />
+            </button>
+            <button
+              type="button"
+              className={labBtn}
+              onClick={() => setMenu(menu === "style" ? null : "style")}
+              aria-expanded={menu === "style"}
+              title="Document template & typography"
+            >
+              <Palette size={17} />
+              <span className="hidden md:inline">Style</span>
+            </button>
+            <button type="button" className={`${iconBtn} hidden xl:flex`} onClick={copy} aria-label="Copy Markdown" title="Copy report as Markdown">
+              {copied ? <Check size={17} className="text-aw-accent" /> : <Copy size={17} />}
+            </button>
+
+            {/* Explicit Retry AI Analysis action for partial/evidence-only reports */}
+            {d.report.status === "partial" && (
+              <button
+                type="button"
+                disabled={retryingAi || mock}
+                onClick={() => void retryAiAnalysis()}
+                title={
+                  mock
+                    ? MOCK_REASON
+                    : `Retry AI Analysis using saved evidence (up to ${BUDGETS[d.report.depth]?.aiAttempts ?? 3} AI attempts · 0 page/search calls)`
+                }
+                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-amber-500/60 bg-amber-500/15 px-3 text-[14px] font-medium text-aw-fg transition-colors hover:bg-amber-500/25 disabled:opacity-45"
+              >
+                {retryingAi ? <Loader2 size={16} className="animate-spin text-aw-accent" /> : <RotateCw size={16} className="text-aw-accent" />}
+                <span>{retryingAi ? "Analysing…" : isEvidenceOnlyReport(d.report) ? "Retry AI Analysis" : "Re-run AI Analysis"}</span>
+              </button>
+            )}
+
+            {/* Explicit Save Report action */}
+            <button
+              type="button"
+              onClick={() => void persistNow(true)}
+              disabled={saveState === "saving"}
+              title={saveErr || "Save current report & edits locally in IndexedDB (⌘S)"}
+              className="inline-flex h-9 items-center gap-1.5 rounded-md border bg-aw-bg/75 px-3 text-[14px] font-medium text-aw-fg transition-colors hover:bg-aw-elevated disabled:opacity-50"
+            >
+              {saveState === "saving" ? (
+                <Loader2 size={16} className="animate-spin text-aw-accent" />
+              ) : saveState === "error" ? (
+                <AlertCircle size={16} className="text-red-400" />
+              ) : (
+                <Save size={16} className="text-aw-accent" />
+              )}
+              <span>{saveState === "saving" ? "Saving…" : saveState === "error" ? "Retry Save" : "Save Report"}</span>
+            </button>
+
+            {/* Explicit Save and Close action */}
+            <button
+              type="button"
+              onClick={() => void onSaveAndClose()}
+              disabled={saveState === "saving"}
+              title="Save report locally and go to Saved Reports"
+              className="hidden h-9 items-center gap-1.5 rounded-md border bg-aw-bg/75 px-3 text-[14px] font-medium text-aw-fg transition-colors hover:bg-aw-elevated md:inline-flex"
+            >
+              <FolderCheck size={16} />
+              <span>Save and Close</span>
+            </button>
+
+            {/* Explicit Export Later action */}
+            <button
+              type="button"
+              onClick={() => void onExportLater()}
+              disabled={saveState === "saving"}
+              title="Preserve report, template, and export settings in IndexedDB so you can export anytime later"
+              className="hidden h-9 items-center gap-1.5 rounded-md border bg-aw-bg/75 px-3 text-[14px] font-medium text-aw-fg transition-colors hover:bg-aw-elevated lg:inline-flex"
+            >
+              <FileClock size={16} />
+              <span>Export Later</span>
+            </button>
+
+            {/* Prominent Major Export PDF CTA */}
+            <button
+              type="button"
+              onClick={() => {
+                setExportOpts((prev) => ({ ...prev, format: "pdf" }));
+                setMenu("export");
+              }}
+              title="Open Export & PDF Preview workspace (PDF, Markdown, HTML, JSON)"
+              className="inline-flex h-10 items-center gap-2 rounded-md bg-aw-accent px-4 text-[15px] font-semibold text-white shadow-md shadow-black/20 transition-all hover:brightness-110"
+            >
+              <Download size={19} />
+              <span>Export PDF</span>
+            </button>
+
+            <ThemeToggle />
+            <button
+              type="button"
+              className={iconBtn}
+              onClick={() => setSidebarOpen((v) => !v)}
+              aria-label="Open saved reports drawer"
+              title="Saved reports drawer"
+            >
+              <BookmarkCheck size={18} />
+            </button>
+            <button
+              type="button"
+              className={iconBtn}
+              onClick={toggleWorkspaceSidebar}
+              aria-label="Toggle workspace sidebar"
+              aria-expanded={right}
+              title="Toggle document & sources sidebar (⌘J)"
+            >
+              <PanelRight size={19} />
+            </button>
+          </div>
         </div>
 
         {menu === "style" && (
-          <div className="absolute right-2 top-10 z-30 w-72 max-w-[calc(100vw-1rem)] space-y-3 rounded-lg border bg-aw-elevated p-3 text-xs shadow-xl shadow-black/30">
-            <div className="grid grid-cols-3 gap-1">{(Object.keys(TEMPLATES) as TemplateId[]).map((t) => (
-              <button key={t} onClick={() => setStyle({ ...style, template: t, font: TEMPLATES[t].font, accent: TEMPLATES[t].accent })} aria-pressed={style.template === t} className={`rounded border px-1 py-1.5 ${style.template === t ? "border-aw-accent" : ""}`}>
-                <span className="block text-[11px]" style={{ fontFamily: t === "academic" || t === "editorial" ? "Georgia, serif" : t === "technology" ? "ui-monospace, monospace" : undefined, color: TEMPLATES[t].accent }}>Aa</span>{TEMPLATES[t].label}</button>))}</div>
-            <div className="grid grid-cols-2 items-center gap-2">
-              <label>Accent <input type="color" value={style.accent} onChange={(e) => setStyle({ ...style, accent: e.target.value })} className="ml-1 h-5 w-8 bg-transparent align-middle" /></label>
-              <label>Font <select value={style.font} onChange={(e) => setStyle({ ...style, font: e.target.value as DocStyle["font"] })} className="ml-1 rounded border bg-aw-bg px-1"><option value="sans">Sans</option><option value="serif">Serif</option><option value="mono">Mono</option></select></label>
-              <label>Size <select value={style.size} onChange={(e) => setStyle({ ...style, size: e.target.value as DocStyle["size"] })} className="ml-1 rounded border bg-aw-bg px-1"><option value="sm">Small</option><option value="md">Medium</option><option value="lg">Large</option></select></label>
-              <label>Citations <select value={style.citation} onChange={(e) => setStyle({ ...style, citation: e.target.value as DocStyle["citation"] })} className="ml-1 rounded border bg-aw-bg px-1"><option value="list">List only</option><option value="key">Key claims</option><option value="full">Fully cited</option></select></label>
+          <div className="absolute right-3 top-14 z-40 w-80 max-w-[calc(100vw-1.5rem)] space-y-3.5 rounded-xl border bg-aw-elevated p-4 text-[14px] shadow-2xl shadow-black/40">
+            <div className="grid grid-cols-3 gap-1.5">
+              {(Object.keys(TEMPLATES) as TemplateId[]).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => updateStyle({ ...style, template: t, font: TEMPLATES[t].font, accent: TEMPLATES[t].accent })}
+                  aria-pressed={style.template === t}
+                  className={`rounded-md border px-2 py-2 text-[13px] ${
+                    style.template === t ? "border-aw-accent bg-aw-surface font-medium" : "hover:bg-aw-surface/60"
+                  }`}
+                >
+                  <span
+                    className="block text-[13px] font-semibold"
+                    style={{
+                      fontFamily: t === "academic" || t === "editorial" ? "Georgia, serif" : t === "technology" ? "ui-monospace, monospace" : undefined,
+                      color: TEMPLATES[t].accent,
+                    }}
+                  >
+                    Aa
+                  </span>
+                  {TEMPLATES[t].label}
+                </button>
+              ))}
             </div>
-            {([["showSummary", "Executive summary"], ["showToc", "Table of contents"], ["showSources", "Source appendix"]] as const).map(([k, l]) => (
-              <label key={k} className="flex items-center justify-between">{l}<input type="checkbox" checked={style[k]} onChange={(e) => setStyle({ ...style, [k]: e.target.checked })} className="accent-[#f54e00]" /></label>))}
-            <p className="text-[10px] text-aw-muted">Styling is local and uses no API requests.</p>
+            <div className="grid grid-cols-2 items-center gap-2.5 text-[13px]">
+              <label>
+                Accent{" "}
+                <input
+                  type="color"
+                  value={style.accent}
+                  onChange={(e) => updateStyle({ ...style, accent: e.target.value })}
+                  className="ml-1 h-6 w-9 bg-transparent align-middle"
+                />
+              </label>
+              <label>
+                Font{" "}
+                <select
+                  value={style.font}
+                  onChange={(e) => updateStyle({ ...style, font: e.target.value as DocStyle["font"] })}
+                  className="ml-1 h-7 rounded border bg-aw-bg px-1.5"
+                >
+                  <option value="sans">Sans</option>
+                  <option value="serif">Serif</option>
+                  <option value="mono">Mono</option>
+                </select>
+              </label>
+              <label>
+                Size{" "}
+                <select
+                  value={style.size}
+                  onChange={(e) => updateStyle({ ...style, size: e.target.value as DocStyle["size"] })}
+                  className="ml-1 h-7 rounded border bg-aw-bg px-1.5"
+                >
+                  <option value="sm">Small</option>
+                  <option value="md">Medium</option>
+                  <option value="lg">Large</option>
+                </select>
+              </label>
+              <label>
+                Citations{" "}
+                <select
+                  value={style.citation}
+                  onChange={(e) => updateStyle({ ...style, citation: e.target.value as DocStyle["citation"] })}
+                  className="ml-1 h-7 rounded border bg-aw-bg px-1.5"
+                >
+                  <option value="list">List only</option>
+                  <option value="key">Key claims</option>
+                  <option value="full">Fully cited</option>
+                </select>
+              </label>
+            </div>
+            {(
+              [
+                ["showSummary", "Executive summary"],
+                ["showToc", "Table of contents"],
+                ["showSources", "Source appendix"],
+              ] as const
+            ).map(([k, l]) => (
+              <label key={k} className="flex items-center justify-between text-[13px]">
+                {l}
+                <input
+                  type="checkbox"
+                  checked={style[k]}
+                  onChange={(e) => updateStyle({ ...style, [k]: e.target.checked })}
+                  className="h-4 w-4 accent-[#f54e00]"
+                />
+              </label>
+            ))}
+            <p className="text-[12px] text-aw-muted">Styling saves locally and consumes zero API requests.</p>
           </div>
         )}
       </header>
 
+      {/* Main Content + Right Collapsible Document & Sources Sidebar (Freed of Chat) */}
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        {left && (<>
-          <aside style={{ ["--lw" as string]: `${lw.w}px` }} className="flex max-h-[38vh] w-full shrink-0 flex-col border-b bg-aw-surface lg:max-h-none lg:w-[var(--lw)] lg:border-b-0">
-            <div className="m-2 flex gap-1">
-              <Link href="/awra" className="flex h-7 flex-1 items-center gap-1.5 rounded border px-2 text-xs hover:bg-aw-elevated"><Plus size={13} />New research</Link>
-              <Link href="/awra/history" className="flex h-7 items-center gap-1 rounded border px-2 text-xs text-aw-muted hover:bg-aw-elevated hover:text-aw-fg" title="Saved history"><History size={12} /></Link>
-              <Link href="/awra/settings" className="flex h-7 items-center gap-1 rounded border px-2 text-xs text-aw-muted hover:bg-aw-elevated hover:text-aw-fg lg:hidden" title="Settings"><Settings2 size={12} /></Link>
-            </div>
-            <div className="px-3 pb-1 pt-1 text-[10px] uppercase tracking-wider text-aw-muted">Outline</div>
-            <ol className="min-h-0 flex-1 overflow-y-auto px-1 text-xs">
-              {d.report.executiveSummary.text && <li><a href="#sec-summary" className="block truncate rounded px-2 py-1 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">Executive summary</a></li>}
-              {visible.map((s, i) => (
-                <li key={s.id}><a href={`#sec-${s.id}`} className={`flex items-center gap-1.5 truncate rounded px-2 py-1 hover:bg-aw-elevated ${d.hidden.includes(s.id) ? "text-aw-muted/50 line-through" : "text-aw-muted hover:text-aw-fg"}`}>
-                  <span className="font-aw-mono text-[10px] opacity-60">{i + 1}</span><span className="truncate">{s.heading}</span>{d.hidden.includes(s.id) && <EyeOff size={10} />}</a></li>))}
-              <li><a href="#sec-limitations" className="block truncate rounded px-2 py-1 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">Research limitations</a></li>
-              <li><a href="#sec-transparency" className="block truncate rounded px-2 py-1 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">Research transparency</a></li>
-              {style.showSources && <li><a href="#sec-sources" className="block truncate rounded px-2 py-1 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">Sources ({d.report.sources.length})</a></li>}
-            </ol>
-            <div className="border-t p-3 text-[11px] text-aw-muted">
-              <p className="mb-1 text-[10px] uppercase tracking-wider">Research</p>
-              <p>{d.report.modeLabel} · {d.report.depth}</p><p>{d.report.researchDate.slice(0, 10)}</p><p className="truncate">{d.report.websites.join(", ")}</p>
-              <p>{d.report.sources.length} sources · {d.report.claims.length} claims</p>{d.report.status === "partial" && <p className="text-aw-accent">Partial report</p>}
-              <p className={`mt-1 text-[10px] ${saveState === "error" ? "text-aw-accent" : ""}`}>
-                {saveState === "saving" ? "Saving…" : saveState === "saved" ? "Saved locally" : saveErr || "Unable to save"}
-              </p>
-            </div>
-          </aside><div className="hidden lg:contents"><Handle r={lw} /></div></>)}
-
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-aw-bg px-3 py-6" onClick={() => menu === "style" && setMenu(null)}>
-          {aiErr && <p role="alert" className="mx-auto mb-3 max-w-[44rem] text-xs text-aw-accent">{aiErr}</p>}
-          <ReportDocument d={d} style={style} editing={editing} activeN={activeN} onCite={onCite} commit={commit} ai={ai} />
+        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-3 py-7 sm:px-6" onClick={() => menu === "style" && setMenu(null)}>
+          {saveState === "error" && saveErr && (
+            <p role="alert" className="mx-auto mb-3 max-w-[50rem] rounded-md border border-red-500/60 bg-aw-surface p-3.5 text-[14px] text-red-400">
+              <strong>Local storage failed:</strong> {saveErr}
+            </p>
+          )}
+          {bannerNotice && (
+            <p role="status" className="mx-auto mb-3 max-w-[50rem] rounded-md border border-emerald-500/50 bg-aw-surface px-4 py-2.5 text-[14px] text-aw-fg">
+              {bannerNotice}
+            </p>
+          )}
+          {aiErr && (
+            <p role="alert" className="mx-auto mb-3 max-w-[50rem] rounded-md border border-aw-accent/50 bg-aw-surface p-3 text-[14px] text-aw-accent">
+              {aiErr}
+            </p>
+          )}
+          <ReportDocument
+            d={d}
+            style={style}
+            editing={editing}
+            activeN={activeN}
+            onCite={onCite}
+            commit={commit}
+            ai={ai}
+            retryUi={retryUi}
+          />
         </main>
 
-        {right && (<><Handle r={rw} />
-          <aside style={{ ["--rw" as string]: `${rw.w}px` }} className="flex max-h-[55vh] shrink-0 flex-col border-t bg-aw-surface lg:max-h-none lg:w-[var(--rw)] lg:border-t-0">
-            <div role="tablist" className="flex h-9 shrink-0 items-center gap-0.5 border-b px-1.5">
-              {([["sources", Quote, "Sources"], ["chat", MessageSquare, "Chat"], ["info", Info, "Research"]] as const).map(([id, Icon, l]) => (
-                <button key={id} role="tab" aria-selected={tab === id} onClick={() => setTab(id)} className={`flex h-6 items-center gap-1.5 rounded px-2 text-xs ${tab === id ? "bg-aw-elevated text-aw-fg" : "text-aw-muted hover:text-aw-fg"}`}><Icon size={12} />{l}</button>))}
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              {tab === "sources" && <SourcesTab d={d} activeN={activeN} setActiveN={setActiveN} commit={commit} jumpClaim={jumpClaim} />}
-              {tab === "chat" && <ChatTab d={d} mock={mock} msgs={msgs} setMsgs={setMsgs} activeN={activeN} onCite={onCite} insert={(h, segs) => { commit(insertSection(d, h, segmentsToBlocks(segs))); setEditing(false); }}
-                researchHref={(s) => `/awra/workspace?url=${encodeURIComponent(d.report.websites[0])}&mode=custom&depth=quick&q=${encodeURIComponent(s)}`} />}
-              {tab === "info" && <InfoTab d={d} />}
-            </div>
-          </aside></>)}
+        {right && (
+          <>
+            <Handle r={rw} />
+            <aside
+              aria-label="Report workspace sidebar"
+              style={{ ["--rw" as string]: `${rw.w}px` }}
+              className="flex max-h-[55vh] w-full shrink-0 flex-col border-t bg-aw-surface/94 backdrop-blur-md lg:max-h-none lg:w-[var(--rw)] lg:border-t-0"
+            >
+              <div role="tablist" className="flex h-12 shrink-0 items-center gap-1.5 border-b px-3">
+                {(
+                  [
+                    ["outline", ListTree, "Outline"],
+                    ["sources", Quote, `Sources (${d.report.sources.length})`],
+                    ["info", Info, "Document"],
+                  ] as const
+                ).map(([id, Icon, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === id}
+                    onClick={() => setTab(id)}
+                    className={`flex h-9 items-center gap-1.5 rounded-md px-3 text-[14px] transition-colors ${
+                      tab === id ? "bg-aw-elevated font-medium text-aw-fg" : "text-aw-muted hover:text-aw-fg"
+                    }`}
+                  >
+                    <Icon size={16} />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                {tab === "outline" && (
+                  <div className="flex h-full flex-col justify-between p-3.5 text-[14px]">
+                    <ol className="space-y-1">
+                      {d.report.executiveSummary.text && (
+                        <li>
+                          <a href="#sec-summary" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+                            Executive summary
+                          </a>
+                        </li>
+                      )}
+                      {(() => {
+                        let visIdx = 0;
+                        return visible.map((s) => {
+                          const isHid = d.hidden.includes(s.id);
+                          const anchor = !isHid ? `#section-${++visIdx}` : `#section-1`;
+                          return (
+                            <li key={s.id}>
+                              <a
+                                href={anchor}
+                                className={`flex items-center gap-2 truncate rounded-md px-2.5 py-1.5 hover:bg-aw-elevated ${
+                                  isHid ? "text-aw-muted/50 line-through" : "text-aw-fg/90 hover:text-aw-fg"
+                                }`}
+                              >
+                                <span className="font-aw-mono text-[12px] text-aw-muted">{isHid ? "—" : `${visIdx}.`}</span>
+                                <span className="truncate">{s.heading}</span>
+                                {isHid && <EyeOff size={13} />}
+                              </a>
+                            </li>
+                          );
+                        });
+                      })()}
+                      <li>
+                        <a href="#sec-limitations" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+                          Research limitations
+                        </a>
+                      </li>
+                      <li>
+                        <a href="#sec-transparency" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+                          Research transparency
+                        </a>
+                      </li>
+                      {style.showSources && (
+                        <li>
+                          <a href="#sec-sources" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+                            Sources ({d.report.sources.length})
+                          </a>
+                        </li>
+                      )}
+                    </ol>
+
+                    <div className="mt-4 space-y-2.5 rounded-lg border bg-aw-bg/60 p-3.5 text-[13px] text-aw-muted">
+                      <p className="font-medium text-aw-fg">
+                        {d.report.modeLabel} · {d.report.depth}
+                      </p>
+                      <p className="truncate font-aw-mono text-[12px]">{d.report.websites.join(", ")}</p>
+                      <p className={saveState === "error" ? "text-red-400" : ""}>
+                        {saveState === "saving"
+                          ? "Saving to browser IndexedDB…"
+                          : saveState === "saved"
+                            ? `Saved locally in IndexedDB${savedTime ? ` (${savedTime})` : ""}`
+                            : saveErr || "Storage error — not saved"}
+                      </p>
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => void onSaveAndClose()}
+                          className="inline-flex h-8 items-center gap-1.5 rounded border bg-aw-surface px-2.5 text-[13px] text-aw-fg hover:bg-aw-elevated"
+                        >
+                          <FolderCheck size={14} />
+                          <span>Save & Close</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void onExportLater()}
+                          className="inline-flex h-8 items-center gap-1.5 rounded border bg-aw-surface px-2.5 text-[13px] text-aw-fg hover:bg-aw-elevated"
+                        >
+                          <FileClock size={14} />
+                          <span>Export Later</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {tab === "sources" && (
+                  <SourcesTab d={d} activeN={activeN} setActiveN={setActiveN} commit={commit} jumpClaim={jumpClaim} />
+                )}
+                {tab === "info" && <InfoTab d={d} />}
+              </div>
+            </aside>
+          </>
+        )}
       </div>
 
       {menu === "export" && (
         <ExportDialog
           d={d}
           style={style}
-          chat={msgs}
           initialOpts={exportOpts}
           onOptsChange={(next) => {
             setExportOpts(next);
-            if (next.template !== style.template || next.accent !== style.accent) {
-              setStyle((prev) => ({ ...prev, template: next.template, accent: next.accent }));
+            saveSettings({
+              defaultTemplate: next.template,
+              exportPrefs: {
+                format: next.format,
+                includeSummary: next.includeSummary,
+                includeToc: next.includeToc,
+                includeMethodology: next.includeMethodology,
+                includeSources: next.includeSources,
+                includeExcerpts: next.includeExcerpts,
+                includePageNumbers: next.includePageNumbers,
+                includeBranding: next.includeBranding,
+                orgName: next.orgName,
+              },
+            });
+            if (
+              next.template !== style.template ||
+              next.accent !== style.accent ||
+              next.includeSummary !== style.showSummary ||
+              next.includeToc !== style.showToc ||
+              next.includeSources !== style.showSources
+            ) {
+              setStyle((prev) => ({
+                ...prev,
+                template: next.template,
+                accent: next.accent,
+                showSummary: next.includeSummary,
+                showToc: next.includeToc,
+                showSources: next.includeSources,
+              }));
             }
           }}
           onClose={() => setMenu(null)}

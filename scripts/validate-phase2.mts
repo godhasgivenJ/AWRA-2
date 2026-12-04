@@ -38,10 +38,11 @@ const { caches } = await import("../src/lib/awra/server/cache.ts"); caches.avail
 b = new Budget("quick");
 await assert.rejects(generate({ user: "x" }, b, { fetchImpl: mock as typeof fetch }), (e: AwraError) => e.code === "BUDGET_EXHAUSTED");
 assert.equal(b.used.ai, 2);
-// invalid credentials not retried; 400 stops
+// provider-specific 400 advances across eligible routes within budget rather than aborting on attempt 1
 caches.availability.clear();
-const bad = async () => ok({}, 400); b = new Budget("deep");
-await assert.rejects(generate({ user: "x" }, b, { fetchImpl: bad as typeof fetch }), (e: AwraError) => e.code === "INVALID_REQUEST"); assert.equal(b.used.ai, 1);
+const bad = async () => ok({ error: { message: "Unknown field", code: "INVALID_ARGUMENT" } }, 400); b = new Budget("deep");
+await assert.rejects(generate({ user: "x" }, b, { fetchImpl: bad as typeof fetch }), (e: AwraError) => e.code === "INVALID_REQUEST");
+assert.equal(b.used.ai, 4);
 
 // 3. Search normalization + budget
 const sMock = async () => ok({ results: [{ title: "T", url: "https://www.acme.com/p", content: "snip", score: 0.9, published_date: "2025-01-02" }] });

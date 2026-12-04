@@ -18,16 +18,68 @@
 }
 
 .awra, .awra[data-theme="dark"] {
-  --aw-bg: #14120b; --aw-surface: #1a1810; --aw-elevated: #26241b;
-  --aw-border: #36342a; --aw-fg: #edecec; --aw-muted: #8f8d85; --aw-accent: #f54e00;
+  --aw-bg: #14120b;
+  --aw-surface: #1b1911;
+  --aw-elevated: #26231a;
+  --aw-border: #38352a;
+  --aw-fg: #efeee9;
+  --aw-muted: #9a978e;
+  --aw-accent: #f54e00;
+  --aw-ascii-fg: 218, 213, 198;
+  --aw-ascii-bg: 20, 18, 11;
 }
-.awra[data-theme="light"] {
-  --aw-bg: #f7f7f4; --aw-surface: #f2f1ed; --aw-elevated: #e6e5e0;
-  --aw-border: #d9d8d2; --aw-fg: #26251e; --aw-muted: #77756d; --aw-accent: #f54e00;
+
+html[data-theme="light"] .awra, .awra[data-theme="light"] {
+  --aw-bg: #f6f5f0;
+  --aw-surface: #efeee8;
+  --aw-elevated: #e4e2da;
+  --aw-border: #d5d3c9;
+  --aw-fg: #22211a;
+  --aw-muted: #6c6a61;
+  --aw-accent: #e04800;
+  --aw-ascii-fg: 66, 64, 56;
+  --aw-ascii-bg: 246, 245, 240;
 }
-.awra { background: var(--aw-bg); color: var(--aw-fg); font-family: var(--font-aw-sans); }
-.awra *, .awra ::before, .awra ::after { border-color: var(--aw-border); }
-.aw-mono { font-family: var(--font-aw-mono-stack); }
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+.awra {
+  background: var(--aw-bg);
+  color: var(--aw-fg);
+  font-family: var(--font-aw-sans);
+  transition: background-color 280ms ease, color 280ms ease;
+}
+
+.awra *, .awra ::before, .awra ::after {
+  border-color: var(--aw-border);
+}
+
+.aw-mono {
+  font-family: var(--font-aw-mono-stack);
+}
+
 html[data-theme="dark"] body { background: #14120b; }
-html[data-theme="light"] body { background: #f7f7f4; }
+html[data-theme="light"] body { background: #f6f5f0; }
 body { margin: 0; }
+
+/* Restrained scroll-reveal entrance transitions */
+.aw-reveal {
+  opacity: 0;
+  transform: translateY(10px);
+  transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1), transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.aw-reveal.aw-visible {
+  opacity: 1;
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .aw-reveal {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
+  }
+}

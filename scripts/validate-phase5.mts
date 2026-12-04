@@ -105,26 +105,43 @@ assert.ok(!html.includes("<script"), "Executable scripts must never appear in ex
 assert.ok(html.includes("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"), "Untrusted content escaped");
 assert.ok(!html.includes("javascript:alert"), "Unsafe URL scheme stripped");
 assert.ok(!html.includes("image/svg+xml"), "SVG logo rejected");
-assert.ok(html.includes('href="#src-2"') && html.includes('href="https://acme.example/src_pricing"'));
+assert.ok(html.includes('href="#source-2"') && html.includes('href="https://acme.example/src_pricing"'));
 
 // 5. JSON export & validated import (no secrets leaked)
 process.env.GROQ_API_KEY = "SUPER_SECRET_KEY_DO_NOT_EXPORT";
-const chatLog = [
-  { role: "user" as const, text: "What is the Pro price?" },
-  { role: "assistant" as const, question: "What is the Pro price?", segments: [{ text: "$29 or $39 [1][2]", claimIds: ["clm_2", "clm_3"], kind: "fact" as const }], needsResearch: false, suggestion: "" },
-];
-const jsonText = exportJson(editedHist.present, style, { orgName: "TestOrg" }, chatLog);
+const jsonText = exportJson(editedHist.present, style, { orgName: "TestOrg" });
 assert.ok(!jsonText.includes("SUPER_SECRET_KEY_DO_NOT_EXPORT"));
 const parsedBundle = parseImportedJson(jsonText);
 assert.equal(parsedBundle.schemaVersion, "awra.report.v1");
 assert.equal(parsedBundle.doc.report.title, "Custom Edited Acme Report");
-assert.equal(parsedBundle.chat.length, 2);
 assert.throws(() => parseImportedJson("{not json}"), /not valid JSON/);
 assert.throws(() => parseImportedJson(JSON.stringify({ wrong: true })), /does not match/);
 
-// 6. IndexedDB saving, simulated refresh recovery, ID collision protection & history management
-const saveRes = await saveReportLocal({ doc: editedHist.present, style: { ...style, template: "academic" }, exportOptions: { orgName: "TestOrg" }, chat: chatLog });
+// Verify PDF export reflects edited report title & section visibility
+const editedPdfBlob = await generatePdfBlob(editedHist.present, style, { orgName: "TestOrg" }, fontDir);
+const editedPdfProxy = await getDocumentProxy(new Uint8Array(await editedPdfBlob.arrayBuffer()));
+const editedPdfText = (await extractText(editedPdfProxy, { mergePages: false })).text.join("\n");
+assert.ok(editedPdfText.includes("Custom Edited Acme Report"), "PDF must render latest edited report title");
+assert.ok(!editedPdfText.includes("Limits and performance"), "PDF must omit hidden sections");
+
+// 6. IndexedDB saving (complete + partial reports), simulated refresh recovery, ID collision protection & history management
+const saveRes = await saveReportLocal({
+  doc: { ...editedHist.present, report: { ...editedHist.present.report, reportLength: "detailed", question: "Compare Pro vs Enterprise billing" } },
+  style: { ...style, template: "academic" },
+  exportOptions: { orgName: "TestOrg", includePageNumbers: true },
+});
 assert.equal(saveRes.ok, true);
+
+const partialSample = {
+  ...MOCK_REPORT,
+  id: "rpt_partial_test_01",
+  title: "Partial Evidence-Only Report",
+  status: "partial" as const,
+  analysisStatus: "evidence_only" as const,
+  partialReason: "AI analysis unavailable (MODEL_OVERLOADED)",
+};
+const partialSaveRes = await saveReportLocal({ doc: newHist(partialSample).present, style });
+assert.equal(partialSaveRes.ok, true);
 
 // Simulate full browser refresh by closing & resetting Dexie singleton
 resetLocalDbForTest();
@@ -132,8 +149,16 @@ const recovered = await getSavedReport(MOCK_REPORT.id);
 assert.ok(recovered, "Saved report recovered after simulated refresh");
 assert.equal(recovered.title, "Custom Edited Acme Report");
 assert.equal(recovered.style.template, "academic");
+assert.equal(recovered.reportLength, "detailed");
+assert.equal(recovered.question, "Compare Pro vs Enterprise billing");
+assert.equal(recovered.exportOptions?.orgName, "TestOrg");
 assert.deepEqual(recovered.doc.hidden, ["sec_3_limits"]);
-assert.equal(recovered.chat.length, 2);
+
+const recoveredPartial = await getSavedReport("rpt_partial_test_01");
+assert.ok(recoveredPartial && recoveredPartial.status === "partial" && recoveredPartial.analysisStatus === "evidence_only");
+assert.equal((await listSavedReports({ status: "partial" })).length, 1);
+assert.equal((await listSavedReports({ status: "complete" })).length, 1);
+await deleteSavedReport("rpt_partial_test_01");
 
 // History search, filter, rename, duplicate, collision-safe import & delete
 assert.equal((await listSavedReports({ query: "acme.example" })).length, 1);
@@ -168,12 +193,36 @@ const store = new Map<string, string>();
     setItem: (k: string, v: string) => { store.set(k, v); },
   },
 };
-saveSettings({ defaultMode: "competitor", defaultDepth: "deep", defaultTemplate: "editorial", defaultTone: "Executive" });
+saveSettings({
+  defaultMode: "competitor",
+  defaultDepth: "deep",
+  defaultLength: "comprehensive",
+  defaultTemplate: "editorial",
+  defaultTone: "Executive",
+  sidebarOpen: true,
+  workspaceSidebarOpen: false,
+  exportPrefs: {
+    format: "pdf",
+    includeSummary: true,
+    includeToc: true,
+    includeMethodology: false,
+    includeSources: true,
+    includeExcerpts: true,
+    includePageNumbers: true,
+    includeBranding: false,
+    orgName: "Acme Strategy",
+  },
+});
 const loadedPrefs = loadSettings();
 assert.equal(loadedPrefs.defaultMode, "competitor");
 assert.equal(loadedPrefs.defaultDepth, "deep");
+assert.equal(loadedPrefs.defaultLength, "comprehensive");
 assert.equal(loadedPrefs.defaultTemplate, "editorial");
 assert.equal(loadedPrefs.defaultTone, "Executive");
+assert.equal(loadedPrefs.sidebarOpen, true);
+assert.equal(loadedPrefs.workspaceSidebarOpen, false);
+assert.equal(loadedPrefs.exportPrefs.orgName, "Acme Strategy");
+assert.equal(loadedPrefs.exportPrefs.includeBranding, false);
 
 resetLocalDbForTest();
 console.log("phase5 validation OK");
