@@ -217,10 +217,64 @@ class ProviderHealthStore {
   }
 }
 
+/** Freshness window for reusing a recent real provider success without making an extra probe request. */
+export const FRESH_HEALTH_TTL_MS = 5 * 60_000;
+
+/**
+ * Process-local sliding 60-second token-per-minute (TPM) tracker per provider/model.
+ * Prevents firing back-to-back requests (e.g. Groq free-tier 8,000 TPM) that collectively exceed
+ * the rate window even when each individual request fits on its own.
+ */
+class TokenWindowTracker {
+  private entries = new Map<string, { at: number; tokens: number }[]>();
+
+  private prune(key: string, windowMs: number, now: number): { at: number; tokens: number }[] {
+    const cutoff = now - windowMs;
+    const list = (this.entries.get(key) ?? []).filter((e) => e.at > cutoff);
+    if (list.length) this.entries.set(key, list);
+    else this.entries.delete(key);
+    return list;
+  }
+
+  recordUsage(key: string, tokens: number, at = Date.now()) {
+    if (!Number.isFinite(tokens) || tokens <= 0) return;
+    const list = this.prune(key, 60_000, at);
+    list.push({ at, tokens: Math.ceil(tokens) });
+    this.entries.set(key, list);
+  }
+
+  usedInWindow(key: string, windowMs = 60_000, now = Date.now()): number {
+    return this.prune(key, windowMs, now).reduce((sum, e) => sum + e.tokens, 0);
+  }
+
+  /** Returns milliseconds until enough prior window entries expire so `used + needed <= limit` (0 if already fits). */
+  msUntilCapacity(key: string, limit: number, needed: number, windowMs = 60_000, now = Date.now()): number {
+    const list = this.prune(key, windowMs, now);
+    let total = list.reduce((sum, e) => sum + e.tokens, 0);
+    if (total + needed <= limit) return 0;
+    const sorted = [...list].sort((a, b) => a.at - b.at);
+    for (const item of sorted) {
+      total -= item.tokens;
+      if (total + needed <= limit) {
+        return Math.max(1_000, item.at + windowMs - now);
+      }
+    }
+    return sorted.length ? Math.max(1_000, sorted[sorted.length - 1].at + windowMs - now) : windowMs;
+  }
+
+  clear() {
+    this.entries.clear();
+  }
+}
+
 const H = 3600_000;
 const availability = new TtlCache<{ reason: string }>(80, 5 * 60_000);
 export const providerHealth = new ProviderHealthStore();
-availability.onClear(() => providerHealth.clear());
+export const tokenWindow = new TokenWindowTracker();
+availability.onClear(() => {
+  providerHealth.clear();
+  tokenWindow.clear();
+});
 
 export const caches = {
   extraction: new TtlCache<unknown>(100, 6 * H),

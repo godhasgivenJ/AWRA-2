@@ -16,7 +16,8 @@ export type ErrorCode =
   | "INVALID_REQUEST"
   | "REQUEST_TOO_LARGE"
   | "MODEL_UNAVAILABLE"
-  | "MALFORMED_JSON";
+  | "MALFORMED_JSON"
+  | "PLAN_ENTITY_MISMATCH";
 
 export type ErrorMeta = {
   provider?: string;

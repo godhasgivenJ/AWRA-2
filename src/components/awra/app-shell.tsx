@@ -67,7 +67,7 @@ export function AppHeader({ rightExtra }: { rightExtra?: React.ReactNode }) {
 
         {/* CENTER: Plain text primary navigation */}
         <nav aria-label="Main navigation" className="hidden items-center gap-8 md:flex">
-          <Link href="/awra" aria-current={isHome ? "page" : undefined} className={navLink(isHome)}>
+          <Link href={isHome ? "/awra" : "/awra?new=1"} aria-current={isHome ? "page" : undefined} className={navLink(isHome)}>
             Research
           </Link>
           <Link href="/awra/saved" aria-current={isSaved ? "page" : undefined} className={navLink(isSaved)}>
@@ -109,7 +109,7 @@ export function AppHeader({ rightExtra }: { rightExtra?: React.ReactNode }) {
         >
           <div className="flex flex-col">
             <Link
-              href="/awra"
+              href={isHome ? "/awra" : "/awra?new=1"}
               onClick={() => setMobileOpen(false)}
               className={`rounded-md px-3 py-2.5 text-[15px] ${isHome ? "font-medium text-aw-fg" : "text-aw-muted hover:text-aw-fg"}`}
             >

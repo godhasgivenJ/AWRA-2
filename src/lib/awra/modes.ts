@@ -1962,6 +1962,8 @@ export function buildPlan(
         : `${def.label} of ${subjectLabel}`;
 
   return {
+    sessionId: req.sessionId,
+    contextKey: req.contextKey,
     objective: canonicalObjectiveLine,
     mode: req.mode,
     modeLabel: def.label,
@@ -1990,4 +1992,134 @@ export function buildPlan(
       def.disclaimer ?? "",
     ].filter(Boolean),
   };
+}
+
+const EXPLICIT_DOMAIN_RE = /\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|org|net|io|ai|app|dev|co|gov|edu|xyz|me|tv|gg|cloud|tech|example))\b/gi;
+
+function normalizeSiteIdentity(raw: string): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const u = new URL(withScheme);
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    const path = u.pathname.replace(/\/+$/, "").toLowerCase();
+    return `${host}${path}`;
+  } catch {
+    return trimmed.toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/+$/, "");
+  }
+}
+
+/**
+ * Validates that a research plan (or incoming Stage 2 edits) actually belongs to the submitted target URL(s).
+ * Catches cross-session context leakage (e.g. a stale YouTube plan attached to grok.com, or github.com/alice
+ * attached to github.com/bob) BEFORE displaying Stage 2 or initiating any availability probe/crawl/search.
+ * Supports legitimate aliases, redirects, multi-website comparisons, and hosted profile display names.
+ */
+export function validatePlanEntityConsistency(
+  submittedSites: string[],
+  candidate: {
+    sites?: string[];
+    targetSubject?: string;
+    objective?: string;
+    targetEntities?: TargetEntity[];
+    searchQueries?: string[];
+  },
+): { valid: true } | { valid: false; reasons: string[] } {
+  const cleanSites = submittedSites.map((s) => s.trim()).filter(Boolean);
+  if (!cleanSites.length) return { valid: true };
+
+  const reasons: string[] = [];
+  const expectedEntities = cleanSites.map((u) => resolveEntityInfo(u));
+  const expectedIdentities = cleanSites.map(normalizeSiteIdentity);
+  const expectedDomains = new Set(expectedEntities.map((e) => e.domain.toLowerCase()));
+  const expectedDomainStems = new Set(
+    expectedEntities.flatMap((e) => {
+      const stem = e.domain.split(".")[0]?.toLowerCase() ?? "";
+      return [
+        e.name.toLowerCase(),
+        ...(stem.length >= 2 ? [stem] : []),
+        ...(e.handle ? [e.handle.toLowerCase()] : []),
+        ...e.terms.map((t) => t.toLowerCase()),
+        ...(e.hostPlatform ? [e.hostPlatform.toLowerCase()] : []),
+      ];
+    }),
+  );
+
+  // 1. Submitted URL set vs Plan URL set (distinguishes domains AND distinct paths on the same domain)
+  if (candidate.sites && candidate.sites.length > 0) {
+    const planIdentities = candidate.sites.map(normalizeSiteIdentity).filter(Boolean);
+    const sameCount = planIdentities.length === expectedIdentities.length;
+    const allMatch = sameCount && expectedIdentities.every((id) => planIdentities.includes(id));
+    if (!allMatch) {
+      reasons.push(`Plan target URLs (${planIdentities.join(", ")}) do not match current target URLs (${expectedIdentities.join(", ")})`);
+    }
+  }
+
+  // 2. Resolved targetEntities domain & hosted path prefix check
+  if (candidate.targetEntities && candidate.targetEntities.length > 0) {
+    const planPrimary = candidate.targetEntities[0];
+    const expPrimary = expectedEntities[0];
+    if (planPrimary.domain.toLowerCase() !== expPrimary.domain.toLowerCase()) {
+      reasons.push(`Plan primary entity domain (${planPrimary.domain}) does not match current target (${expPrimary.domain})`);
+    } else if (
+      (planPrimary.scopedPathPrefix ?? "").toLowerCase() !== (expPrimary.scopedPathPrefix ?? "").toLowerCase()
+    ) {
+      reasons.push(
+        `Plan entity path (${planPrimary.scopedPathPrefix || "/"}) does not match current target path (${expPrimary.scopedPathPrefix || "/"})`,
+      );
+    }
+  }
+
+  // 3. Explicit foreign domain mention inside objective or targetSubject (e.g. "YouTube (youtube.com)" on grok.com)
+  const headerText = `${candidate.targetSubject ?? ""} ${candidate.objective ?? ""}`;
+  const foundDomains = [...headerText.matchAll(EXPLICIT_DOMAIN_RE)].map((m) => m[1].toLowerCase().replace(/^www\./, ""));
+  for (const dom of foundDomains) {
+    const matchesSubmitted = [...expectedDomains].some((ed) => ed === dom || ed.endsWith(`.${dom}`) || dom.endsWith(`.${ed}`));
+    if (!matchesSubmitted) {
+      reasons.push(`Plan objective/subject references foreign domain "${dom}" unrelated to ${expectedIdentities[0]}`);
+      break;
+    }
+  }
+
+  // 4. Stale unrelated targetSubject on a standalone website (non-platform-hosted)
+  const rawSubject = (candidate.targetSubject ?? "").trim();
+  const expPrimary = expectedEntities[0];
+  if (rawSubject && !expPrimary.isPlatformHosted) {
+    const subjLow = rawSubject.toLowerCase();
+    const subjWords = subjLow.split(/[^a-z0-9]+/).filter((w) => w.length >= 2);
+    const overlapsExpected =
+      expectedDomainStems.has(subjLow) ||
+      subjWords.some((w) => expectedDomainStems.has(w) || [...expectedDomainStems].some((s) => s.length >= 3 && (s.includes(w) || w.includes(s))));
+    if (!overlapsExpected) {
+      // Allow legitimate aliases when the objective or queries ALSO reference the submitted domain/entity;
+      // reject when neither objective nor queries reference the current target (classic stale session leak like "YouTube" on grok.com)!
+      const objAndQueriesLow = `${candidate.objective ?? ""} ${(candidate.searchQueries ?? []).join(" ")}`.toLowerCase();
+      const mentionsExpected = [...expectedDomainStems].some((s) => s.length >= 3 && objAndQueriesLow.includes(s));
+      if (!mentionsExpected) {
+        reasons.push(`Plan subject "${rawSubject}" does not match current target "${expPrimary.name}" (${expPrimary.domain})`);
+      }
+    }
+  }
+
+  // 5. All search queries anchored to a foreign quoted entity with zero reference to any expected entity
+  const queries = (candidate.searchQueries ?? []).filter((q) => q.trim().length > 0);
+  if (queries.length >= 2) {
+    const anyQueryMentionsExpected = queries.some((q) => {
+      const ql = q.toLowerCase();
+      return [...expectedDomainStems].some((s) => s.length >= 3 && ql.includes(s));
+    });
+    const quotedAnchors = queries
+      .map((q) => /^"([^"]{2,50})"/.exec(q.trim())?.[1]?.toLowerCase())
+      .filter((a): a is string => Boolean(a));
+    if (!anyQueryMentionsExpected && quotedAnchors.length >= 2) {
+      const foreignAnchor = quotedAnchors[0];
+      const matchesSubj = rawSubject && foreignAnchor === rawSubject.toLowerCase() && expPrimary.isPlatformHosted;
+      if (!matchesSubj) {
+        reasons.push(`Plan search queries are anchored to "${quotedAnchors[0]}" instead of "${expPrimary.name}" (${expPrimary.domain})`);
+      }
+    }
+  }
+
+  return reasons.length === 0 ? { valid: true } : { valid: false, reasons };
 }

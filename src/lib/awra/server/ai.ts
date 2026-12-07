@@ -1,7 +1,14 @@
 import { Budget } from "./budget.ts";
-import { caches, providerHealth } from "./cache.ts";
+import { caches, FRESH_HEALTH_TTL_MS, providerHealth, tokenWindow } from "./cache.ts";
 import { configFingerprint, env, openrouterModelApproved, verifyGeminiModel, verifyGroqModel } from "./env.ts";
 import { AwraError, isAwraError, sanitizeErrorText, type ErrorCode } from "./errors.ts";
+
+export const GROQ_FREE_TPM_LIMIT = 8_000;
+export const GROQ_SAFE_TPM_CEILING = 7_650;
+
+export function estimatePromptTokens(system: string | undefined, user: string): number {
+  return Math.ceil(((system?.length ?? 0) + user.length) / 3.4) + 140;
+}
 
 export type ProviderId = "gemini" | "groq" | "openrouter";
 
@@ -476,14 +483,17 @@ async function callGroq(
   attempt: number,
 ): Promise<Raw> {
   const isReasoning = /gpt-oss|deepseek-r1|qwen.*qwq/i.test(model);
-  // Conservative token estimate (~3.4 chars/token + message framing overhead) to stay strictly under Groq's 8,000 TPM limit
-  const estInputTokens = Math.ceil(((r.system?.length ?? 0) + userPrompt.length) / 3.4) + 140;
+  // Conservative token estimate (~3.4 chars/token + message framing overhead) + rolling 60s TPM window check
+  const estInputTokens = estimatePromptTokens(r.system, userPrompt);
   const isFreeGptOss = env.freeTierOnly() && /gpt-oss-120b/i.test(model);
+  const usedInWindow = isFreeGptOss ? tokenWindow.usedInWindow(`groq:${model}`) : 0;
+  const remainingTpm = isFreeGptOss ? Math.max(0, GROQ_SAFE_TPM_CEILING - usedInWindow) : 12_000;
   const safeHeadroom = isFreeGptOss
-    ? Math.max(900, Math.min(3400, 7600 - estInputTokens))
+    ? Math.max(32, Math.min(3400, remainingTpm - estInputTokens))
     : 6000;
   const requested = r.maxOutputTokens ?? 1500;
-  const maxTokens = Math.min(isReasoning ? Math.max(requested, 2200) : requested, safeHeadroom);
+  const desired = isReasoning && requested > 64 ? Math.max(requested, 2200) : requested;
+  const maxTokens = Math.max(16, Math.min(desired, safeHeadroom));
   const useJsonObject = !!r.json && !plainJsonFallback && !caches.schemaCompat.get(`groq:${model}`);
 
   const messages = [
@@ -1126,12 +1136,69 @@ export async function generate(
     for (let localTry = 0; localTry < 2; localTry++) {
       if (localTry > 0 && !budget.canUse("ai")) break;
 
+      let userPrompt = r.userForProvider
+        ? r.userForProvider({ provider: route.provider, model: u.model, maxInputChars: activeMaxInputChars })
+        : r.user;
+
+      // Token-aware pre-flight guard for Groq's free-tier 8,000 TPM ceiling:
+      // Prevent predictable oversized single requests AND cumulative back-to-back TPM window overruns BEFORE sending!
+      const isFreeGroqTpm = route.provider === "groq" && env.freeTierOnly() && /gpt-oss-120b/i.test(u.model);
+      if (isFreeGroqTpm) {
+        let estIn = estimatePromptTokens(r.system, userPrompt);
+        const minUsefulOut = r.json ? 950 : Math.min(r.maxOutputTokens ?? 32, 64);
+        const usedInMin = tokenWindow.usedInWindow(pmKey);
+
+        // 1. If the single prompt leaves insufficient output headroom, proactively tighten compaction before firing!
+        const availableSingle = Math.max(0, GROQ_SAFE_TPM_CEILING - usedInMin - minUsefulOut);
+        if (r.userForProvider && estIn > availableSingle && availableSingle >= 1_200) {
+          const tighterChars = Math.max(4_200, Math.floor((availableSingle - Math.ceil((r.system?.length ?? 0) / 3.4) - 180) * 3.2));
+          if (tighterChars < activeMaxInputChars) {
+            activeMaxInputChars = tighterChars;
+            userPrompt = r.userForProvider({ provider: route.provider, model: u.model, maxInputChars: activeMaxInputChars });
+            estIn = estimatePromptTokens(r.system, userPrompt);
+          }
+        }
+
+        // 2. If cumulative rolling-minute usage + this request still exceeds Groq's 8,000 TPM ceiling,
+        //    skip firing a doomed 429 request and immediately advance to next eligible provider (or report cooldown)!
+        const projectedTotal = usedInMin + estIn + minUsefulOut;
+        if (projectedTotal > GROQ_SAFE_TPM_CEILING) {
+          const waitMs =
+            usedInMin > 0
+              ? tokenWindow.msUntilCapacity(pmKey, GROQ_SAFE_TPM_CEILING, estIn + minUsefulOut)
+              : 0;
+          const reasonMsg =
+            usedInMin > 0
+              ? `groq (${u.model}): predicted TPM window overrun (${usedInMin} used + ~${estIn + minUsefulOut} needed > ${GROQ_FREE_TPM_LIMIT} TPM)`
+              : `groq (${u.model}): single request (~${estIn + minUsefulOut} tokens) exceeds ${GROQ_FREE_TPM_LIMIT} TPM allowance`;
+          const preErr = new AwraError(usedInMin > 0 ? "RATE_LIMITED" : "REQUEST_TOO_LARGE", reasonMsg, {
+            provider: "groq",
+            model: u.model,
+            providerCode: usedInMin > 0 ? "TPM_WINDOW_PRECHECK" : "REQUEST_TOO_LARGE_PRECHECK",
+            retryAfterMs: waitMs > 0 ? waitMs : undefined,
+            scope: usedInMin > 0 ? "model" : "request",
+          });
+          last = preErr;
+          if (waitMs > 0) {
+            providerHealth.recordFailure({
+              key: pmKey,
+              provider: "groq",
+              model: u.model,
+              category: "TPM_WINDOW_PRECHECK",
+              status: "rate_limited",
+              cooldownMs: waitMs,
+              outcome: reasonMsg,
+              configTag: configFingerprint(u.secret, u.model),
+            });
+          }
+          budget.warnings.push(`${reasonMsg}; skipped doomed request and trying next eligible provider`);
+          break;
+        }
+      }
+
       budget.consume("ai"); // throws BUDGET_EXHAUSTED before exceeding limit
       if (route.provider === "gemini") geminiAttemptsUsed++;
       const attemptNo = budget.used.ai;
-      const userPrompt = r.userForProvider
-        ? r.userForProvider({ provider: route.provider, model: u.model, maxInputChars: activeMaxInputChars })
-        : r.user;
       budget.addEstimatedTokens((r.system?.length ?? 0) + userPrompt.length);
 
       const ctl = new AbortController();
@@ -1193,6 +1260,11 @@ export async function generate(
         providerHealth.recordSuccess(pmKey, route.provider, u.model, latencyMs, configFingerprint(u.secret, u.model));
         providerHealth.clearProviderCooldown(`${route.provider}:*`, route.provider, configFingerprint(u.secret));
         caches.availability.delete(route.provider);
+        const recordedTokens =
+          raw.usage?.total ??
+          (raw.usage?.input ?? estimatePromptTokens(r.system, userPrompt)) +
+            (raw.usage?.output ?? Math.ceil(raw.text.length / 3.5));
+        tokenWindow.recordUsage(pmKey, recordedTokens);
 
         attempts.push({
           attempt: attemptNo,
@@ -1318,4 +1390,422 @@ export async function generate(
   }
 
   throw new AwraError("MISSING_API_KEY", `No eligible free-tier AI provider available. ${skipped.join("; ")}`);
+}
+
+// ============================================================================
+// Pre-Research & Pre-Synthesis Fail-Fast Availability Gate (AWRA V3.2.6)
+// ============================================================================
+
+export type AvailabilityRouteInfo = {
+  slotId: string;
+  provider: ProviderId;
+  label: string;
+  model: string;
+  freshHealthy: boolean;
+  usedTokensInMinute: number;
+};
+
+export type AvailabilitySnapshot = {
+  hasConfigured: boolean;
+  eligibleRoutes: AvailabilityRouteInfo[];
+  freshHealthyRoute?: AvailabilityRouteInfo;
+  blockedReasons: string[];
+  soonestRetryAfterSeconds?: number;
+  primaryBlockingCode: ErrorCode;
+};
+
+/**
+ * Step 1 & Step 2 (ZERO external API calls): inspects configured providers, model eligibility,
+ * recent healthy timestamps, active cooldowns, rate-limit reset times, and rolling TPM allowances
+ * in strict routing priority order (Gemini -> Groq -> OpenRouter).
+ */
+export function evaluateProviderAvailability(opts: { providers?: string[]; freshTtlMs?: number; minGroqTokens?: number } = {}): AvailabilitySnapshot {
+  const routes = buildRoutes();
+  const freshTtl = opts.freshTtlMs ?? FRESH_HEALTH_TTL_MS;
+  const minGroqNeeded = opts.minGroqTokens ?? 1_500;
+  const now = Date.now();
+
+  let hasConfigured = false;
+  const eligibleRoutes: AvailabilityRouteInfo[] = [];
+  const blockedReasons: string[] = [];
+  let soonestRetryMs: number | undefined;
+  const blockCodes: ErrorCode[] = [];
+
+  for (const route of routes) {
+    if (opts.providers && !opts.providers.includes(route.provider)) continue;
+    const u = route.usable();
+    if (!u.ok) {
+      blockedReasons.push(`${route.label}: ${u.reason}`);
+      continue;
+    }
+    hasConfigured = true;
+    const pmKey = `${route.provider}:${u.model}`;
+    const credTag = configFingerprint(u.secret);
+    const modelTag = configFingerprint(u.secret, u.model);
+
+    const provBlock = providerHealth.isBlocked(`${route.provider}:*`, credTag);
+    if (provBlock.blocked) {
+      const sec = provBlock.retryAfterMs ? Math.ceil(provBlock.retryAfterMs / 1000) : undefined;
+      if (provBlock.retryAfterMs && (!soonestRetryMs || provBlock.retryAfterMs < soonestRetryMs)) {
+        soonestRetryMs = provBlock.retryAfterMs;
+      }
+      blockedReasons.push(`${route.label} (${u.model}): ${provBlock.reason}${sec ? ` (${sec}s cooldown)` : ""}`);
+      blockCodes.push(
+        provBlock.reason === "INVALID_CREDENTIALS"
+          ? "INVALID_CREDENTIALS"
+          : provBlock.reason === "RATE_LIMITED"
+            ? "RATE_LIMITED"
+            : provBlock.reason === "QUOTA_EXHAUSTED"
+              ? "QUOTA_EXHAUSTED"
+              : "PROVIDER_UNAVAILABLE",
+      );
+      continue;
+    }
+
+    const modelBlock = providerHealth.isBlocked(pmKey, modelTag);
+    if (modelBlock.blocked) {
+      const sec = modelBlock.retryAfterMs ? Math.ceil(modelBlock.retryAfterMs / 1000) : undefined;
+      if (modelBlock.retryAfterMs && (!soonestRetryMs || modelBlock.retryAfterMs < soonestRetryMs)) {
+        soonestRetryMs = modelBlock.retryAfterMs;
+      }
+      blockedReasons.push(`${route.label} (${u.model}): ${modelBlock.reason}${sec ? ` (${sec}s cooldown)` : ""}`);
+      blockCodes.push(
+        modelBlock.reason === "MODEL_UNAVAILABLE"
+          ? "MODEL_UNAVAILABLE"
+          : modelBlock.reason === "MODEL_OVERLOADED"
+            ? "MODEL_OVERLOADED"
+            : modelBlock.reason === "RATE_LIMITED" || modelBlock.reason === "TPM_WINDOW_PRECHECK"
+              ? "RATE_LIMITED"
+              : modelBlock.reason === "QUOTA_EXHAUSTED"
+                ? "QUOTA_EXHAUSTED"
+                : modelBlock.reason === "TIMEOUT"
+                  ? "TIMEOUT"
+                  : "PROVIDER_UNAVAILABLE",
+      );
+      continue;
+    }
+
+    // Check rolling 60s TPM window for Groq free-tier so saturated TPM is surfaced cleanly
+    const usedTokensInMinute = tokenWindow.usedInWindow(pmKey, 60_000, now);
+    if (route.provider === "groq" && env.freeTierOnly() && /gpt-oss-120b/i.test(u.model)) {
+      if (usedTokensInMinute + minGroqNeeded > GROQ_SAFE_TPM_CEILING) {
+        const waitMs = tokenWindow.msUntilCapacity(pmKey, GROQ_SAFE_TPM_CEILING, minGroqNeeded, 60_000, now);
+        const sec = Math.ceil(waitMs / 1000);
+        if (!soonestRetryMs || waitMs < soonestRetryMs) soonestRetryMs = waitMs;
+        blockedReasons.push(`${route.label} (${u.model}): TPM window saturated (${usedTokensInMinute}/${GROQ_FREE_TPM_LIMIT} tokens used, ~${sec}s remaining)`);
+        blockCodes.push("RATE_LIMITED");
+        continue;
+      }
+    }
+
+    // Determine whether we have a fresh recent real success (Vercel cold starts have no record -> unknown/stale, NOT fresh!)
+    const rec = providerHealth.get(pmKey, modelTag);
+    const lastSuccessMs = rec?.lastSuccessAt ? Date.parse(rec.lastSuccessAt) : NaN;
+    const lastFailureMs = rec?.lastFailureAt ? Date.parse(rec.lastFailureAt) : NaN;
+    const freshHealthy =
+      Number.isFinite(lastSuccessMs) &&
+      now - lastSuccessMs <= freshTtl &&
+      (!Number.isFinite(lastFailureMs) || lastSuccessMs >= lastFailureMs) &&
+      rec?.status === "healthy";
+
+    eligibleRoutes.push({
+      slotId: route.slotId,
+      provider: route.provider,
+      label: route.label,
+      model: u.model,
+      freshHealthy,
+      usedTokensInMinute,
+    });
+  }
+
+  const freshHealthyRoute = eligibleRoutes.find((r) => r.freshHealthy);
+  const primaryBlockingCode: ErrorCode = !hasConfigured
+    ? "MISSING_API_KEY"
+    : blockCodes.includes("RATE_LIMITED")
+      ? "RATE_LIMITED"
+      : blockCodes.includes("QUOTA_EXHAUSTED")
+        ? "QUOTA_EXHAUSTED"
+        : blockCodes.includes("MODEL_OVERLOADED")
+          ? "MODEL_OVERLOADED"
+          : blockCodes.includes("INVALID_CREDENTIALS")
+            ? "INVALID_CREDENTIALS"
+            : blockCodes.includes("TIMEOUT")
+              ? "TIMEOUT"
+              : "PROVIDER_UNAVAILABLE";
+
+  return {
+    hasConfigured,
+    eligibleRoutes,
+    freshHealthyRoute,
+    blockedReasons,
+    soonestRetryAfterSeconds: soonestRetryMs ? Math.max(1, Math.ceil(soonestRetryMs / 1000)) : undefined,
+    primaryBlockingCode,
+  };
+}
+
+export type AvailabilityGateResult = {
+  available: boolean;
+  verifiedBy: "recent_health" | "minimal_probe" | "eligible_unprobed" | "blocked";
+  provider?: ProviderId;
+  model?: string;
+  probesMade: number;
+  attempts: AiAttempt[];
+  code?: ErrorCode;
+  message?: string;
+  retryAfterSeconds?: number;
+  details: string[];
+};
+
+const inFlightProbeByKey = new Map<string, Promise<AvailabilityGateResult>>();
+
+/**
+ * Pre-research fail-fast availability gate:
+ * 1. Zero-cost local inspection of config, cooldowns, rate limits, and TPM allowance.
+ * 2. Reuses fresh recent healthy provider status with ZERO external probes.
+ * 3. When status is unknown/stale and `allowProbe` is true, sends a minimal generation request
+ *    (strictly following Gemini -> Groq -> OpenRouter priority) stopping at the FIRST working provider.
+ *    Every actual probe is counted against `budget.consume("ai")` and `budget.recordAvailabilityCheck()`.
+ *    Deduplicates concurrent identical checks via single-flight promise tracking.
+ */
+export async function ensureAiAvailability(
+  budget: Budget,
+  opts: {
+    fetchImpl?: Fetch;
+    providers?: string[];
+    allowProbe?: boolean;
+    maxProbes?: number;
+    freshTtlMs?: number;
+    dedupKey?: string;
+  } = {},
+): Promise<AvailabilityGateResult> {
+  const runCheck = async (): Promise<AvailabilityGateResult> => {
+    const snap = evaluateProviderAvailability({ providers: opts.providers, freshTtlMs: opts.freshTtlMs });
+
+    // Step 1a: No configured free-tier AI credentials -> fail immediately before any external research
+    if (!snap.hasConfigured) {
+      return {
+        available: false,
+        verifiedBy: "blocked",
+        probesMade: 0,
+        attempts: [],
+        code: "MISSING_API_KEY",
+        message: "No approved free-tier AI provider is configured (GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY).",
+        details: snap.blockedReasons,
+      };
+    }
+
+    // Step 1b: All configured providers are currently cooling down / rate limited / disabled -> fail fast with 0 requests
+    if (snap.eligibleRoutes.length === 0) {
+      return {
+        available: false,
+        verifiedBy: "blocked",
+        probesMade: 0,
+        attempts: [],
+        code: snap.primaryBlockingCode,
+        message: "AI providers are currently unavailable.",
+        retryAfterSeconds: snap.soonestRetryAfterSeconds,
+        details: snap.blockedReasons,
+      };
+    }
+
+    // Step 1c: Remaining AI budget exhausted before even starting
+    if (!budget.canUse("ai")) {
+      return {
+        available: false,
+        verifiedBy: "blocked",
+        probesMade: 0,
+        attempts: [],
+        code: "BUDGET_EXHAUSTED",
+        message: "Insufficient remaining AI request budget for this research job.",
+        details: snap.blockedReasons,
+      };
+    }
+
+    // Step 2: Reuse recent healthy provider status with ZERO probe requests
+    if (snap.freshHealthyRoute) {
+      return {
+        available: true,
+        verifiedBy: "recent_health",
+        provider: snap.freshHealthyRoute.provider,
+        model: snap.freshHealthyRoute.model,
+        probesMade: 0,
+        attempts: [],
+        details: snap.blockedReasons,
+      };
+    }
+
+    // Step 3: Availability is unknown/stale (e.g., cold start or >5m old).
+    // If probing is disabled for this call, allow proceeding with the highest-priority eligible route.
+    if (opts.allowProbe === false) {
+      return {
+        available: true,
+        verifiedBy: "eligible_unprobed",
+        provider: snap.eligibleRoutes[0].provider,
+        model: snap.eligibleRoutes[0].model,
+        probesMade: 0,
+        attempts: [],
+        details: snap.blockedReasons,
+      };
+    }
+
+    // Minimal bounded availability probe: keep at least 1 AI attempt reserved for synthesis when budget >= 2
+    const remainingAi = budget.limits.ai - budget.used.ai;
+    const maxProbes = opts.maxProbes ?? Math.min(snap.eligibleRoutes.length, Math.max(1, remainingAi - 1));
+    const f = opts.fetchImpl ?? fetch;
+    const routes = buildRoutes();
+    const probeAttempts: AiAttempt[] = [];
+    const details = [...snap.blockedReasons];
+    let probesMade = 0;
+    let skipAllGemini = false;
+    let lastCode: ErrorCode = "PROVIDER_UNAVAILABLE";
+
+    for (const candidate of snap.eligibleRoutes) {
+      if (probesMade >= maxProbes || !budget.canUse("ai")) break;
+      if (candidate.provider === "gemini" && skipAllGemini) continue;
+
+      const route = routes.find((r) => r.slotId === candidate.slotId);
+      if (!route) continue;
+      const u = route.usable();
+      if (!u.ok) continue;
+
+      const pmKey = `${route.provider}:${u.model}`;
+      if (providerHealth.isBlocked(`${route.provider}:*`, configFingerprint(u.secret)).blocked) continue;
+      if (providerHealth.isBlocked(pmKey, configFingerprint(u.secret, u.model)).blocked) continue;
+
+      budget.consume("ai");
+      budget.recordAvailabilityCheck();
+      probesMade++;
+      const attemptNo = budget.used.ai;
+      const probeReq: AiRequest = {
+        user: "Reply OK.",
+        maxOutputTokens: 16,
+        json: false,
+        timeoutMs: 8_000,
+      };
+      budget.addEstimatedTokens(probeReq.user.length);
+
+      const ctl = new AbortController();
+      const onAbort = () => ctl.abort();
+      budget.signal.addEventListener("abort", onAbort);
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        ctl.abort();
+      }, 8_000);
+      const startedAt = Date.now();
+      providerHealth.markProcessing(pmKey, route.provider, u.model, configFingerprint(u.secret, u.model));
+
+      try {
+        const raw =
+          route.provider === "gemini"
+            ? await callGemini(u.model, probeReq, probeReq.user, true, ctl.signal, f, attemptNo)
+            : route.provider === "groq"
+              ? await callGroq(u.model, probeReq, probeReq.user, true, ctl.signal, f, attemptNo)
+              : await callOpenRouter(u.model, probeReq, probeReq.user, true, ctl.signal, f, attemptNo);
+        const latencyMs = Date.now() - startedAt;
+
+        providerHealth.recordSuccess(pmKey, route.provider, u.model, latencyMs, configFingerprint(u.secret, u.model));
+        providerHealth.clearProviderCooldown(`${route.provider}:*`, route.provider, configFingerprint(u.secret));
+        caches.availability.delete(route.provider);
+        tokenWindow.recordUsage(pmKey, raw.usage?.total ?? 24);
+        budget.addUsage(raw.usage);
+
+        probeAttempts.push({
+          attempt: attemptNo,
+          provider: route.provider,
+          model: u.model,
+          ok: true,
+          latencyMs,
+        });
+        // Stop probing immediately once a single usable provider is confirmed!
+        return {
+          available: true,
+          verifiedBy: "minimal_probe",
+          provider: route.provider,
+          model: u.model,
+          probesMade,
+          attempts: probeAttempts,
+          details,
+        };
+      } catch (e) {
+        const latencyMs = Date.now() - startedAt;
+        const err: AwraError = isAwraError(e)
+          ? e
+          : budget.signal.aborted
+            ? new AwraError("CANCELLED", "Research cancelled", { provider: route.provider, model: u.model, attempt: attemptNo })
+            : timedOut
+              ? new AwraError("TIMEOUT", `${route.provider} (${u.model}): availability check timed out after 8s`, {
+                  provider: route.provider,
+                  model: u.model,
+                  attempt: attemptNo,
+                  scope: "model",
+                })
+              : new AwraError("PROVIDER_UNAVAILABLE", `${route.provider} (${u.model}): availability check network error`, {
+                  provider: route.provider,
+                  model: u.model,
+                  attempt: attemptNo,
+                  scope: "provider",
+                });
+        if (err.code === "CANCELLED") throw err;
+
+        lastCode = err.code;
+        recordCircuitFailure(route, u.model, u.secret, err, latencyMs);
+        if (route.provider === "gemini" && err.opts.scope === "provider") skipAllGemini = true;
+
+        probeAttempts.push({
+          attempt: attemptNo,
+          provider: route.provider,
+          model: u.model,
+          ok: false,
+          code: err.code,
+          status: err.opts.status,
+          providerCode: err.opts.providerCode,
+          message: err.message,
+          latencyMs,
+        });
+        details.push(`${route.label} (${u.model}): ${err.code}${err.opts.status ? ` HTTP ${err.opts.status}` : ""}`);
+      } finally {
+        clearTimeout(timer);
+        budget.signal.removeEventListener("abort", onAbort);
+      }
+    }
+
+    // Re-evaluate after probe failures: if another eligible unprobed provider remains AND >= 1 AI call left,
+    // allow proceeding only when probes were budget-capped; if ZERO eligible routes remain, fail fast!
+    const afterSnap = evaluateProviderAvailability({ providers: opts.providers, freshTtlMs: opts.freshTtlMs });
+    if (afterSnap.eligibleRoutes.length > 0 && budget.canUse("ai")) {
+      return {
+        available: true,
+        verifiedBy: "eligible_unprobed",
+        provider: afterSnap.eligibleRoutes[0].provider,
+        model: afterSnap.eligibleRoutes[0].model,
+        probesMade,
+        attempts: probeAttempts,
+        details,
+      };
+    }
+
+    return {
+      available: false,
+      verifiedBy: "blocked",
+      probesMade,
+      attempts: probeAttempts,
+      code: afterSnap.primaryBlockingCode || lastCode,
+      message: "AI providers are currently unavailable.",
+      retryAfterSeconds: afterSnap.soonestRetryAfterSeconds,
+      details,
+    };
+  };
+
+  if (opts.dedupKey) {
+    const existing = inFlightProbeByKey.get(opts.dedupKey);
+    if (existing) return existing;
+    const p = runCheck().finally(() => {
+      inFlightProbeByKey.delete(opts.dedupKey!);
+    });
+    inFlightProbeByKey.set(opts.dedupKey, p);
+    return p;
+  }
+
+  return runCheck();
 }

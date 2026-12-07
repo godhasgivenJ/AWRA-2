@@ -154,6 +154,8 @@ export const PlanEditsSchema = z.object({
 export type PlanEdits = z.infer<typeof PlanEditsSchema>;
 
 export const RequestSchema = z.object({
+  sessionId: z.string().trim().max(80).optional(),
+  contextKey: z.string().trim().max(600).optional(),
   url: z.string().trim().min(3).max(2000),
   extraUrls: z.array(z.string().trim().max(2000)).max(4).default([]),
   urlRelationship: z.enum(URL_RELATIONSHIP_IDS).default("combined"),
@@ -175,6 +177,8 @@ export type ResearchRequest = z.infer<typeof RequestSchema>;
 export type RequestInput = z.input<typeof RequestSchema>;
 
 export const PlanSchema = z.object({
+  sessionId: z.string().optional(),
+  contextKey: z.string().optional(),
   objective: z.string(),
   mode: z.enum(MODE_IDS),
   modeLabel: z.string(),
@@ -319,6 +323,7 @@ export const UsageAccountingSchema = z.object({
   duplicateSources: z.number().int(),
   sourcesUsedInSynthesis: z.number().int(),
   aiRequestAttempts: z.number().int(),
+  availabilityChecks: z.number().int().optional(),
 });
 export type UsageAccounting = z.infer<typeof UsageAccountingSchema>;
 
@@ -419,6 +424,7 @@ export type QualityGateResult = z.infer<typeof QualityGateResultSchema>;
 
 export const ReportSchema = z.object({
   id: z.string(),
+  sessionId: z.string().optional(),
   title: z.string(),
   researchDate: z.string(),
   websites: z.array(z.string()),
@@ -491,4 +497,13 @@ export type ProgressEvent =
   | { type: "stage"; stage: Stage; label: string; detail?: string; counters: Counters }
   | { type: "warning"; message: string; category?: WarningCategory; userMessage?: string }
   | { type: "report"; report: Report }
-  | { type: "error"; error: { code: string; message: string } };
+  | {
+      type: "error";
+      error: {
+        code: string;
+        message: string;
+        preCollection?: boolean;
+        retryAfterSeconds?: number;
+        details?: string[];
+      };
+    };

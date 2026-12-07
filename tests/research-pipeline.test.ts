@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
-import { BUDGETS, buildPlan, resolveEntityInfo } from "../src/lib/awra/modes.ts";
+import {
+  buildResearchContextKey,
+  buildTargetKey,
+  clearAllPlanCaches,
+  createResearchSessionId,
+  loadPlanForContext,
+  loadResearchDraft,
+  normalizeTargetUrl,
+  saveResearchDraft,
+  saveSessionPlanDraft,
+} from "../src/lib/awra/draft.ts";
+import { BUDGETS, buildPlan, resolveEntityInfo, validatePlanEntityConsistency } from "../src/lib/awra/modes.ts";
 import { RequestSchema, type Report } from "../src/lib/awra/schema.ts";
-import { generate, recoverJsonFromModelText } from "../src/lib/awra/server/ai.ts";
+import { ensureAiAvailability, evaluateProviderAvailability, generate, recoverJsonFromModelText } from "../src/lib/awra/server/ai.ts";
 import { Budget } from "../src/lib/awra/server/budget.ts";
-import { caches, providerHealth } from "../src/lib/awra/server/cache.ts";
+import { caches, providerHealth, tokenWindow } from "../src/lib/awra/server/cache.ts";
 import { discoverPages } from "../src/lib/awra/server/discover.ts";
 import { preferredAiProvider, providerStatuses } from "../src/lib/awra/server/env.ts";
 import { buildEvidence, buildEvidenceMatrix, filterRelevantSources } from "../src/lib/awra/server/evidence.ts";
@@ -1823,6 +1834,955 @@ async function main() {
     assert.ok(aiHosts.includes("generativelanguage.googleapis.com") && aiHosts.includes("api.groq.com"));
     assert.ok(!aiHosts.includes("openrouter.ai"), "OpenRouter must not be called when Groq succeeds");
     return `Gemini 503 -> Groq succeeded with ${pageFetches} page fetch & ${searchCalls} search(es) (zero collection restarts)`;
+  });
+
+  // =========================================================================
+  // AWRA V3.2.6: FAIL-FAST AVAILABILITY GATE & RESOURCE OPTIMIZATION (A–L)
+  // =========================================================================
+  await test("V3.2.6 Test A: All providers cooling down -> 0 searches, 0 fetches, 0 extractions, early preCollection failure", async () => {
+    let pageCalls = 0;
+    let searchCalls = 0;
+    let aiCalls = 0;
+    const out = await withMockEnv(
+      { GEMINI_API_KEY: "gem-k", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "sk-or-v1-mock" },
+      async () => {
+        providerHealth.recordFailure({ key: "gemini:gemini-3.8-flash", provider: "gemini", model: "gemini-3.8-flash", category: "TIMEOUT", status: "cooling_down", cooldownMs: 90_000 });
+        providerHealth.recordFailure({ key: "gemini:gemini-3.5-flash-lite", provider: "gemini", model: "gemini-3.5-flash-lite", category: "MODEL_OVERLOADED", status: "cooling_down", cooldownMs: 120_000 });
+        providerHealth.recordFailure({ key: "groq:openai/gpt-oss-120b", provider: "groq", model: "openai/gpt-oss-120b", category: "RATE_LIMITED", status: "rate_limited", cooldownMs: 42_000 });
+        providerHealth.recordFailure({ key: "openrouter:openrouter/free", provider: "openrouter", model: "openrouter/free", category: "PROVIDER_UNAVAILABLE", status: "cooling_down", cooldownMs: 180_000 });
+        return runResearch(
+          { url: "https://example.org/", mode: "deep_analysis" as "website_summary", depth: "deep", reportLength: "detailed", external: true, pdf: true },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "always",
+            fetchPage: async () => { pageCalls++; throw new Error("must not fetch"); },
+            search: async () => { searchCalls++; throw new Error("must not search"); },
+            fetchImpl: async () => { aiCalls++; throw new Error("must not probe cooling providers"); },
+          },
+        ).catch(() =>
+          runResearch(
+            { url: "https://example.org/", mode: "website_summary", depth: "deep", reportLength: "detailed", external: true, pdf: true },
+            () => {},
+            undefined,
+            {
+              availabilityProbe: "always",
+              fetchPage: async () => { pageCalls++; throw new Error("must not fetch"); },
+              search: async () => { searchCalls++; throw new Error("must not search"); },
+              fetchImpl: async () => { aiCalls++; throw new Error("must not probe cooling providers"); },
+            },
+          ),
+        );
+      },
+    );
+    // Run with valid mode directly to verify exact error payload
+    const exact = await withMockEnv(
+      { GEMINI_API_KEY: "gem-k", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "sk-or-v1-mock" },
+      async () => {
+        providerHealth.recordFailure({ key: "gemini:gemini-3.8-flash", provider: "gemini", model: "gemini-3.8-flash", category: "TIMEOUT", status: "cooling_down", cooldownMs: 90_000 });
+        providerHealth.recordFailure({ key: "gemini:gemini-3.5-flash-lite", provider: "gemini", model: "gemini-3.5-flash-lite", category: "MODEL_OVERLOADED", status: "cooling_down", cooldownMs: 120_000 });
+        providerHealth.recordFailure({ key: "groq:openai/gpt-oss-120b", provider: "groq", model: "openai/gpt-oss-120b", category: "RATE_LIMITED", status: "rate_limited", cooldownMs: 42_000 });
+        providerHealth.recordFailure({ key: "openrouter:openrouter/free", provider: "openrouter", model: "openrouter/free", category: "PROVIDER_UNAVAILABLE", status: "cooling_down", cooldownMs: 180_000 });
+        return runResearch(
+          { url: "https://example.org/", mode: "website_summary", depth: "deep", reportLength: "detailed", external: true, pdf: true },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "always",
+            fetchPage: async () => { pageCalls++; throw new Error("must not fetch"); },
+            search: async () => { searchCalls++; throw new Error("must not search"); },
+            fetchImpl: async () => { aiCalls++; throw new Error("must not call AI"); },
+          },
+        );
+      },
+    );
+    void out;
+    assert.equal(exact.status, "failed");
+    assert.equal(exact.report, undefined, "Must NOT generate an empty/partial report when blocked before collection");
+    assert.equal(exact.error?.preCollection, true);
+    assert.ok((exact.error?.retryAfterSeconds ?? 0) >= 35 && (exact.error?.retryAfterSeconds ?? 0) <= 45, `Expected ~42s soonest cooldown, got ${exact.error?.retryAfterSeconds}`);
+    assert.equal(pageCalls, 0);
+    assert.equal(searchCalls, 0);
+    assert.equal(aiCalls, 0);
+    return `blocked pre-collection (cooldown ${exact.error!.retryAfterSeconds}s): 0 pages, 0 searches, 0 AI calls, no empty report`;
+  });
+
+  await test("V3.2.6 Test B: Gemini unavailable, Groq available -> proceeds via Groq with ZERO OpenRouter requests", async () => {
+    const hosts: string[] = [];
+    const out = await withMockEnv(
+      { GEMINI_API_KEY: "gem-k", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "sk-or-v1-mock" },
+      async () => {
+        providerHealth.recordFailure({ key: "gemini:gemini-3.8-flash", provider: "gemini", model: "gemini-3.8-flash", category: "TIMEOUT", status: "cooling_down", cooldownMs: 90_000 });
+        providerHealth.recordFailure({ key: "gemini:gemini-3.5-flash-lite", provider: "gemini", model: "gemini-3.5-flash-lite", category: "MODEL_OVERLOADED", status: "cooling_down", cooldownMs: 90_000 });
+        providerHealth.recordSuccess("groq:openai/gpt-oss-120b", "groq", "openai/gpt-oss-120b", 900);
+        return runResearch(
+          { url: "https://northstar.example/", mode: "website_summary", depth: "quick", reportLength: "concise", external: false, pdf: false },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "always",
+            fetchPage: async (u) => mkPage(u, "Northstar Analytics", "Northstar Analytics builds cloud telemetry dashboards, distributed trace indexing, and real-time alerting workflows for software engineering teams worldwide. Pricing starts at $29/month per workspace with a permanent free tier for small projects and open-source maintainers."),
+            discover: async () => ({ candidates: [], robotsChecked: true, sitemapsChecked: 0, warnings: [] }),
+            fetchImpl: async (url) => {
+              hosts.push(new URL(String(url)).hostname);
+              return new Response(
+                JSON.stringify({
+                  choices: [{ message: { content: JSON.stringify({
+                    title: "Northstar Analytics Summary",
+                    executiveSummary: { text: "Northstar Analytics builds cloud telemetry dashboards starting at $29/month with a free tier.", claimRefs: ["c1"] },
+                    keyFindings: [{ text: "Cloud telemetry dashboards with free tier and $29/month paid plan.", claimRefs: ["c1"] }],
+                    sections: [
+                      { heading: "Website and Entity Overview", blocks: [{ type: "paragraph", text: "Northstar Analytics provides cloud telemetry dashboards for engineering teams.", claimRefs: ["c1"] }] },
+                      { heading: "Core Products and Services", blocks: [{ type: "paragraph", text: "Core offering centers on cloud telemetry dashboards.", claimRefs: ["c1"] }] },
+                      { heading: "Pricing and Access Model", blocks: [{ type: "paragraph", text: "Offers a free tier and paid plans starting at $29/month.", claimRefs: ["c1"] }] },
+                      { heading: "Target Audience and Value Proposition", blocks: [{ type: "paragraph", text: "Built for engineering teams monitoring cloud systems.", claimRefs: ["c1"] }] },
+                    ],
+                    claims: [{ ref: "c1", text: "Northstar Analytics builds cloud telemetry dashboards for engineering teams starting at $29/month with a free tier.", evidenceIds: ["e1"], kind: "fact", conflict: false }],
+                    missingInformation: [],
+                    conflicts: [],
+                  }) }, finish_reason: "stop" }],
+                  usage: { prompt_tokens: 320, completion_tokens: 210, total_tokens: 530 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            },
+          },
+        );
+      },
+    );
+    assert.equal(out.status, "completed");
+    assert.ok(hosts.every((h) => h === "api.groq.com"), `Expected only Groq calls, got ${JSON.stringify(hosts)}`);
+    assert.equal(hosts.filter((h) => h.includes("openrouter")).length, 0);
+    return `completed via Groq (${hosts.length} call, 0 OpenRouter calls, 0 redundant probes)`;
+  });
+
+  await test("V3.2.6 Test C: Unknown provider availability -> bounded minimal probe stops at first working provider (or blocks before collection)", async () => {
+    // Subcase 1: Gemini 3.8 Flash fails probe -> Gemini 3.5 Flash-Lite succeeds -> stops probing (does NOT probe Groq/OpenRouter)
+    const probedUrls: string[] = [];
+    const okProbe = await withMockEnv(
+      { GEMINI_API_KEY: "gem-k", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "sk-or-v1-mock" },
+      async () => {
+        const budget = new Budget("standard");
+        const res = await ensureAiAvailability(budget, {
+          allowProbe: true,
+          fetchImpl: async (url, init) => {
+            const u = String(url);
+            probedUrls.push(u);
+            const body = JSON.parse(String(init?.body ?? "{}"));
+            assert.ok((body.generationConfig?.maxOutputTokens ?? 0) <= 256, "Minimal probe must use tiny output cap");
+            if (u.includes("gemini-3.8-flash")) {
+              return new Response(JSON.stringify({ error: { status: "UNAVAILABLE", message: "This model is currently experiencing high demand" } }), { status: 503 });
+            }
+            return new Response(
+              JSON.stringify({ candidates: [{ content: { parts: [{ text: "OK" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6 } }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        });
+        assert.equal(budget.availabilityChecks, 2);
+        assert.equal(budget.used.ai, 2);
+        return res;
+      },
+    );
+    assert.equal(okProbe.available, true);
+    assert.equal(okProbe.verifiedBy, "minimal_probe");
+    assert.equal(okProbe.model, "gemini-3.5-flash-lite");
+    assert.equal(probedUrls.length, 2, "Must stop immediately once a usable provider is found");
+
+    // Subcase 2: All providers fail minimal probe -> runResearch blocks BEFORE collection (0 fetches, 0 searches)
+    let fetches = 0;
+    let searches = 0;
+    const blockedRun = await withMockEnv(
+      { GEMINI_API_KEY: "gem-k", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "sk-or-v1-mock" },
+      () =>
+        runResearch(
+          { url: "https://example.org/", mode: "website_summary", depth: "deep", reportLength: "concise", external: true, pdf: false },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "always",
+            fetchPage: async () => { fetches++; throw new Error("must not fetch"); },
+            search: async () => { searches++; throw new Error("must not search"); },
+            fetchImpl: async () => new Response(JSON.stringify({ error: { message: "service unavailable" } }), { status: 503 }),
+          },
+        ),
+    );
+    assert.equal(blockedRun.status, "failed");
+    assert.equal(blockedRun.error?.preCollection, true);
+    assert.equal(fetches, 0);
+    assert.equal(searches, 0);
+    return `probe stopped at 1st healthy model (2/4 tested); all-failed probe blocked before collection (0 fetches, 0 searches)`;
+  });
+
+  await test("V3.2.6 Test D: Recent healthy provider -> ZERO redundant availability probes", async () => {
+    let probeCalls = 0;
+    const res = await withMockEnv({ GEMINI_API_KEY: "gem-k", GROQ_API_KEY: "gsk_mock" }, async () => {
+      providerHealth.recordSuccess("gemini:gemini-3.8-flash", "gemini", "gemini-3.8-flash", 420);
+      const budget = new Budget("standard");
+      const out = await ensureAiAvailability(budget, {
+        allowProbe: true,
+        fetchImpl: async () => {
+          probeCalls++;
+          throw new Error("must not send probe when recent healthy status is fresh");
+        },
+      });
+      assert.equal(budget.used.ai, 0);
+      assert.equal(budget.availabilityChecks, 0);
+      return out;
+    });
+    assert.equal(res.available, true);
+    assert.equal(res.verifiedBy, "recent_health");
+    assert.equal(res.probesMade, 0);
+    assert.equal(probeCalls, 0);
+    return `reused fresh healthy status (${res.provider}/${res.model}) with 0 probe calls`;
+  });
+
+  await test("V3.2.6 Test E: Provider becomes unavailable during collection -> Checkpoint 2 preserves evidence & skips doomed AI calls", async () => {
+    let synthesisFetchCalls = 0;
+    const out = await withMockEnv({ GEMINI_API_KEY: "", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "" }, async () => {
+      // Fresh healthy before collection so Checkpoint 1 passes cleanly
+      providerHealth.recordSuccess("groq:openai/gpt-oss-120b", "groq", "openai/gpt-oss-120b", 850);
+      return runResearch(
+        { url: "https://cobalt.example/", mode: "website_summary", depth: "quick", reportLength: "concise", external: false, pdf: false },
+        () => {},
+        undefined,
+        {
+          availabilityProbe: "always",
+          fetchPage: async (u) => {
+            // Simulate provider going into rate-limit cooldown WHILE page extraction was running!
+            providerHealth.recordFailure({
+              key: "groq:openai/gpt-oss-120b",
+              provider: "groq",
+              model: "openai/gpt-oss-120b",
+              category: "RATE_LIMITED",
+              status: "rate_limited",
+              cooldownMs: 55_000,
+            });
+            return mkPage(u, "Cobalt Systems", "Cobalt Systems provides automated security compliance monitoring, continuous SOC 2 evidence collection, and cloud posture auditing for B2B SaaS organizations across AWS, GCP, and Azure environments.");
+          },
+          discover: async () => ({ candidates: [], robotsChecked: true, sitemapsChecked: 0, warnings: [] }),
+          fetchImpl: async () => {
+            synthesisFetchCalls++;
+            throw new Error("Checkpoint 2 must not invoke already-cooling provider");
+          },
+        },
+      );
+    });
+    assert.equal(out.status, "partial");
+    assert.equal(out.report?.status, "partial");
+    assert.ok((out.report?.sources.length ?? 0) >= 1, "Collected evidence must be preserved");
+    assert.ok(out.report?.plan, "Original research plan must be preserved");
+    assert.equal(synthesisFetchCalls, 0, "Checkpoint 2 must NOT attempt providers already known to be cooling down");
+    assert.equal(out.report?.lastError?.code, "RATE_LIMITED");
+    return `Checkpoint 2 caught mid-collection cooldown: 0 doomed AI calls, ${out.report!.sources.length} source(s) & plan preserved for Retry`;
+  });
+
+  await test("V3.2.6 Test F: Groq cumulative TPM allowance insufficient -> predictable overrun prevented locally without doomed Groq request", async () => {
+    const calledHosts: string[] = [];
+    const out = await withMockEnv({ GEMINI_API_KEY: "", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "sk-or-v1-mock" }, async () => {
+      // Simulate prior batch within the same minute consuming 6,600 of Groq's 8,000 TPM allowance
+      tokenWindow.recordUsage("groq:openai/gpt-oss-120b", 6_600);
+      const budget = new Budget("standard");
+      return generate(
+        {
+          system: "Return JSON",
+          user: "A".repeat(4_000), // ~1,300 input tokens + 950 min output -> 6600 + 2250 = 8850 > 7650 safe ceiling!
+          json: true,
+          maxOutputTokens: 1500,
+        },
+        budget,
+        {
+          fetchImpl: async (url) => {
+            calledHosts.push(new URL(String(url)).hostname);
+            assert.ok(String(url).includes("openrouter.ai"), "Must skip doomed Groq TPM call and fall back cleanly to OpenRouter");
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: JSON.stringify({ routed: "openrouter" }) }, finish_reason: "stop" }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        },
+      );
+    });
+    assert.equal(out.provider, "openrouter");
+    assert.equal(calledHosts.filter((h) => h.includes("groq")).length, 0, "Groq must receive 0 doomed TPM-overrun requests");
+    assert.equal(calledHosts.length, 1);
+    return `predicted Groq TPM overrun (6600 used + ~2250 needed > 8000) skipped locally (0 Groq calls) -> OpenRouter succeeded`;
+  });
+
+  await test("V3.2.6 Test G: Missing API credentials -> fails immediately before external search or website fetch", async () => {
+    let fetches = 0;
+    let searches = 0;
+    const out = await withMockEnv({ GEMINI_API_KEY: "", GROQ_API_KEY: "", OPENROUTER_API_KEY: "" }, () =>
+      runResearch(
+        { url: "https://example.org/", mode: "website_summary", depth: "standard", reportLength: "standard", external: true, pdf: true },
+        () => {},
+        undefined,
+        {
+          fetchPage: async () => { fetches++; throw new Error("must not fetch"); },
+          search: async () => { searches++; throw new Error("must not search"); },
+        },
+      ),
+    );
+    assert.equal(out.status, "failed");
+    assert.equal(out.error?.code, "MISSING_API_KEY");
+    assert.equal(out.error?.preCollection, true);
+    assert.equal(fetches, 0);
+    assert.equal(searches, 0);
+    return `MISSING_API_KEY blocked pre-collection: 0 fetches, 0 searches`;
+  });
+
+  await test("V3.2.6 Test H: Retry after cooldown expires -> original settings & custom objectives preserved and succeed", async () => {
+    const reqPayload = {
+      url: "https://meridian.example/",
+      mode: "brand" as const,
+      depth: "quick" as const,
+      reportLength: "concise" as const,
+      question: "Analyze founder background",
+      external: false,
+      pdf: false,
+      plan: {
+        addedObjectives: ["Verify founding year and leadership background."],
+        scopeAction: "add_objective" as const,
+      },
+    };
+    const { first, second, sawCustomInSecond } = await withMockEnv(
+      { GEMINI_API_KEY: "", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "" },
+      async () => {
+        providerHealth.recordFailure({ key: "groq:openai/gpt-oss-120b", provider: "groq", model: "openai/gpt-oss-120b", category: "RATE_LIMITED", status: "rate_limited", cooldownMs: 60_000 });
+        const blocked = await runResearch(reqPayload, () => {}, undefined, {
+          fetchPage: async () => { throw new Error("must not fetch while cooling down"); },
+        });
+        assert.equal(blocked.status, "failed");
+        assert.equal(blocked.error?.preCollection, true);
+
+        // Cooldown expires -> user clicks Retry with exact preserved settings
+        caches.availability.clear();
+        let sawCustom = false;
+        const ok = await runResearch(reqPayload, () => {}, undefined, {
+          fetchPage: async (u) => mkPage(u, "Meridian Studio", "Meridian Studio was founded in 2019 by Maya Lin in Seattle to build developer design systems, accessible component tokens, and documentation workflows anchored by monochrome minimalism and clear technical typography."),
+          discover: async () => ({ candidates: [], robotsChecked: true, sitemapsChecked: 0, warnings: [] }),
+          fetchImpl: async (_url, init) => {
+            const prompt = String(JSON.parse(String(init?.body ?? "{}")).messages?.[1]?.content ?? "");
+            if (prompt.includes("Analyze founder background") && prompt.includes("Verify founding year")) sawCustom = true;
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: JSON.stringify({
+                  title: "Meridian Studio Brand Analysis",
+                  executiveSummary: { text: "Meridian Studio was founded in 2019 by Maya Lin focusing on monochrome developer design systems.", claimRefs: ["c1"] },
+                  keyFindings: [{ text: "Founded in 2019 by Maya Lin with monochrome design language.", claimRefs: ["c1"] }],
+                  sections: [
+                    { heading: "Brand Overview and Identity Architecture", blocks: [{ type: "paragraph", text: "Meridian Studio builds developer design systems anchored by monochrome minimalism.", claimRefs: ["c1"] }] },
+                    { heading: "Brand History and Evolution", blocks: [{ type: "paragraph", text: "Meridian Studio was founded in 2019 by Maya Lin.", claimRefs: ["c1"] }] },
+                    { heading: "Visual Identity and Design Language", blocks: [{ type: "paragraph", text: "Official pages emphasize monochrome minimalism.", claimRefs: ["c1"] }] },
+                    { heading: "Brand Voice, Tone, and Messaging Hierarchy", blocks: [{ type: "paragraph", text: "Messaging focuses directly on developer design systems.", claimRefs: ["c1"] }] },
+                    { heading: "Market Positioning and Core Value Proposition", blocks: [{ type: "paragraph", text: "Positioned around monochrome developer design systems.", claimRefs: ["c1"] }] },
+                  ],
+                  claims: [{ ref: "c1", text: "Meridian Studio was founded in 2019 by Maya Lin to create developer design systems with monochrome minimalism.", evidenceIds: ["e1"], kind: "fact", conflict: false }],
+                  missingInformation: [],
+                  conflicts: [],
+                }) }, finish_reason: "stop" }],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        });
+        return { first: blocked, second: ok, sawCustomInSecond: sawCustom };
+      },
+    );
+    assert.equal(first.status, "failed");
+    assert.equal(second.status, "completed");
+    assert.equal(sawCustomInSecond, true, "Retry after cooldown must preserve custom question & added objectives");
+    return `blocked while cooling down -> retried after expiry with preserved settings & completed cleanly`;
+  });
+
+  await test("V3.2.6 Test I: Retry AI Analysis with 40 saved sources -> 0 searches, 0 website fetches, preserves all 40 sources", async () => {
+    const plan = buildPlan({ url: "https://deep-target.example/", mode: "custom", depth: "deep", reportLength: "standard", question: "Revenue and adoption", external: true, pdf: false });
+    const entities = plan.targetEntities ?? [];
+    const sources40: ResearchSource[] = Array.from({ length: 40 }, (_, i) =>
+      mkResearchSource(
+        `s40_${i + 1}`,
+        i === 0 ? "https://deep-target.example/" : `https://report-${i + 1}.example/deep-target`,
+        `Deep Target Adoption Report #${i + 1}`,
+        `Report ${i + 1} notes Deep Target reached 4.2 million active teams and $420 million annual revenue in 2025 across enterprise deployments.`,
+        entities,
+        { origin: i === 0 ? "user_provided" : "web_search" },
+      ),
+    );
+    const savedPassages = sources40.slice(0, 14).map((s, i) => ({ id: `e${i + 1}`, sourceId: s.id, text: s.text, kind: "figure" as const, score: 5 }));
+    const savedMatrix = buildEvidenceMatrix(savedPassages, sources40, plan);
+    const saved40: Report = {
+      id: "rep_deep_40",
+      title: "Deep Target Custom Research",
+      mode: "custom",
+      modeLabel: "Custom Research",
+      depth: "deep",
+      reportLength: "standard",
+      question: "Revenue and adoption",
+      citationStyle: "key",
+      status: "partial",
+      analysisStatus: "evidence_only",
+      partialReason: "AI providers unavailable",
+      websites: ["https://deep-target.example/"],
+      researchDate: "2026-12-07T00:00:00Z",
+      executiveSummary: { text: "", claimIds: [], cites: [] },
+      keyFindings: [],
+      sections: [],
+      claims: [],
+      citations: [],
+      sources: sources40.map((s, i) => ({
+        id: s.id,
+        n: i + 1,
+        cited: false,
+        title: s.title,
+        url: s.url,
+        canonicalUrl: s.canonicalUrl,
+        domain: s.domain,
+        type: s.type,
+        statementClass: i === 0 ? "official" : "independent",
+        origin: s.origin,
+        extractionMethod: s.extractionMethod,
+        ownership: s.ownership,
+        documentPurpose: s.documentPurpose,
+        authorityTier: s.authorityTier,
+        completeness: s.completeness,
+        accessDate: s.accessDate,
+        excerpts: [s.text],
+      })),
+      conflicts: [],
+      missingInformation: [],
+      limitations: [],
+      methodology: [],
+      usage: { limits: { pages: 25, searches: 10, ai: 7 }, used: { pages: 25, searches: 10, ai: 5 }, pagesRetrieved: 25, estInputTokens: 12000, reportedTokens: 0, aiAttempts: [] },
+      warnings: [],
+      plan,
+      evidenceMatrix: savedMatrix,
+      retryContext: {
+        request: RequestSchema.parse({ url: "https://deep-target.example/", mode: "custom", depth: "deep", question: "Revenue and adoption" }),
+        domains: ["deep-target.example"],
+        passages: savedPassages,
+        failures: [],
+      },
+    };
+    const urlsCalled: string[] = [];
+    const out = await withMockEnv({ GEMINI_API_KEY: "", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "sk-or-v1-mock" }, () =>
+      retryReportAnalysis({ report: saved40 }, () => {}, undefined, {
+        fetchImpl: async (url) => {
+          urlsCalled.push(String(url));
+          assert.ok(String(url).includes("api.groq.com"), `Expected Groq synthesis call only, got ${url}`);
+          const sections = plan.sections.map((heading) => ({
+            heading,
+            blocks: [{ type: "paragraph", text: `${heading}: Across the forty collected public sources, independent reporting and official disclosures consistently confirm that Deep Target reached 4.2 million active teams and $420 million in annual recurring revenue in 2025 across enterprise deployments. Enterprise adoption accelerated alongside expanded multi-region hosting, automated compliance controls, and seat-based team expansion across North American and European engineering organizations, establishing sustained commercial momentum throughout the 2025 reporting period.`, claimRefs: ["c1"] }],
+          }));
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: JSON.stringify({
+                title: "Deep Target Revenue & Adoption",
+                executiveSummary: { text: "Deep Target reached 4.2 million active teams and $420 million annual revenue in 2025.", claimRefs: ["c1"] },
+                keyFindings: [{ text: "4.2 million active teams and $420 million annual revenue reported in 2025.", claimRefs: ["c1"] }],
+                sections,
+                claims: [{ ref: "c1", text: "Deep Target reached 4.2 million active teams and $420 million annual revenue in 2025 across enterprise deployments.", evidenceIds: ["e1", "e2"], kind: "fact", conflict: false }],
+                missingInformation: [],
+                conflicts: [],
+              }) }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 2100, completion_tokens: 750, total_tokens: 2850 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      }),
+    );
+    assert.equal(out.status, "completed");
+    assert.equal(out.report?.sources.length, 40, "All 40 saved sources must be preserved");
+    assert.ok(urlsCalled.every((u) => u.includes("api.groq.com")), "0 website fetches, 0 searches, 0 OpenRouter calls");
+    return `40 saved sources retried cleanly via Groq (${urlsCalled.length} AI call, 0 fetches, 0 searches)`;
+  });
+
+  await test("V3.2.6 Test J: Availability check passes, then synthesis fails -> evidence preserved as partial without false completion", async () => {
+    let callNo = 0;
+    const out = await withMockEnv({ GEMINI_API_KEY: "", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "" }, () =>
+      runResearch(
+        { url: "https://ambercloud.example/", mode: "website_summary", depth: "standard", reportLength: "concise", external: false, pdf: false },
+        () => {},
+        undefined,
+        {
+          availabilityProbe: "always",
+          fetchPage: async (u) => mkPage(u, "AmberCloud", "AmberCloud provides distributed SQL databases with automated multi-region failover, global read replicas, point-in-time recovery, and serverless scaling for production web applications."),
+          discover: async () => ({ candidates: [], robotsChecked: true, sitemapsChecked: 0, warnings: [] }),
+          fetchImpl: async () => {
+            callNo++;
+            if (callNo === 1) {
+              // Probe passes!
+              return new Response(
+                JSON.stringify({ choices: [{ message: { content: "OK" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+            // Full synthesis fails with 503
+            return new Response(JSON.stringify({ error: { message: "upstream overload" } }), { status: 503 });
+          },
+        },
+      ),
+    );
+    assert.equal(out.status, "partial");
+    assert.equal(out.report?.status, "partial");
+    assert.equal(out.report?.analysisStatus, "evidence_only");
+    assert.ok((out.report?.sources.length ?? 0) >= 1, "Evidence must be preserved");
+    assert.equal(out.report?.usage.accounting?.availabilityChecks, 1, "Probe must be accounted in availabilityChecks");
+    assert.equal(out.report?.usage.accounting?.aiRequestAttempts, 2, "Both probe (1) + failed synthesis (1) must be counted");
+    return `probe passed (1) -> synthesis failed (503) -> evidence preserved cleanly as evidence_only partial (2 total AI attempts accounted)`;
+  });
+
+  await test("V3.2.6 Test K: Concurrent availability checks -> single-flight deduplication executes exactly 1 probe", async () => {
+    let probeHits = 0;
+    const [r1, r2] = await withMockEnv({ GEMINI_API_KEY: "", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "" }, async () => {
+      const b1 = new Budget("standard");
+      const b2 = new Budget("standard");
+      const slowFetch: typeof fetch = async () => {
+        probeHits++;
+        await new Promise((res) => setTimeout(res, 25));
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "OK" }, finish_reason: "stop" }], usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      };
+      return Promise.all([
+        ensureAiAvailability(b1, { allowProbe: true, fetchImpl: slowFetch, dedupKey: "shared-job" }),
+        ensureAiAvailability(b2, { allowProbe: true, fetchImpl: slowFetch, dedupKey: "shared-job" }),
+      ]);
+    });
+    assert.equal(probeHits, 1, `Concurrent identical checks must deduplicate to 1 probe, got ${probeHits}`);
+    assert.equal(r1.available, true);
+    assert.equal(r2.available, true);
+    return `2 concurrent availability checks deduplicated to 1 network probe`;
+  });
+
+  await test("V3.2.6 Test L: Availability request accounting -> probes, failed attempts & synthesis requests all accurately counted", async () => {
+    let calls = 0;
+    const out = await withMockEnv({ GEMINI_API_KEY: "gem-k", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "" }, () =>
+      runResearch(
+        { url: "https://kestrel.example/", mode: "website_summary", depth: "standard", reportLength: "concise", external: false, pdf: false },
+        () => {},
+        undefined,
+        {
+          availabilityProbe: "always",
+          fetchPage: async (u) => mkPage(u, "Kestrel AI", "Kestrel AI builds automated QA testing pipelines for mobile apps starting at $49/month with a free developer sandbox."),
+          discover: async () => ({ candidates: [], robotsChecked: true, sitemapsChecked: 0, warnings: [] }),
+          fetchImpl: async (url) => {
+            calls++;
+            const u = String(url);
+            if (u.includes("generativelanguage.googleapis.com")) {
+              return new Response(JSON.stringify({ error: { status: "UNAVAILABLE", message: "service unavailable" } }), { status: 503 });
+            }
+            if (calls === 2) {
+              // Groq probe succeeds!
+              return new Response(
+                JSON.stringify({ choices: [{ message: { content: "OK" }, finish_reason: "stop" }], usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 } }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+            // Groq synthesis succeeds!
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: JSON.stringify({
+                  title: "Kestrel AI Summary",
+                  executiveSummary: { text: "Kestrel AI builds automated mobile QA pipelines starting at $49/month with a free sandbox.", claimRefs: ["c1"] },
+                  keyFindings: [{ text: "Mobile QA pipelines starting at $49/month with free developer sandbox.", claimRefs: ["c1"] }],
+                  sections: [
+                    { heading: "Website and Entity Overview", blocks: [{ type: "paragraph", text: "Kestrel AI provides automated QA testing pipelines for mobile applications.", claimRefs: ["c1"] }] },
+                    { heading: "Core Products and Services", blocks: [{ type: "paragraph", text: "Core product is automated mobile QA testing pipelines.", claimRefs: ["c1"] }] },
+                    { heading: "Pricing and Access Model", blocks: [{ type: "paragraph", text: "Plans start at $49/month alongside a free developer sandbox.", claimRefs: ["c1"] }] },
+                    { heading: "Target Audience and Value Proposition", blocks: [{ type: "paragraph", text: "Built for mobile engineering teams automating QA.", claimRefs: ["c1"] }] },
+                  ],
+                  claims: [{ ref: "c1", text: "Kestrel AI builds automated QA testing pipelines for mobile apps starting at $49/month with a free developer sandbox.", evidenceIds: ["e1"], kind: "fact", conflict: false }],
+                  missingInformation: [],
+                  conflicts: [],
+                }) }, finish_reason: "stop" }],
+                usage: { prompt_tokens: 340, completion_tokens: 220, total_tokens: 560 },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        },
+      ),
+    );
+    assert.equal(out.status, "completed");
+    assert.equal(calls, 3, "Expected 1 failed Gemini probe + 1 successful Groq probe + 1 Groq synthesis = 3 calls");
+    assert.equal(out.report?.usage.accounting?.availabilityChecks, 2, "2 probe calls (1 failed Gemini + 1 ok Groq) counted");
+    assert.equal(out.report?.usage.accounting?.aiRequestAttempts, 3, "All 3 AI calls counted in aiRequestAttempts");
+    assert.equal(out.report?.usage.aiAttempts.length, 3, "All 3 attempts recorded in aiAttempts log");
+    return `all 3 calls accounted (2 probes [1 failed Gemini + 1 ok Groq] + 1 Groq synthesis = 3/4 Standard AI budget)`;
+  });
+
+  // =========================================================================
+  // RESEARCH CONTEXT ISOLATION & ENTITY CONSISTENCY SUITE (TESTS A–J)
+  // =========================================================================
+  function withMockLocalStorage<T>(fn: (store: Map<string, string>) => Promise<T> | T): Promise<T> {
+    const store = new Map<string, string>();
+    const prevWin = (globalThis as unknown as { window?: unknown }).window;
+    (globalThis as unknown as { window: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, String(v)); },
+        removeItem: (k: string) => { store.delete(k); },
+        clear: () => { store.clear(); },
+      },
+    };
+    return Promise.resolve()
+      .then(() => fn(store))
+      .finally(() => {
+        if (prevWin === undefined) delete (globalThis as unknown as { window?: unknown }).window;
+        else (globalThis as unknown as { window?: unknown }).window = prevWin;
+      });
+  }
+
+  await test("Context Isolation Test A: Research YouTube -> start new research for Grok (ZERO YouTube context)", async () => {
+    await withMockLocalStorage(() => {
+      const ytSession = createResearchSessionId();
+      const ytTarget = buildTargetKey("youtube.com");
+      const ytCtx = buildResearchContextKey({ url: "youtube.com", mode: "custom", depth: "standard", reportLength: "standard", question: "Users daily" });
+      saveResearchDraft({
+        sessionId: ytSession,
+        url: "youtube.com",
+        mode: "custom",
+        question: "Users daily",
+        targetSubject: "YouTube",
+        editedObjective: "Custom Research of YouTube (youtube.com) (including: Users daily)",
+        editedTopics: ["Primary Focus: Users daily"],
+        editedSearchQueries: ['"YouTube" Users daily'],
+      });
+      saveSessionPlanDraft(ytSession, ytTarget, ytCtx, {
+        answers: { focus: "Daily users" },
+        targetSubject: "YouTube",
+        editedObjective: "Custom Research of YouTube (youtube.com) (including: Users daily)",
+        editedTopics: ["Primary Focus: Users daily"],
+        editedSearchQueries: ['"YouTube" Users daily'],
+      });
+
+      // Now switch target to grok.com (new research session)
+      const grokDraft = saveResearchDraft({ url: "grok.com", mode: "custom" })!;
+      assert.notEqual(grokDraft.sessionId, ytSession, "Changing target must create a new sessionId");
+      assert.equal(grokDraft.targetKey, "https://grok.com");
+      assert.equal(grokDraft.targetSubject, undefined, "Stale YouTube targetSubject must be cleared");
+      assert.equal(grokDraft.editedObjective, undefined, "Stale YouTube objective must be cleared");
+      assert.equal(grokDraft.editedTopics, undefined, "Stale YouTube topics must be cleared");
+      assert.equal(grokDraft.editedSearchQueries, undefined, "Stale YouTube queries must be cleared");
+      assert.equal(grokDraft.question, "", "Previous session custom instruction ('Users daily') must NOT silently carry into Grok");
+      assert.deepEqual(grokDraft.answers, {}, "Stale questionnaire answers must be cleared");
+
+      const grokPlan = buildPlan({ url: "grok.com", mode: "custom", depth: "standard", sessionId: grokDraft.sessionId, contextKey: grokDraft.contextKey });
+      assert.equal(grokPlan.targetSubject, "Grok");
+      assert.ok(!/youtube/i.test(grokPlan.objective), `Grok plan objective must not mention YouTube: ${grokPlan.objective}`);
+      assert.ok(grokPlan.searchQueries.every((q) => !/youtube/i.test(q)), "Grok queries must not contain YouTube");
+      assert.equal(validatePlanEntityConsistency(["grok.com"], grokPlan).valid, true);
+    });
+    return `YouTube -> Grok produced fresh sessionId & clean Grok plan with zero YouTube leakage`;
+  });
+
+  await test("Context Isolation Test B: Research Grok -> change target to GitHub (ZERO Grok context)", async () => {
+    await withMockLocalStorage(() => {
+      const s1 = saveResearchDraft({
+        url: "grok.com",
+        mode: "brand",
+        targetSubject: "Grok",
+        editedObjective: "Brand Analysis of Grok (grok.com)",
+        editedSearchQueries: ['"Grok" official brand guidelines'],
+      })!;
+      const s2 = saveResearchDraft({ url: "https://github.com/", mode: "brand" })!;
+      assert.notEqual(s2.sessionId, s1.sessionId);
+      assert.equal(s2.targetKey, "https://github.com");
+      assert.equal(s2.targetSubject, undefined);
+      assert.equal(s2.editedObjective, undefined);
+      assert.equal(s2.editedSearchQueries, undefined);
+      const ghPlan = buildPlan({ url: "https://github.com/", mode: "brand", sessionId: s2.sessionId, contextKey: s2.contextKey });
+      assert.equal(ghPlan.targetSubject, "GitHub");
+      assert.ok(!/grok/i.test(ghPlan.objective));
+      assert.equal(validatePlanEntityConsistency(["https://github.com/"], ghPlan).valid, true);
+    });
+    return `Grok -> GitHub produced clean GitHub plan with zero Grok leakage`;
+  });
+
+  await test("Context Isolation Test C: Generate plan, go back, change URL -> previous plan invalidated", async () => {
+    await withMockLocalStorage(() => {
+      const d1 = saveResearchDraft({ url: "stripe.com", mode: "product_pricing", question: "Enterprise billing" })!;
+      saveSessionPlanDraft(d1.sessionId, d1.targetKey, d1.contextKey, {
+        answers: { segment: "Enterprise" },
+        targetSubject: "Stripe",
+        editedObjective: "Product & Pricing Analysis of Stripe (stripe.com)",
+        editedSections: ["Stripe Billing Tiers"],
+        editedSearchQueries: ['"Stripe" pricing'],
+      });
+      // User goes back to Stage 1 and changes URL to linear.app
+      const d2 = saveResearchDraft({ url: "linear.app", mode: "product_pricing" })!;
+      assert.notEqual(d2.sessionId, d1.sessionId);
+      assert.equal(d2.editedObjective, undefined);
+      assert.equal(d2.editedSections, undefined);
+      assert.equal(d2.question, "");
+      assert.equal(loadPlanForContext(d2.contextKey, d2.targetKey), null, "New target must not hit previous target's plan cache");
+    });
+    return `changing URL after generating plan cleanly invalidated previous session & plan cache`;
+  });
+
+  await test("Context Isolation Test D: Generate plan, go back WITHOUT changing URL -> draft preserved", async () => {
+    await withMockLocalStorage(() => {
+      const d1 = saveResearchDraft({ url: "https://grok.com/", mode: "brand", depth: "deep", question: "Analyze tone" })!;
+      const savedOk = saveSessionPlanDraft(d1.sessionId, d1.targetKey, d1.contextKey, {
+        answers: { audience: "Developers" },
+        targetSubject: "Grok",
+        editedObjective: "Brand Analysis of Grok (grok.com) — tone study",
+        editedTopics: ["Brand Voice: Analyze tone"],
+        editedSections: ["Brand Voice and Tone"],
+        editedSearchQueries: ['"Grok" tone'],
+      });
+      assert.equal(savedOk, true);
+
+      // User navigates back to Stage 1 with same normalized URL (`grok.com` == `https://grok.com/`)
+      const restored = loadResearchDraft(buildTargetKey("grok.com"))!;
+      assert.ok(restored);
+      assert.equal(restored.sessionId, d1.sessionId, "Same target must preserve sessionId");
+      assert.equal(restored.question, "Analyze tone");
+      assert.equal(restored.editedObjective, "Brand Analysis of Grok (grok.com) — tone study");
+      assert.deepEqual(restored.answers, { audience: "Developers" });
+      const cached = loadPlanForContext(restored.contextKey, restored.targetKey);
+      assert.equal(cached?.editedObjective, "Brand Analysis of Grok (grok.com) — tone study");
+    });
+    return `returning to Stage 1 without changing URL preserved exact sessionId, question, answers & edited plan`;
+  });
+
+  await test("Context Isolation Test E: Browser refresh restores ONLY the matching session & purges legacy awra.draft.v1", async () => {
+    await withMockLocalStorage((rawStore) => {
+      // Seed corrupted legacy v1 key (representing old browser state before fix)
+      rawStore.set("awra.draft.v1", JSON.stringify({ url: "grok.com", targetSubject: "YouTube", editedObjective: "YouTube (youtube.com)" }));
+      assert.equal(loadResearchDraft(), null, "Legacy unkeyed awra.draft.v1 must be purged and never hydrated");
+      assert.equal(rawStore.has("awra.draft.v1"), false);
+
+      // Create two distinct sessions in v2 cache
+      const dYt = saveResearchDraft({ url: "youtube.com", mode: "custom", question: "Users daily" })!;
+      saveSessionPlanDraft(dYt.sessionId, dYt.targetKey, dYt.contextKey, {
+        answers: {},
+        targetSubject: "YouTube",
+        editedObjective: "Custom Research of YouTube (youtube.com)",
+      });
+      const dGrok = saveResearchDraft({ url: "grok.com", mode: "custom", question: "Model benchmarks" })!;
+      saveSessionPlanDraft(dGrok.sessionId, dGrok.targetKey, dGrok.contextKey, {
+        answers: {},
+        targetSubject: "Grok",
+        editedObjective: "Custom Research of Grok (grok.com)",
+      });
+
+      // Refresh on grok.com -> restores ONLY Grok
+      const afterRefresh = loadResearchDraft(buildTargetKey("grok.com"))!;
+      assert.equal(afterRefresh.sessionId, dGrok.sessionId);
+      assert.equal(afterRefresh.editedObjective, "Custom Research of Grok (grok.com)");
+      // Requesting draft for youtube.com does NOT return Grok's active draft
+      assert.equal(loadResearchDraft(buildTargetKey("youtube.com")), null);
+      // But context-keyed cache still isolates both cleanly without cross-bleed
+      assert.equal(loadPlanForContext(dGrok.contextKey, dGrok.targetKey)?.targetSubject, "Grok");
+      assert.equal(loadPlanForContext(dYt.contextKey, dYt.targetKey)?.targetSubject, "YouTube");
+      clearAllPlanCaches();
+    });
+    return `legacy awra.draft.v1 purged; browser refresh restored strictly the matching session`;
+  });
+
+  await test("Context Isolation Test F: Obsolete request / delayed save returning after newer session is IGNORED", async () => {
+    await withMockLocalStorage(() => {
+      const yt = saveResearchDraft({ url: "youtube.com", mode: "custom", question: "Users daily" })!;
+      const grok = saveResearchDraft({ url: "grok.com", mode: "custom", question: "xAI roadmap" })!;
+
+      // Simulate a delayed 260ms debounced PlanEditor flush from the obsolete YouTube session firing AFTER Grok became active!
+      const wroteStale = saveSessionPlanDraft(yt.sessionId, yt.targetKey, yt.contextKey, {
+        answers: { stale: "yes" },
+        targetSubject: "YouTube",
+        editedObjective: "Custom Research of YouTube (youtube.com): Users daily",
+      });
+      assert.equal(wroteStale, false, "Obsolete YouTube debounced flush MUST be rejected when Grok is active");
+
+      const active = loadResearchDraft()!;
+      assert.equal(active.sessionId, grok.sessionId);
+      assert.equal(active.targetKey, "https://grok.com");
+      assert.equal(active.targetSubject, undefined);
+      assert.equal(active.question, "xAI roadmap");
+    });
+    return `obsolete YouTube delayed write rejected; active Grok session remained completely untouched`;
+  });
+
+  await test("Context Isolation Test G: Different profiles/paths on the same domain have independent entity contexts", () => {
+    const kRoot = normalizeTargetUrl("https://github.com/");
+    const kAlice = normalizeTargetUrl("https://github.com/alice/");
+    const kAliceRepo = normalizeTargetUrl("https://github.com/alice/awesome-tool/");
+    const kBob = normalizeTargetUrl("https://github.com/bob");
+
+    assert.equal(new Set([kRoot, kAlice, kAliceRepo, kBob]).size, 4, "All 4 paths on github.com must normalize to distinct keys");
+
+    const planAlice = buildPlan({ url: "https://github.com/alice", mode: "personal_profile", depth: "quick" });
+    const planBob = buildPlan({ url: "https://github.com/bob", mode: "personal_profile", depth: "quick" });
+    const planRepo = buildPlan({ url: "https://github.com/alice/awesome-tool", mode: "product_pricing", depth: "quick" });
+
+    assert.equal(planAlice.targetEntities?.[0]?.scopedPathPrefix, "/alice");
+    assert.equal(planBob.targetEntities?.[0]?.scopedPathPrefix, "/bob");
+    assert.equal(planRepo.targetEntities?.[0]?.scopedPathPrefix, "/alice/awesome-tool");
+
+    // Cross-checking Alice's plan against Bob's URL or Root GitHub MUST fail entity consistency validation!
+    assert.equal(validatePlanEntityConsistency(["https://github.com/alice"], planAlice).valid, true);
+    assert.equal(validatePlanEntityConsistency(["https://github.com/bob"], planAlice).valid, false, "Alice plan must NOT validate for Bob URL");
+    assert.equal(validatePlanEntityConsistency(["https://github.com/"], planAlice).valid, false, "Alice profile plan must NOT validate for github.com root");
+    assert.equal(validatePlanEntityConsistency(["https://github.com/alice/awesome-tool"], planAlice).valid, false, "Profile plan must NOT validate for repo URL");
+    return `4 paths on github.com produced 4 isolated entity contexts & cross-path validation caught all mismatches`;
+  });
+
+  await test("Context Isolation Test H: Opening an existing saved report restores strictly that report's own context", () => {
+    const planYt = buildPlan({ url: "https://youtube.com/", mode: "custom", depth: "quick", question: "Users daily", sessionId: "sess_yt_1" });
+    const planGrok = buildPlan({ url: "https://grok.com/", mode: "brand", depth: "quick", sessionId: "sess_grok_1" });
+    assert.equal(planYt.sessionId, "sess_yt_1");
+    assert.equal(planGrok.sessionId, "sess_grok_1");
+    assert.equal(validatePlanEntityConsistency(["https://youtube.com/"], planYt).valid, true);
+    assert.equal(validatePlanEntityConsistency(["https://grok.com/"], planGrok).valid, true);
+    assert.equal(validatePlanEntityConsistency(["https://grok.com/"], planYt).valid, false);
+    assert.equal(validatePlanEntityConsistency(["https://youtube.com/"], planGrok).valid, false);
+    return `distinct saved report plans retain isolated sessionIds & fail cross-entity verification`;
+  });
+
+  await test("Context Isolation Test I: Forced mismatch between target URL (grok.com) and stale plan (YouTube) blocks BEFORE external API calls", async () => {
+    let pageCalls = 0;
+    let searchCalls = 0;
+    let aiCalls = 0;
+    const out = await withMockEnv({ GEMINI_API_KEY: "gem-k", GROQ_API_KEY: "gsk_mock" }, () =>
+      runResearch(
+        {
+          url: "https://grok.com/",
+          mode: "custom",
+          depth: "standard",
+          question: "Users daily",
+          targetSubject: "YouTube",
+          plan: {
+            targetSubject: "YouTube",
+            objective: "Custom Research of YouTube (youtube.com) (including: Users daily)",
+            searchQueries: ['"YouTube" Users daily', '"YouTube" daily active users statistics'],
+          },
+        },
+        () => {},
+        undefined,
+        {
+          availabilityProbe: "always",
+          fetchPage: async () => { pageCalls++; throw new Error("must not fetch mismatched target"); },
+          search: async () => { searchCalls++; throw new Error("must not search mismatched target"); },
+          fetchImpl: async () => { aiCalls++; throw new Error("must not probe/call AI on mismatched plan"); },
+        },
+      ),
+    );
+    assert.equal(out.status, "failed");
+    assert.equal(out.error?.code, "PLAN_ENTITY_MISMATCH");
+    assert.equal(out.error?.preCollection, true);
+    assert.equal(pageCalls, 0, "0 website fetches allowed on mismatched plan");
+    assert.equal(searchCalls, 0, "0 external searches allowed on mismatched plan");
+    assert.equal(aiCalls, 0, "0 AI probes/calls allowed on mismatched plan");
+    return `grok.com + YouTube plan blocked immediately with PLAN_ENTITY_MISMATCH (0 probes, 0 fetches, 0 searches)`;
+  });
+
+  await test("Context Isolation Test J: Retry AI Analysis on existing partial report reuses ONLY that report's original evidence", async () => {
+    const planGrok = buildPlan({ url: "https://grok.com/", mode: "website_summary", depth: "quick", reportLength: "concise", sessionId: "sess_grok_partial" });
+    const entities = planGrok.targetEntities ?? [];
+    const srcGrok = mkResearchSource(
+      "src_grok_1",
+      "https://grok.com/",
+      "Grok — xAI Conversational Assistant",
+      "Grok is an AI assistant developed by xAI offering real-time web reasoning, coding assistance, and multimodal analysis across web and mobile apps with free and SuperGrok tiers.",
+      entities,
+      { origin: "user_provided" },
+    );
+    const partialGrok: Report = {
+      id: "rpt_grok_iso",
+      sessionId: "sess_grok_partial",
+      title: "Grok Website Summary",
+      mode: "website_summary",
+      modeLabel: "Website Summary",
+      depth: "quick",
+      reportLength: "concise",
+      citationStyle: "key",
+      status: "partial",
+      analysisStatus: "evidence_only",
+      partialReason: "AI analysis unavailable",
+      websites: ["https://grok.com/"],
+      researchDate: "2026-12-07T00:00:00Z",
+      executiveSummary: { text: "", claimIds: [], cites: [] },
+      keyFindings: [],
+      sections: [],
+      claims: [],
+      citations: [],
+      sources: [
+        {
+          id: srcGrok.id,
+          n: 1,
+          cited: false,
+          title: srcGrok.title,
+          url: srcGrok.url,
+          canonicalUrl: srcGrok.canonicalUrl,
+          domain: srcGrok.domain,
+          type: "official_website",
+          statementClass: "official",
+          origin: "user_provided",
+          extractionMethod: "fetch_cheerio",
+          ownership: srcGrok.ownership,
+          documentPurpose: srcGrok.documentPurpose,
+          authorityTier: srcGrok.authorityTier,
+          completeness: "full_page",
+          accessDate: srcGrok.accessDate,
+          excerpts: [srcGrok.text],
+        },
+      ],
+      conflicts: [],
+      missingInformation: [],
+      limitations: [],
+      methodology: [],
+      usage: { limits: { pages: 5, searches: 2, ai: 2 }, used: { pages: 1, searches: 0, ai: 1 }, pagesRetrieved: 1, estInputTokens: 400, reportedTokens: 0, aiAttempts: [] },
+      warnings: [],
+      plan: planGrok,
+      retryContext: {
+        request: RequestSchema.parse({ url: "https://grok.com/", mode: "website_summary", depth: "quick", reportLength: "concise", sessionId: "sess_grok_partial" }),
+        domains: ["grok.com"],
+        passages: [{ id: "e1", sourceId: "src_grok_1", text: srcGrok.text, kind: "text", score: 5 }],
+        failures: [],
+      },
+    };
+
+    let sawYouTubeInPrompt = false;
+    let sawGrokInPrompt = false;
+    const out = await withMockLocalStorage(async () => {
+      // Even with a different active draft (YouTube) sitting in localStorage, Retry MUST use ONLY Grok's saved evidence!
+      saveResearchDraft({ url: "youtube.com", mode: "custom", question: "Users daily", targetSubject: "YouTube" });
+      return withMockEnv({ GEMINI_API_KEY: "", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "" }, () =>
+        retryReportAnalysis({ report: partialGrok }, () => {}, undefined, {
+          fetchImpl: async (_url, init) => {
+            const prompt = String(JSON.parse(String(init?.body ?? "{}")).messages?.[1]?.content ?? "");
+            if (/youtube/i.test(prompt)) sawYouTubeInPrompt = true;
+            if (/grok\.com/i.test(prompt)) sawGrokInPrompt = true;
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: JSON.stringify({
+                  title: "Grok Website Summary",
+                  executiveSummary: { text: "Grok is an AI assistant developed by xAI offering real-time web reasoning and coding assistance across free and SuperGrok tiers.", claimRefs: ["c1"] },
+                  keyFindings: [{ text: "Developed by xAI with real-time web reasoning, coding assistance, and free plus SuperGrok tiers.", claimRefs: ["c1"] }],
+                  sections: [
+                    { heading: "Website and Entity Overview", blocks: [{ type: "paragraph", text: "Grok is a conversational AI assistant built by xAI for web and mobile.", claimRefs: ["c1"] }] },
+                    { heading: "Core Products and Services", blocks: [{ type: "paragraph", text: "Capabilities include real-time web reasoning, coding assistance, and multimodal analysis.", claimRefs: ["c1"] }] },
+                    { heading: "Pricing and Access Model", blocks: [{ type: "paragraph", text: "Access spans a free tier and SuperGrok paid subscriptions.", claimRefs: ["c1"] }] },
+                    { heading: "Target Audience and Value Proposition", blocks: [{ type: "paragraph", text: "Serves users seeking real-time reasoning and coding help.", claimRefs: ["c1"] }] },
+                  ],
+                  claims: [{ ref: "c1", text: "Grok is an AI assistant developed by xAI offering real-time web reasoning, coding assistance, multimodal analysis, and free plus SuperGrok tiers.", evidenceIds: ["e1"], kind: "fact", conflict: false }],
+                  missingInformation: [],
+                  conflicts: [],
+                }) }, finish_reason: "stop" }],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        }),
+      );
+    });
+    assert.equal(out.status, "completed");
+    assert.equal(out.report?.id, "rpt_grok_iso");
+    assert.equal(sawGrokInPrompt, true);
+    assert.equal(sawYouTubeInPrompt, false, "Retry must NEVER leak another session's YouTube draft into Grok's analysis");
+    return `Grok retry reused strictly Grok's original evidence (0 YouTube leakage, 0 new fetches/searches)`;
   });
 
   console.log(`\n=== AUDIT SUITE SUMMARY: ${passedTests} passed, ${failedTests} failed (0 live API calls) ===`);

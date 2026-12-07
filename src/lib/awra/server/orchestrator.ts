@@ -1,5 +1,14 @@
 import { z } from "zod";
-import { BUDGETS, buildObjectiveQuery, buildPlan, extraSites, hostOf, resolveEntityInfo, resolveReportLengthSpec } from "../modes.ts";
+import {
+  BUDGETS,
+  buildObjectiveQuery,
+  buildPlan,
+  extraSites,
+  hostOf,
+  resolveEntityInfo,
+  resolveReportLengthSpec,
+  validatePlanEntityConsistency,
+} from "../modes.ts";
 import {
   ReportSchema,
   RequestSchema,
@@ -16,7 +25,7 @@ import {
   type UsageAccounting,
   type WarningCategory,
 } from "../schema.ts";
-import { generate, type AiAttempt } from "./ai.ts";
+import { ensureAiAvailability, evaluateProviderAvailability, generate, type AiAttempt } from "./ai.ts";
 import { Budget } from "./budget.ts";
 import { discoverPages, type Discovery } from "./discover.ts";
 import { hasConfiguredAiProvider, preferredAiProvider } from "./env.ts";
@@ -56,11 +65,19 @@ export type Deps = {
   fetchPdf?: (d: PublicDocument) => Promise<ResearchSource>;
   search?: (query: string) => Promise<{ results: SearchResult[]; cached?: boolean; warnings?: string[] }>;
   maxDurationMs?: number;
+  /** Controls Step 3 minimal probe when provider health is unknown/stale. Production defaults to "always"; mocked tests default to "auto". */
+  availabilityProbe?: "auto" | "always" | "skip";
 };
 export type Outcome = {
   status: "completed" | "partial" | "failed" | "cancelled";
   report?: Report;
-  error?: { code: string; message: string };
+  error?: {
+    code: string;
+    message: string;
+    preCollection?: boolean;
+    retryAfterSeconds?: number;
+    details?: string[];
+  };
 };
 
 const DISC = {
@@ -432,10 +449,16 @@ export async function runResearch(
     if (!budget.warnings.includes(m)) budget.warnings.push(m);
     emit({ type: "warning", message: m, category, userMessage });
   };
-  const fail = (code: string, message: string, s: Stage = "failed"): Outcome => {
+  const fail = (
+    code: string,
+    message: string,
+    s: Stage = "failed",
+    extra?: { preCollection?: boolean; retryAfterSeconds?: number; details?: string[] },
+  ): Outcome => {
     stage(s, message);
-    emit({ type: "error", error: { code, message } });
-    return { status: s === "cancelled" ? "cancelled" : "failed", error: { code, message } };
+    const errorPayload = { code, message, ...(extra ?? {}) };
+    emit({ type: "error", error: errorPayload });
+    return { status: s === "cancelled" ? "cancelled" : "failed", error: errorPayload };
   };
 
   stage("understanding", "Understanding request");
@@ -473,29 +496,72 @@ export async function runResearch(
     }, deps.maxDurationMs);
   }
 
-  if (!deps.fetchImpl && !hasConfiguredAiProvider()) {
+  let plan!: Plan;
+  let aiAttempts: Report["usage"]["aiAttempts"] = [];
+  let urlCoverage: UrlCoverage[] = [];
+
+  // ---- Checkpoint 0: Entity Consistency Validation (BEFORE availability probes, crawling, or searches!) ----
+  if (req.plan || req.targetSubject) {
+    const incomingCheck = validatePlanEntityConsistency(sites, {
+      targetSubject: req.plan?.targetSubject || req.targetSubject || undefined,
+      objective: req.plan?.objective,
+      searchQueries: req.plan?.searchQueries,
+    });
+    if (!incomingCheck.valid) {
+      if (deadline) clearTimeout(deadline);
+      signal?.removeEventListener("abort", onAbort);
+      return fail(
+        "PLAN_ENTITY_MISMATCH",
+        `Research plan does not match target URL (${sites[0]}): ${incomingCheck.reasons[0]}`,
+        "failed",
+        {
+          preCollection: true,
+          details: incomingCheck.reasons,
+        },
+      );
+    }
+  }
+
+  // ---- Checkpoint 1: Pre-Research Fail-Fast Availability Gate (BEFORE any crawl, search, or extraction) ----
+  const shouldRunAvailabilityProbe =
+    deps.availabilityProbe === "always"
+      ? true
+      : deps.availabilityProbe === "skip"
+        ? false
+        : !deps.fetchImpl; // Production/Vercel runs probe when unknown/stale; mocked tests default to local health + cooldown check
+  const preCheck = await ensureAiAvailability(budget, {
+    fetchImpl: deps.fetchImpl,
+    allowProbe: shouldRunAvailabilityProbe,
+    dedupKey: `precheck:${sites.join(",")}`,
+  });
+  if (preCheck.attempts.length) aiAttempts = [...aiAttempts, ...preCheck.attempts];
+  if (!preCheck.available) {
     if (deadline) clearTimeout(deadline);
     signal?.removeEventListener("abort", onAbort);
+    const retryNote = preCheck.retryAfterSeconds ? ` Try again in ~${preCheck.retryAfterSeconds}s.` : "";
     return fail(
-      "MISSING_API_KEY",
-      "No approved free-tier AI provider is configured (GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY). No requests were made.",
+      preCheck.code ?? "PROVIDER_UNAVAILABLE",
+      `${preCheck.message ?? "AI providers are currently unavailable."}${retryNote}`,
+      "failed",
+      {
+        preCollection: true,
+        retryAfterSeconds: preCheck.retryAfterSeconds,
+        details: preCheck.details,
+      },
     );
   }
 
   const domains = sites.map((u) => hostOf(u));
   const cancelled = () => budget.signal.aborted;
-  const usage = (aiAttempts: Report["usage"]["aiAttempts"], accounting?: UsageAccounting): Report["usage"] => ({
+  const usage = (attemptsList: Report["usage"]["aiAttempts"], accounting?: UsageAccounting): Report["usage"] => ({
     limits: { ...budget.limits },
     used: { ...budget.used },
     pagesRetrieved: budget.pagesRetrieved,
     estInputTokens: budget.estInputTokens,
     reportedTokens: budget.reportedUsage.total,
-    aiAttempts,
+    aiAttempts: attemptsList,
     ...(accounting ? { accounting } : {}),
   });
-  let plan!: Plan;
-  let aiAttempts: Report["usage"]["aiAttempts"] = [];
-  let urlCoverage: UrlCoverage[] = [];
 
   try {
     stage("planning", "Preparing research plan...");
@@ -989,21 +1055,46 @@ export async function runResearch(
         ? "limited"
         : "complete";
 
-    // ---- Phase 5: AI Analysis (fed by the Objective-Based Evidence Matrix) ----
-    stage("analysing", "Analysing research findings...", `${passages.length} evidence passages across ${sources.length} relevant sources`);
-    const synth = await executeAiSynthesis({
-      plan,
-      req,
-      sources,
-      passages,
-      conflicts,
-      domains,
-      evidenceMatrix,
-      budget,
-      fetchImpl: deps.fetchImpl,
-      warn,
-    });
-    aiAttempts = synth.aiAttempts;
+    // ---- Checkpoint 2: Pre-Synthesis Availability Re-evaluation (ZERO external requests) ----
+    // Provider availability can change while pages/searches were being collected; avoid doomed calls & preserve evidence immediately!
+    const preSynthAvail = evaluateProviderAvailability();
+    let synth: Awaited<ReturnType<typeof executeAiSynthesis>>;
+    if (!preSynthAvail.hasConfigured || preSynthAvail.eligibleRoutes.length === 0 || !budget.canUse("ai")) {
+      const blockCode = !budget.canUse("ai") ? "BUDGET_EXHAUSTED" : preSynthAvail.primaryBlockingCode;
+      const retryPart = preSynthAvail.soonestRetryAfterSeconds ? ` (cooldown ~${preSynthAvail.soonestRetryAfterSeconds}s remaining)` : "";
+      const detailSummary = preSynthAvail.blockedReasons.slice(0, 4).join("; ");
+      const msg = !budget.canUse("ai")
+        ? "Remaining AI request budget exhausted before synthesis; collected sources have been preserved."
+        : `All eligible AI providers became unavailable during research collection${retryPart}.${detailSummary ? ` ${detailSummary}` : ""}`;
+      warn(msg, "blocking", "AI providers became unavailable during research. Your collected sources have been saved.");
+      synth = {
+        ai: null,
+        aiAttempts: [],
+        partialReason: msg,
+        lastError: {
+          code: blockCode,
+          message: msg,
+        },
+        truncatedOutput: false,
+        batchedCalls: 0,
+      };
+    } else {
+      // ---- Phase 5: AI Analysis (fed by the Objective-Based Evidence Matrix) ----
+      stage("analysing", "Analysing research findings...", `${passages.length} evidence passages across ${sources.length} relevant sources`);
+      synth = await executeAiSynthesis({
+        plan,
+        req,
+        sources,
+        passages,
+        conflicts,
+        domains,
+        evidenceMatrix,
+        budget,
+        fetchImpl: deps.fetchImpl,
+        warn,
+      });
+    }
+    aiAttempts = [...aiAttempts, ...synth.aiAttempts];
 
     const accounting: UsageAccounting = {
       liveSearchAttempts: budget.used.search,
@@ -1018,6 +1109,7 @@ export async function runResearch(
       duplicateSources: store.duplicateCount,
       sourcesUsedInSynthesis: sources.length,
       aiRequestAttempts: budget.used.ai,
+      availabilityChecks: budget.availabilityChecks,
     };
 
     stage("generating", "Preparing your report...");
@@ -1061,6 +1153,7 @@ export async function runResearch(
           : undefined);
       report = ReportSchema.parse({
         ...report,
+        sessionId: req.sessionId ?? plan.sessionId,
         qualityGate: gate,
         status: gateFailedMandatory ? "partial" : report.status,
         analysisStatus: gateFailedMandatory ? "partial_analysis" : report.analysisStatus,
@@ -1308,18 +1401,34 @@ export async function retryReportAnalysis(
       `${passages.length} passages across ${reconstructedSources.length} sources · budget up to ${budget.limits.ai} AI attempts`,
     );
 
-    const synth = await executeAiSynthesis({
-      plan,
-      req,
-      sources: reconstructedSources,
-      passages,
-      conflicts,
-      domains,
-      evidenceMatrix,
-      budget,
-      fetchImpl: deps.fetchImpl,
-      warn,
-    });
+    const retryAvail = evaluateProviderAvailability();
+    let synth: Awaited<ReturnType<typeof executeAiSynthesis>>;
+    if (!retryAvail.hasConfigured || retryAvail.eligibleRoutes.length === 0) {
+      const retryPart = retryAvail.soonestRetryAfterSeconds ? ` (cooldown ~${retryAvail.soonestRetryAfterSeconds}s remaining)` : "";
+      const msg = `AI providers are currently unavailable${retryPart}. Your saved sources remain intact.`;
+      warn(msg, "blocking", msg);
+      synth = {
+        ai: null,
+        aiAttempts: [],
+        partialReason: msg,
+        lastError: { code: retryAvail.primaryBlockingCode, message: msg },
+        truncatedOutput: false,
+        batchedCalls: 0,
+      };
+    } else {
+      synth = await executeAiSynthesis({
+        plan,
+        req,
+        sources: reconstructedSources,
+        passages,
+        conflicts,
+        domains,
+        evidenceMatrix,
+        budget,
+        fetchImpl: deps.fetchImpl,
+        warn,
+      });
+    }
 
     const combinedUsage: Report["usage"] = {
       limits: {

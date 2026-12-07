@@ -1,8 +1,15 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { X } from "lucide-react";
-import { clearResearchDraft, loadResearchDraft, saveResearchDraft } from "@/lib/awra/draft";
+import {
+  buildResearchContextKey,
+  buildTargetKey,
+  clearResearchDraft,
+  createResearchSessionId,
+  loadResearchDraft,
+  saveResearchDraft,
+} from "@/lib/awra/draft";
 import { CITATION_STYLES, DEPTHS, MODES } from "@/lib/awra/mock";
 import { detectProfileSuggestion, modeByLabel, modeDef, URL_RELATIONSHIP_OPTIONS } from "@/lib/awra/modes";
 import type { DepthId, ModeId, ReportLengthId, UrlRelationshipId } from "@/lib/awra/schema";
@@ -27,6 +34,8 @@ function lengthIdToLabel(id: ReportLengthId): (typeof REPORT_LENGTH_LABELS)[numb
 
 export function Home() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const forceNewSession = searchParams.get("new") === "1";
   const [url, setUrl] = useState("");
   const [extraUrls, setExtraUrls] = useState<string[]>([]);
   const [urlRelationship, setUrlRelationship] = useState<UrlRelationshipId>("combined");
@@ -49,12 +58,43 @@ export function Home() {
   const urlRef = useRef<HTMLInputElement>(null);
   const navigatingRef = useRef(false);
   const clearedRef = useRef(false);
+  const sessionIdRef = useRef<string>(createResearchSessionId());
+  const loadedTargetKeyRef = useRef<string>("");
+  const questionEditedRef = useRef<boolean>(false);
 
   useEffect(() => {
     const s = loadSettings();
+    if (forceNewSession) {
+      // Explicitly starting a new research job: create a clean session while preserving user preferences & saved reports
+      clearedRef.current = true;
+      clearResearchDraft();
+      sessionIdRef.current = createResearchSessionId();
+      loadedTargetKeyRef.current = "";
+      questionEditedRef.current = false;
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- initialize fresh research session on ?new=1
+      setUrl("");
+      setExtraUrls([]);
+      setUrlRelationship("combined");
+      setQuestion("");
+      setMode(modeDef(s.defaultMode).label);
+      setDepth((s.defaultDepth[0].toUpperCase() + s.defaultDepth.slice(1)) as (typeof DEPTHS)[number]);
+      setCite(s.defaultCitation === "full" ? "Fully cited" : s.defaultCitation === "list" ? "Source list only" : "Key claims cited");
+      setLengthLabel(lengthIdToLabel(s.defaultLength));
+      setCustomLength(s.defaultCustomLength || "1200 words");
+      setLanguage(s.defaultLanguage);
+      setTone(s.defaultTone);
+      setExt(true);
+      setPdf(true);
+      setHasDraft(false);
+      setHydrated(true);
+      return;
+    }
+
     const draft = loadResearchDraft();
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrate local settings and persisted draft once on mount
     if (draft) {
+      sessionIdRef.current = draft.sessionId;
+      loadedTargetKeyRef.current = draft.targetKey;
+      questionEditedRef.current = false;
       setUrl(draft.url);
       setExtraUrls(draft.extraUrls);
       setUrlRelationship(draft.urlRelationship);
@@ -70,6 +110,9 @@ export function Home() {
       setPdf(draft.pdf);
       setHasDraft(Boolean(draft.url.trim() || draft.extraUrls.some((u) => u.trim()) || draft.question.trim()));
     } else {
+      sessionIdRef.current = createResearchSessionId();
+      loadedTargetKeyRef.current = "";
+      questionEditedRef.current = false;
       setMode(modeDef(s.defaultMode).label);
       setDepth((s.defaultDepth[0].toUpperCase() + s.defaultDepth.slice(1)) as (typeof DEPTHS)[number]);
       setCite(s.defaultCitation === "full" ? "Fully cited" : s.defaultCitation === "list" ? "Source list only" : "Key claims cited");
@@ -79,7 +122,7 @@ export function Home() {
       setTone(s.defaultTone);
     }
     setHydrated(true);
-  }, []);
+  }, [forceNewSession]);
 
   const currentModeId: ModeId = modeByLabel(mode)?.id ?? "website_summary";
   const currentCitationId: "list" | "key" | "full" =
@@ -97,7 +140,14 @@ export function Home() {
     setHasDraft(anyInput);
     const timer = setTimeout(() => {
       if (!anyInput) return;
+      const nextTargetKey = buildTargetKey(url, extraUrls);
+      const targetChanged = Boolean(loadedTargetKeyRef.current && nextTargetKey && nextTargetKey !== loadedTargetKeyRef.current);
+      if (targetChanged) {
+        sessionIdRef.current = createResearchSessionId();
+        loadedTargetKeyRef.current = nextTargetKey;
+      }
       saveResearchDraft({
+        sessionId: sessionIdRef.current,
         url,
         extraUrls,
         urlRelationship,
@@ -147,9 +197,29 @@ export function Home() {
     if (error) setError("");
   }
 
+  function handlePrimaryUrlChange(nextVal: string) {
+    setUrl(nextVal);
+    if (error) setError("");
+    const trimmed = nextVal.trim();
+    if (URL_RE.test(trimmed)) {
+      const nextKey = buildTargetKey(trimmed, extraUrls);
+      if (loadedTargetKeyRef.current && nextKey !== loadedTargetKeyRef.current) {
+        // Switching to a new target website invalidates the previous session's stale plan & unedited instruction
+        sessionIdRef.current = createResearchSessionId();
+        loadedTargetKeyRef.current = nextKey;
+        if (!questionEditedRef.current && question.trim()) {
+          setQuestion("");
+        }
+      }
+    }
+  }
+
   function resetDraft() {
     clearedRef.current = true;
     clearResearchDraft();
+    sessionIdRef.current = createResearchSessionId();
+    loadedTargetKeyRef.current = "";
+    questionEditedRef.current = false;
     const s = loadSettings();
     setUrl("");
     setExtraUrls([]);
@@ -194,12 +264,34 @@ export function Home() {
     const cid = currentCitationId;
     const lenId = lengthLabelToId(lengthLabel);
     const activeRel: UrlRelationshipId = extras.length > 0 ? urlRelationship : "combined";
+    const nextTargetKey = buildTargetKey(url.trim(), extras);
+    const existing = loadResearchDraft();
+    const sameTarget = Boolean(existing && existing.targetKey === nextTargetKey);
+    const activeSessionId = sameTarget ? existing!.sessionId : createResearchSessionId();
+    // Never silently carry an unedited previous-session instruction across a target change
+    const effectiveQuestion = !sameTarget && !questionEditedRef.current && existing?.question && question === existing.question ? "" : question;
+    sessionIdRef.current = activeSessionId;
+    loadedTargetKeyRef.current = nextTargetKey;
+
+    const contextKey = buildResearchContextKey({
+      url: url.trim(),
+      extraUrls: extras,
+      mode: currentModeId,
+      urlRelationship: activeRel,
+      depth: depth.toLowerCase() as DepthId,
+      reportLength: lenId,
+      customLength,
+      question: effectiveQuestion,
+    });
 
     saveResearchDraft({
+      sessionId: activeSessionId,
+      targetKey: nextTargetKey,
+      contextKey,
       url: url.trim(),
       extraUrls: extras,
       urlRelationship: activeRel,
-      question,
+      question: effectiveQuestion,
       mode: currentModeId,
       depth: depth.toLowerCase() as DepthId,
       reportLength: lenId,
@@ -209,11 +301,22 @@ export function Home() {
       tone,
       external: ext,
       pdf,
+      ...(sameTarget
+        ? {}
+        : {
+            answers: {},
+            targetSubject: undefined,
+            editedObjective: undefined,
+            editedTopics: undefined,
+            editedObjectives: undefined,
+            editedSections: undefined,
+            editedSearchQueries: undefined,
+          }),
     });
 
     const p = new URLSearchParams({
       url: url.trim(),
-      q: question,
+      q: effectiveQuestion,
       mode: currentModeId,
       depth: depth.toLowerCase(),
       cite: cid,
@@ -222,6 +325,7 @@ export function Home() {
       pdf: pdf ? "1" : "0",
       lang: language,
       tone,
+      sid: activeSessionId,
     });
     if (lenId === "custom" && customLength.trim()) {
       p.set("clen", customLength.trim());
@@ -346,10 +450,7 @@ const CAPABILITIES = [
                 <input
                   ref={urlRef}
                   value={url}
-                  onChange={(e) => {
-                    setUrl(e.target.value);
-                    if (error) setError("");
-                  }}
+                  onChange={(e) => handlePrimaryUrlChange(e.target.value)}
                   onKeyDown={handleUrlInputKeyDown}
                   aria-label="Website URL"
                   aria-invalid={submitted && !!error}
@@ -451,7 +552,10 @@ const CAPABILITIES = [
               <div className="px-5 py-3 sm:px-6">
                 <textarea
                   value={question}
-                  onChange={(e) => setQuestion(e.target.value)}
+                  onChange={(e) => {
+                    questionEditedRef.current = true;
+                    setQuestion(e.target.value);
+                  }}
                   rows={3}
                   aria-label="Research instructions"
                   onKeyDown={(e) => {

@@ -37,6 +37,7 @@ export class Budget {
   pagesRetrieved = 0;
   cachedSearchReuses = 0;
   cachedPageReuses = 0;
+  availabilityChecks = 0;
   estInputTokens = 0;
   reportedUsage = { input: 0, output: 0, total: 0 };
   warnings: string[] = [];
@@ -97,6 +98,7 @@ export class Budget {
   canUse(kind: Kind) { return this.used[kind] < this.limits[kind] && !this.ctl.signal.aborted; }
   recordCachedSearch() { this.cachedSearchReuses++; }
   recordCachedPage() { this.cachedPageReuses++; }
+  recordAvailabilityCheck() { this.availabilityChecks++; }
   addEstimatedTokens(chars: number) { this.estInputTokens += Math.ceil(chars / 4); }
   addUsage(u?: { input?: number; output?: number; total?: number }) {
     if (!u) return;

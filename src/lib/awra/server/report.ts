@@ -1029,6 +1029,7 @@ export function assembleReport(a: AssembleArgs): Report {
     id:
       a.preserveId ||
       "rpt_" + createHash("sha1").update(websites.join("|") + a.req.mode + a.req.depth + t.toISOString()).digest("hex").slice(0, 12),
+    sessionId: a.req.sessionId ?? a.plan.sessionId,
     title: (a.ai?.title || `${a.plan.modeLabel}: ${primaryTitleLabel}`).slice(0, 200),
     researchDate: t.toISOString(),
     websites,

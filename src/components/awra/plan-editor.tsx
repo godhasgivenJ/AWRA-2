@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Plus, RefreshCw, X } from "lucide-react";
-import { loadResearchDraft, saveResearchDraft } from "@/lib/awra/draft";
+import { loadPlanForContext, loadResearchDraft, saveSessionPlanDraft } from "@/lib/awra/draft";
 import { buildObjectiveQuery, buildPlan, mapObjectiveToSections, questionsForObjective, questionsFor } from "@/lib/awra/modes";
 import type { ModeId, Plan, RequestInput, ResearchObjective } from "@/lib/awra/schema";
 import { Reveal } from "./reveal";
@@ -149,6 +149,9 @@ export function PlanEditor({
   plan,
   setPlan,
   mock,
+  sessionId,
+  targetKey,
+  contextKey,
   onStart,
   onSwitchMode,
 }: {
@@ -156,13 +159,18 @@ export function PlanEditor({
   plan: Plan;
   setPlan: (p: Plan) => void;
   mock: boolean;
+  sessionId: string;
+  targetKey: string;
+  contextKey: string;
   onStart: (answers: Record<string, string>) => void;
   onSwitchMode?: (modeId: ModeId) => void;
 }) {
   const [answers, setAnswers] = useState<Record<string, string>>(() => {
     if (mock) return {};
-    const draft = loadResearchDraft();
-    return draft?.url === base.url ? draft.answers : {};
+    const cached = loadPlanForContext(contextKey, targetKey);
+    if (cached?.answers) return cached.answers;
+    const draft = loadResearchDraft(targetKey);
+    return draft && draft.targetKey === targetKey && draft.sessionId === sessionId ? draft.answers : {};
   });
   const [qOpen, setQOpen] = useState(false);
   const submittedRef = useRef(false);
@@ -211,13 +219,12 @@ export function PlanEditor({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [triggerStart]);
 
-  // Persist edited plan fields & questionnaire answers back to the local research draft (debounced)
+  // Persist edited plan fields & questionnaire answers strictly under this session & contextKey (debounced)
   useEffect(() => {
-    if (mock) return;
+    if (mock || !targetKey || !contextKey) return;
     const timer = setTimeout(() => {
-      saveResearchDraft({
+      saveSessionPlanDraft(sessionId, targetKey, contextKey, {
         answers,
-        audience: answers.audience ?? "",
         targetSubject: plan.targetSubject,
         editedObjective: plan.objective,
         editedTopics: plan.topics,
@@ -227,7 +234,7 @@ export function PlanEditor({
       });
     }, 260);
     return () => clearTimeout(timer);
-  }, [mock, answers, plan.targetSubject, plan.objective, plan.topics, plan.objectives, plan.sections, plan.searchQueries]);
+  }, [mock, sessionId, targetKey, contextKey, answers, plan.targetSubject, plan.objective, plan.topics, plan.objectives, plan.sections, plan.searchQueries]);
 
   // Preserve canonical ResearchObjective metadata (IDs, user_added, removed, sectionMapping, queries) on topic edits
   function updateTopicsCanonical(nextTopics: string[]) {

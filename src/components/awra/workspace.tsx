@@ -3,8 +3,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Check, ChevronDown, Loader2 } from "lucide-react";
-import { loadResearchDraft, saveResearchDraft } from "@/lib/awra/draft";
-import { buildPlan, hostOf } from "@/lib/awra/modes";
+import {
+  buildResearchContextKey,
+  buildTargetKey,
+  createResearchSessionId,
+  invalidatePlanForContext,
+  loadPlanForContext,
+  loadResearchDraft,
+  saveResearchDraft,
+} from "@/lib/awra/draft";
+import { buildPlan, hostOf, validatePlanEntityConsistency } from "@/lib/awra/modes";
 import { buildMockReport, MOCK_REPORT } from "@/lib/awra/mock-report";
 import { TIMELINE } from "@/lib/awra/mock";
 import type { Counters, ModeId, Plan, ProgressEvent, Report, RequestInput, Stage, UrlRelationshipId } from "@/lib/awra/schema";
@@ -104,6 +112,7 @@ export function Workspace() {
   const sp = useSearchParams();
   const { setActivity } = useAwraShell();
   const savedId = sp.get("id") || "";
+  const urlSessionId = sp.get("sid") || "";
   const mock = sp.get("mock") === "1" || (!sp.get("url") && !savedId);
   const url = sp.get("url") || (mock ? "https://acme.example" : "");
   const question = sp.get("q") || "";
@@ -133,43 +142,121 @@ export function Workspace() {
     [sp, url, question, overrideMode, urlRelationship],
   );
 
-  const [plan, setPlan] = useState<Plan>(() => buildPlan(base));
+  const targetKey = useMemo(() => buildTargetKey(base.url, base.extraUrls ?? []), [base.url, base.extraUrls]);
+  const contextKey = useMemo(
+    () =>
+      buildResearchContextKey({
+        url: base.url,
+        extraUrls: base.extraUrls ?? [],
+        mode: base.mode,
+        urlRelationship: base.urlRelationship,
+        depth: base.depth,
+        reportLength: base.reportLength,
+        customLength: base.customLength,
+        question: base.question,
+      }),
+    [base],
+  );
+
+  const [sessionId, setSessionId] = useState<string>(() => urlSessionId || createResearchSessionId());
+  const [plan, setPlan] = useState<Plan>(() => buildPlan({ ...base, sessionId: urlSessionId || undefined, contextKey }));
   const [phase, setPhase] = useState<"loading" | "plan" | "running" | "done" | "error">(savedId ? "loading" : "plan");
   const [lastAnswers, setLastAnswers] = useState<Record<string, string>>({});
+  const requestSeqRef = useRef(0);
 
+  // Strict session & target isolation: whenever target URL(s), contextKey, or savedId change,
+  // abort any obsolete in-flight request, clear stale results/diagnostics, and validate entity consistency.
   useEffect(() => {
     if (savedId) return;
-    const built = buildPlan(base);
+    // Cancel any obsolete in-flight research request when target/session changes
+    if (ctl.current) {
+      ctl.current.abort();
+      ctl.current = null;
+    }
+    requestSeqRef.current += 1;
+    submitting.current = false;
+
+    const sites = [base.url, ...(base.extraUrls ?? [])].filter(Boolean);
+    const matchingDraft = !mock ? loadResearchDraft(targetKey) : null;
+    const nextSessionId =
+      urlSessionId ||
+      (matchingDraft && matchingDraft.targetKey === targetKey ? matchingDraft.sessionId : createResearchSessionId());
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- isolate research session when target/context changes
+    setSessionId(nextSessionId);
+    setReport(null);
+    setSavedRecord(undefined);
+    setEvents([]);
+    setCounters(null);
+    setLiveErr(null);
+    setPhase("plan");
+
+    const built = buildPlan({ ...base, sessionId: nextSessionId, contextKey });
     if (!mock) {
-      const draft = loadResearchDraft();
-      if (draft && draft.url.trim() === base.url.trim() && draft.mode === base.mode) {
-        if (draft.targetSubject) built.targetSubject = draft.targetSubject;
-        if (draft.editedObjective) built.objective = draft.editedObjective;
-        if (draft.editedObjectives?.length) {
-          built.objectives = draft.editedObjectives;
-          built.topics = draft.editedObjectives.filter((o) => !o.removed).map((o) => o.text);
-        } else if (draft.editedTopics?.length) {
-          built.topics = draft.editedTopics;
+      const cached = loadPlanForContext(contextKey, targetKey);
+      const sourceDraft =
+        cached ??
+        (matchingDraft && matchingDraft.targetKey === targetKey && matchingDraft.contextKey === contextKey ? matchingDraft : null);
+      if (sourceDraft) {
+        const candidate: Plan = {
+          ...built,
+          ...(sourceDraft.targetSubject ? { targetSubject: sourceDraft.targetSubject } : {}),
+          ...(sourceDraft.editedObjective ? { objective: sourceDraft.editedObjective } : {}),
+          ...(sourceDraft.editedObjectives?.length
+            ? {
+                objectives: sourceDraft.editedObjectives,
+                topics: sourceDraft.editedObjectives.filter((o) => !o.removed).map((o) => o.text),
+              }
+            : sourceDraft.editedTopics?.length
+              ? { topics: sourceDraft.editedTopics }
+              : {}),
+          ...(sourceDraft.editedSections?.length ? { sections: sourceDraft.editedSections } : {}),
+          ...(sourceDraft.editedSearchQueries?.length
+            ? { searchQueries: sourceDraft.editedSearchQueries.slice(0, built.budget.searches) }
+            : {}),
+        };
+        // Entity consistency gate before displaying Stage 2: reject & invalidate any stale cross-entity plan!
+        const check = validatePlanEntityConsistency(sites, candidate);
+        if (check.valid) {
+          setPlan(candidate);
+          setLastAnswers(sourceDraft.answers ?? {});
+          return;
         }
-        if (draft.editedSections?.length) built.sections = draft.editedSections;
-        if (draft.editedSearchQueries?.length) built.searchQueries = draft.editedSearchQueries.slice(0, built.budget.searches);
-        if (draft.answers && Object.keys(draft.answers).length) {
-          // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrate saved questionnaire answers
-          setLastAnswers(draft.answers);
-        }
+        invalidatePlanForContext(contextKey);
       }
+      setLastAnswers({});
     }
     setPlan(built);
-  }, [base, savedId, mock]);
+  }, [base, savedId, mock, targetKey, contextKey, urlSessionId]);
 
   const [step, setStep] = useState(0);
   const [events, setEvents] = useState<ProgressEvent[]>([]);
   const [counters, setCounters] = useState<Counters | null>(null);
-  const [liveErr, setLiveErr] = useState<{ code: string; message: string } | null>(null);
+  const [liveErr, setLiveErr] = useState<{
+    code: string;
+    message: string;
+    preCollection?: boolean;
+    retryAfterSeconds?: number;
+    details?: string[];
+  } | null>(null);
+  const [cooldownLeft, setCooldownLeft] = useState<number>(0);
   const [report, setReport] = useState<Report | null>(null);
   const [savedRecord, setSavedRecord] = useState<SavedReport | undefined>(undefined);
   const ctl = useRef<AbortController | null>(null);
   const submitting = useRef(false);
+
+  // Accurate 1-second countdown ONLY when a real server-reported retryAfterSeconds is present (never invented)
+  useEffect(() => {
+    if (!liveErr?.retryAfterSeconds || liveErr.retryAfterSeconds <= 0) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- sync countdown reset
+      setCooldownLeft(0);
+      return;
+    }
+    setCooldownLeft(liveErr.retryAfterSeconds);
+    const iv = setInterval(() => {
+      setCooldownLeft((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [liveErr]);
 
   const lastStageEvent = [...events].reverse().find((e) => e.type === "stage");
   const currentStage = lastStageEvent?.type === "stage" ? lastStageEvent.stage : undefined;
@@ -241,7 +328,26 @@ export function Workspace() {
 
   async function startLive(answers: Record<string, string>, opts: { forceExternal?: boolean } = {}) {
     if (submitting.current || phase === "running") return;
+
+    // Entity consistency check BEFORE sending any network request: rebuild cleanly if stale plan detected
+    const sites = [base.url, ...(base.extraUrls ?? [])].filter(Boolean);
+    const consistency = validatePlanEntityConsistency(sites, plan);
+    if (!consistency.valid) {
+      invalidatePlanForContext(contextKey);
+      const rebuilt = buildPlan({ ...base, sessionId, contextKey });
+      setPlan(rebuilt);
+      setLiveErr({
+        code: "PLAN_ENTITY_MISMATCH",
+        message: "Research plan did not match the current target website and has been rebuilt. Review and click Retry.",
+        preCollection: true,
+        details: consistency.reasons,
+      });
+      setPhase("plan");
+      return;
+    }
+
     submitting.current = true;
+    const myReqSeq = ++requestSeqRef.current;
     setLastAnswers(answers);
     setPhase("running");
     setEvents([]);
@@ -251,6 +357,13 @@ export function Workspace() {
     const c = new AbortController();
     ctl.current = c;
     let finalReport: Report | null = null;
+    let streamErr: {
+      code: string;
+      message: string;
+      preCollection?: boolean;
+      retryAfterSeconds?: number;
+      details?: string[];
+    } | null = null;
     try {
       const res = await fetch("/api/awra/research", {
         method: "POST",
@@ -258,6 +371,8 @@ export function Workspace() {
         headers: { "content-type": "application/json", ...accessTokenHeaders() },
         body: JSON.stringify({
           ...base,
+          sessionId,
+          contextKey,
           external: opts.forceExternal ? true : base.external,
           targetSubject: plan.targetSubject ?? "",
           answers,
@@ -272,8 +387,10 @@ export function Workspace() {
           },
         }),
       });
+      if (myReqSeq !== requestSeqRef.current) return; // Ignore delayed responses from obsolete sessions
       if (!res.ok || !res.body) {
         const j = await res.json().catch(() => null);
+        if (myReqSeq !== requestSeqRef.current) return;
         setLiveErr({
           code: j?.error?.code ?? `HTTP_${res.status}`,
           message: j?.error?.message ?? `Request failed (${res.status})`,
@@ -287,25 +404,63 @@ export function Workspace() {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (myReqSeq !== requestSeqRef.current) {
+          void reader.cancel();
+          return;
+        }
         buf += dec.decode(value, { stream: true });
         const lines = buf.split("\n");
         buf = lines.pop() ?? "";
         for (const l of lines) {
           if (!l.trim()) continue;
           const ev = JSON.parse(l) as ProgressEvent;
+          if (myReqSeq !== requestSeqRef.current) return;
           setEvents((e) => [...e, ev]);
           if (ev.type === "stage") setCounters(ev.counters);
           else if (ev.type === "report") finalReport = ev.report;
-          else if (ev.type === "error") setLiveErr(ev.error);
+          else if (ev.type === "error") {
+            streamErr = ev.error;
+            setLiveErr(ev.error);
+          }
         }
       }
+      if (myReqSeq !== requestSeqRef.current) return;
       if (finalReport) {
         setReport(finalReport);
         setPhase("done");
+      } else if (streamErr?.preCollection) {
+        // Persist all settings & plan edits locally under this session and stay on the planning screen
+        saveResearchDraft({
+          sessionId,
+          targetKey,
+          contextKey,
+          url: base.url,
+          extraUrls: base.extraUrls,
+          urlRelationship: base.urlRelationship,
+          question: base.question,
+          mode: base.mode,
+          depth: base.depth,
+          citation: base.citation,
+          reportLength: base.reportLength,
+          customLength: base.customLength,
+          external: base.external,
+          pdf: base.pdf,
+          language: base.language,
+          tone: base.tone,
+          targetSubject: plan.targetSubject,
+          editedObjective: plan.objective,
+          editedObjectives: plan.objectives,
+          editedTopics: plan.topics,
+          editedSections: plan.sections,
+          editedSearchQueries: plan.searchQueries,
+          answers,
+        });
+        setPhase("plan");
       } else {
         setPhase("error");
       }
     } catch (e) {
+      if (myReqSeq !== requestSeqRef.current) return;
       setLiveErr(
         c.signal.aborted
           ? { code: "CANCELLED", message: "Research cancelled." }
@@ -313,7 +468,9 @@ export function Workspace() {
       );
       setPhase("error");
     } finally {
-      submitting.current = false;
+      if (myReqSeq === requestSeqRef.current) {
+        submitting.current = false;
+      }
     }
   }
 
@@ -386,7 +543,55 @@ export function Workspace() {
 
             {phase === "plan" && (
               <Reveal delayMs={60}>
-                <PlanEditor base={base} plan={plan} setPlan={setPlan} mock={mock} onStart={start} onSwitchMode={handleSwitchMode} />
+                {liveErr?.preCollection && (
+                  <div
+                    role="alert"
+                    className="mt-6 space-y-3 rounded-lg border border-amber-500/50 bg-aw-surface/94 p-5 backdrop-blur-md"
+                  >
+                    <div>
+                      <p className="text-[17px] font-medium text-aw-fg">Research temporarily unavailable</p>
+                      <p className="mt-1 text-[14.5px] text-aw-muted">
+                        AI providers are currently unavailable. Your research settings have been saved.
+                      </p>
+                      {cooldownLeft > 0 && (
+                        <p className="mt-1.5 font-aw-mono text-[12.5px] text-aw-fg/90">
+                          Remaining cooldown: {cooldownLeft}s
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5 text-[14px]">
+                      <button
+                        type="button"
+                        onClick={() => void startLive(lastAnswers)}
+                        className="inline-flex h-9 items-center rounded-md bg-aw-accent px-4 font-medium text-white transition-colors hover:bg-aw-accent-hover"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                    <details className="rounded-md border border-aw-border/75 bg-aw-bg/45 px-4 py-2.5 text-[12px] text-aw-muted">
+                      <summary className="cursor-pointer font-medium text-aw-fg">Technical details</summary>
+                      <div className="mt-2 space-y-1 font-aw-mono">
+                        <p>Error category: {liveErr.code}</p>
+                        {liveErr.message && <p>{liveErr.message}</p>}
+                        {(liveErr.details ?? []).map((d, i) => (
+                          <p key={i}>• {d}</p>
+                        ))}
+                      </div>
+                    </details>
+                  </div>
+                )}
+                <PlanEditor
+                  key={`${sessionId}:${contextKey}`}
+                  base={base}
+                  plan={plan}
+                  setPlan={setPlan}
+                  mock={mock}
+                  sessionId={sessionId}
+                  targetKey={targetKey}
+                  contextKey={contextKey}
+                  onStart={start}
+                  onSwitchMode={handleSwitchMode}
+                />
               </Reveal>
             )}
 
