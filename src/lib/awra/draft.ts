@@ -1,5 +1,5 @@
 // Lightweight client-side research draft persistence (localStorage only, never stores API keys).
-import type { DepthId, ModeId, ReportLengthId, UrlRelationshipId } from "./schema";
+import type { DepthId, ModeId, ReportLengthId, ResearchObjective, UrlRelationshipId } from "./schema";
 
 export type ResearchDraft = {
   url: string;
@@ -20,6 +20,7 @@ export type ResearchDraft = {
   targetSubject?: string;
   editedObjective?: string;
   editedTopics?: string[];
+  editedObjectives?: ResearchObjective[];
   editedSections?: string[];
   editedSearchQueries?: string[];
   updatedAt: string;
@@ -72,11 +73,14 @@ export function loadResearchDraft(): ResearchDraft | null {
       editedTopics: Array.isArray(parsed.editedTopics)
         ? parsed.editedTopics.filter((t): t is string => typeof t === "string").slice(0, 40)
         : undefined,
+      editedObjectives: Array.isArray(parsed.editedObjectives)
+        ? (parsed.editedObjectives as ResearchObjective[]).slice(0, 45)
+        : undefined,
       editedSections: Array.isArray(parsed.editedSections)
         ? parsed.editedSections.filter((s): s is string => typeof s === "string").slice(0, 30)
         : undefined,
       editedSearchQueries: Array.isArray(parsed.editedSearchQueries)
-        ? parsed.editedSearchQueries.filter((q): q is string => typeof q === "string").slice(0, 8)
+        ? parsed.editedSearchQueries.filter((q): q is string => typeof q === "string").slice(0, 12)
         : undefined,
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
@@ -108,6 +112,7 @@ export function saveResearchDraft(patch: Partial<ResearchDraft>): ResearchDraft 
       targetSubject: existing?.targetSubject,
       editedObjective: existing?.editedObjective,
       editedTopics: existing?.editedTopics,
+      editedObjectives: existing?.editedObjectives,
       editedSections: existing?.editedSections,
       editedSearchQueries: existing?.editedSearchQueries,
       ...patch,

@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "test:research": "tsx tests/research-pipeline.test.ts"
   },
   "dependencies": {
     "@react-pdf/renderer": "^4.9.2",

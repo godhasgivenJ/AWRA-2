@@ -184,33 +184,24 @@ export function ReportDocument(p: Props) {
         : <h1 className={`text-[2.1em] font-semibold leading-[1.14] tracking-tight ${T.headings === "caps" ? "uppercase tracking-wide text-[1.65em]" : ""}`}>{r.title}</h1>}
       <p className="mt-2.5 text-[0.84em] opacity-65">{r.modeLabel} · prepared {r.researchDate.slice(0, 10)} · {r.websites.join(", ")} · {r.depth} depth</p>
       {r.status === "partial" && (
-        <div className="mt-4 space-y-2 rounded-md border-l-4 border-amber-600 bg-amber-50 p-3.5 text-[0.88em] text-[#3b2506]">
+        <div className="mt-4 space-y-2.5 rounded-md border-l-4 border-amber-600 bg-amber-50 p-4 text-[0.88em] text-[#3b2506]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-2 font-semibold">
-              <span className="rounded bg-amber-600/15 px-2 py-0.5 font-mono text-[0.78em] uppercase tracking-wider text-amber-900">
-                {evidenceOnly ? "Evidence-Only Partial Report" : "Partial Report"}
+              <span className="rounded bg-amber-600/15 px-2 py-0.5 font-mono text-[0.76em] uppercase tracking-wider text-amber-900">
+                {evidenceOnly ? "Evidence Saved" : "Partial Report"}
               </span>
-              <span>{evidenceOnly ? "Website evidence preserved — AI synthesis not yet completed" : "Incomplete research coverage"}</span>
+              <span>Research collected. Analysis incomplete.</span>
             </span>
           </div>
           <p className="leading-relaxed">
-            {r.partialReason ?? "AI analysis did not complete."}
+            {evidenceOnly
+              ? `Your ${r.sources.length} sources have been saved. Retry analysis without collecting them again.`
+              : `Your ${r.sources.length} sources have been saved, but some report sections could not be completed. Retry analysis without collecting them again.`}
           </p>
-          {r.lastError && (
-            <p className="font-mono text-[0.8em] opacity-85">
-              Diagnostic: {r.lastError.code}
-              {r.lastError.provider ? ` · provider=${r.lastError.provider}` : ""}
-              {r.lastError.model ? ` · model=${r.lastError.model}` : ""}
-              {r.lastError.status ? ` · HTTP ${r.lastError.status}` : ""}
-              {r.lastError.providerCode ? ` (${r.lastError.providerCode})` : ""}
-              {r.lastError.invalidField ? ` · field=${r.lastError.invalidField}` : ""}
-              {r.lastError.attempt ? ` · attempt #${r.lastError.attempt}` : ""}
-            </p>
-          )}
           {retryUi && (
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-amber-900/15 pt-2.5">
               <span className="font-mono text-[0.8em] opacity-85">
-                Recovery budget: up to {aiBudget} AI attempts · 0 website fetches · 0 external searches ({r.sources.length} saved sources reused)
+                {r.sources.length} saved sources reused · up to {aiBudget} AI attempts · 0 new fetches or searches
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -232,6 +223,44 @@ export function ReportDocument(p: Props) {
             </div>
           )}
           {retryUi?.disabledReason && <p className="text-[0.8em] opacity-75">{retryUi.disabledReason}</p>}
+          {(r.lastError || r.partialReason || r.usage.aiAttempts.length > 0) && (
+            <details className="rounded border border-amber-900/15 bg-amber-900/[0.04] px-3 py-2 text-[0.82em]">
+              <summary className="cursor-pointer select-none font-medium text-amber-950/85">
+                Technical details
+                {r.lastError?.code ? ` (${r.lastError.code})` : ""}
+                {r.usage.aiAttempts.length > 0 ? ` · ${r.usage.aiAttempts.length} attempt${r.usage.aiAttempts.length === 1 ? "" : "s"}` : ""}
+              </summary>
+              <div className="mt-2 space-y-1.5 font-mono text-[0.92em] opacity-90">
+                {r.lastError && (
+                  <p className="break-words">
+                    Code: {r.lastError.code}
+                    {r.lastError.provider ? ` · provider=${r.lastError.provider}` : ""}
+                    {r.lastError.model ? ` · model=${r.lastError.model}` : ""}
+                    {r.lastError.status ? ` · HTTP ${r.lastError.status}` : ""}
+                    {r.lastError.providerCode ? ` (${r.lastError.providerCode})` : ""}
+                    {r.lastError.invalidField ? ` · field=${r.lastError.invalidField}` : ""}
+                    {r.lastError.attempt ? ` · attempt #${r.lastError.attempt}` : ""}
+                  </p>
+                )}
+                {r.lastError?.message && <p className="break-words">Detail: {r.lastError.message}</p>}
+                {r.partialReason && r.partialReason !== r.lastError?.message && (
+                  <p className="break-words">Reason: {r.partialReason}</p>
+                )}
+                {r.usage.aiAttempts.length > 0 && (
+                  <ul className="list-disc space-y-0.5 pl-4">
+                    {r.usage.aiAttempts.slice(-6).map((a, idx) => (
+                      <li key={idx} className="break-words">
+                        Attempt #{a.attempt}: {a.provider}/{a.model} — {a.ok ? "OK" : a.code ?? "FAILED"}
+                        {a.status ? ` (HTTP ${a.status})` : ""}
+                        {typeof a.latencyMs === "number" ? ` · ${a.latencyMs}ms` : ""}
+                        {!a.ok && a.message ? ` — ${a.message}` : ""}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </details>
+          )}
         </div>
       )}
       {style.showToc && visible.length > 0 && (

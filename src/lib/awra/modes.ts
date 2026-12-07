@@ -3,10 +3,14 @@ import {
   MODE_IDS,
   type DepthId,
   type EntityKind,
+  type EntityType,
   type ModeId,
   type Plan,
+  type PlannedQuery,
   type ReportLengthId,
   type RequestInput,
+  type ResearchObjective,
+  type SourceOwnershipCategory,
   type TargetEntity,
   type UrlRelationshipId,
 } from "./schema";
@@ -33,21 +37,61 @@ export type ModeDef = {
   disclaimer?: string;
 };
 
-/** Well-known product-domain to parent-company + product anchors so disambiguation works even before homepage scrape. */
-const KNOWN_ENTITY_MAP: Record<string, { name: string; parent?: string; aliases?: string[] }> = {
-  "chatgpt.com": { name: "ChatGPT", parent: "OpenAI", aliases: ["openai.com", "chat.openai.com"] },
-  "openai.com": { name: "OpenAI", aliases: ["chatgpt.com"] },
-  "claude.ai": { name: "Claude", parent: "Anthropic", aliases: ["anthropic.com"] },
-  "gemini.google.com": { name: "Google Gemini", parent: "Google" },
-  "gamma.app": { name: "Gamma", aliases: ["gamma.app"] },
-  "perplexity.ai": { name: "Perplexity AI" },
-  "cursor.com": { name: "Cursor", parent: "Anysphere" },
-  "linear.app": { name: "Linear" },
-  "notion.so": { name: "Notion", aliases: ["notion.com"] },
-  "notion.com": { name: "Notion", aliases: ["notion.so"] },
-  "vercel.com": { name: "Vercel" },
-  "stripe.com": { name: "Stripe" },
-  "figma.com": { name: "Figma" },
+/** Well-known entity registry so canonical domains, official org handles, and parent companies resolve deterministically. */
+const KNOWN_ENTITY_MAP: Record<
+  string,
+  {
+    name: string;
+    entityType?: EntityType;
+    parent?: string;
+    aliases?: string[];
+    officialDomains?: string[];
+    confirmedOrgAccounts?: string[];
+  }
+> = {
+  "github.com": {
+    name: "GitHub",
+    entityType: "company",
+    parent: "Microsoft",
+    aliases: ["GitHub Inc.", "GitHub, Inc."],
+    officialDomains: [
+      "github.com",
+      "docs.github.com",
+      "brand.github.com",
+      "github.blog",
+      "resources.github.com",
+      "support.github.com",
+      "githubstatus.com",
+      "skills.github.com",
+      "education.github.com",
+    ],
+    confirmedOrgAccounts: ["github"],
+  },
+  "chatgpt.com": { name: "ChatGPT", entityType: "product", parent: "OpenAI", aliases: ["openai.com", "chat.openai.com"], officialDomains: ["chatgpt.com", "openai.com", "help.openai.com"] },
+  "openai.com": { name: "OpenAI", entityType: "company", aliases: ["chatgpt.com"], officialDomains: ["openai.com", "platform.openai.com", "help.openai.com", "chatgpt.com"] },
+  "claude.ai": { name: "Claude", entityType: "product", parent: "Anthropic", aliases: ["anthropic.com"], officialDomains: ["claude.ai", "anthropic.com", "docs.anthropic.com"] },
+  "gemini.google.com": { name: "Google Gemini", entityType: "product", parent: "Google", officialDomains: ["gemini.google.com", "ai.google.dev", "deepmind.google"] },
+  "gamma.app": { name: "Gamma", entityType: "company", aliases: ["gamma.app"], officialDomains: ["gamma.app", "help.gamma.app"] },
+  "perplexity.ai": { name: "Perplexity AI", entityType: "company", officialDomains: ["perplexity.ai", "docs.perplexity.ai"] },
+  "cursor.com": { name: "Cursor", entityType: "product", parent: "Anysphere", officialDomains: ["cursor.com", "docs.cursor.com"] },
+  "linear.app": { name: "Linear", entityType: "company", officialDomains: ["linear.app"] },
+  "notion.so": { name: "Notion", entityType: "company", aliases: ["notion.com"], officialDomains: ["notion.so", "notion.com"] },
+  "notion.com": { name: "Notion", entityType: "company", aliases: ["notion.so"], officialDomains: ["notion.com", "notion.so"] },
+  "vercel.com": { name: "Vercel", entityType: "company", officialDomains: ["vercel.com"] },
+  "stripe.com": { name: "Stripe", entityType: "company", officialDomains: ["stripe.com", "docs.stripe.com"] },
+  "figma.com": { name: "Figma", entityType: "company", officialDomains: ["figma.com", "help.figma.com"] },
+};
+
+const KIND_TO_ENTITY_TYPE: Record<EntityKind, EntityType> = {
+  website: "company",
+  person_profile: "individual",
+  person_or_org_profile: "organization",
+  company_profile: "company",
+  repository: "software_repository",
+  creator_profile: "individual",
+  author_profile: "individual",
+  product_listing: "marketplace_listing",
+  article: "publication",
 };
 
 export function hostOf(u: string): string {
@@ -123,6 +167,7 @@ export function resolveEntityInfo(
   const finishPlatform = (opts: {
     name: string;
     kind: EntityKind;
+    entityType?: EntityType;
     hostPlatform: string;
     handle?: string;
     scopedPathPrefix?: string;
@@ -147,9 +192,17 @@ export function resolveEntityInfo(
       domain,
       name: resolvedName,
       kind: opts.kind,
+      entityType: opts.entityType ?? KIND_TO_ENTITY_TYPE[opts.kind],
       isPlatformHosted: true,
       hostPlatform: opts.hostPlatform,
       handle,
+      aliases: distinctHandle ? [distinctHandle] : [],
+      officialDomains: [],
+      confirmedOrgAccounts: handle ? [handle.toLowerCase()] : [],
+      profileIdentifiers: [
+        ...(handle ? [`${opts.hostPlatform.toLowerCase()}:${handle}`] : []),
+        ...(opts.scopedPathPrefix ? [`${domain}${opts.scopedPathPrefix}`] : []),
+      ],
       scopedPathPrefix: opts.scopedPathPrefix,
       ambiguous: opts.ambiguous,
       queryAnchor,
@@ -158,7 +211,22 @@ export function resolveEntityInfo(
     };
   };
 
-  // 1. GitHub: github.com/{user} or github.com/{owner}/{repo}
+  // 1. GitHub: github.com/orgs/{org}, github.com/{user}, or github.com/{owner}/{repo}
+  // Note: github.com/ (root) or reserved GitHub company paths (/about, /pricing, /features, etc.) fall through to GitHub company entity.
+  if (domain === "github.com" && lowSegs[0] === "orgs" && pathSegments[1]) {
+    const org = pathSegments[1];
+    const excl = ["github", "github.com", "github enterprise", "github copilot"];
+    return finishPlatform({
+      name: org,
+      kind: "company_profile",
+      entityType: "organization",
+      hostPlatform: "GitHub",
+      handle: org,
+      scopedPathPrefix: `/${org}`,
+      excludedPlatformTerms: excl,
+      extraTerms: [org],
+    });
+  }
   if (domain === "github.com" && pathSegments.length >= 1 && !GITHUB_RESERVED.has(lowSegs[0])) {
     const owner = pathSegments[0];
     const excl = ["github", "github.com", "github enterprise", "github copilot"];
@@ -321,6 +389,35 @@ export function resolveEntityInfo(
     });
   }
 
+  // 5b. Reddit communities (reddit.com/r/{subreddit}) & Notion-hosted publications (*.notion.site)
+  if (domain === "reddit.com" && lowSegs[0] === "r" && pathSegments[1]) {
+    const sub = pathSegments[1];
+    return finishPlatform({
+      name: `r/${sub}`,
+      kind: "company_profile",
+      entityType: "community_platform",
+      hostPlatform: "Reddit",
+      handle: sub,
+      scopedPathPrefix: `/r/${sub}`,
+      excludedPlatformTerms: ["reddit", "reddit.com"],
+      extraTerms: [sub, `r/${sub}`],
+    });
+  }
+  if (domain.endsWith(".notion.site")) {
+    const pubStem = domain.replace(/\.notion\.site$/, "");
+    const pageLabel = cleanPageLabel(extraHints?.h1 || discoveredTitle, ["notion", "notion.site"]) || humanizeSlug(pubStem);
+    return finishPlatform({
+      name: pageLabel,
+      kind: "article",
+      entityType: "publication",
+      hostPlatform: "Notion",
+      handle: pubStem,
+      scopedPathPrefix: parsed?.pathname && parsed.pathname !== "/" ? parsed.pathname : undefined,
+      excludedPlatformTerms: ["notion", "notion.so", "notion.site"],
+      extraTerms: [pageLabel, pubStem],
+    });
+  }
+
   // 6. Product listing URLs on marketplaces / review directories
   const isProductMarketplace =
     (/^amazon\./.test(domain) && /\/(dp|gp\/product)\//i.test(parsed?.pathname ?? "")) ||
@@ -361,8 +458,13 @@ export function resolveEntityInfo(
       domain,
       name: userSubject || artName,
       kind: "article",
+      entityType: "publication",
       isPlatformHosted: true,
       hostPlatform: pubStem[0].toUpperCase() + pubStem.slice(1),
+      aliases: [],
+      officialDomains: [],
+      confirmedOrgAccounts: [],
+      profileIdentifiers: parsed?.pathname ? [`${domain}${parsed.pathname}`] : [],
       scopedPathPrefix: parsed?.pathname,
       queryAnchor: `"${userSubject || artName}"`,
       terms: [...new Set([(userSubject || artName).toLowerCase(), artName.toLowerCase()])],
@@ -374,16 +476,26 @@ export function resolveEntityInfo(
   const known = KNOWN_ENTITY_MAP[domain];
   if (known) {
     const name = userSubject || known.name;
-    const queryAnchor = known.parent && !userSubject ? `"${known.parent}" "${name}"` : `"${name}" (${domain})`;
-    const terms = [name, ...(known.parent ? [known.parent] : []), domain, ...(known.aliases ?? [])]
+    // Keep anchor focused on the target company itself when the domain IS the primary entity (e.g. GitHub)
+    const queryAnchor =
+      known.parent && known.entityType === "product" && !userSubject
+        ? `"${known.parent}" "${name}"`
+        : `"${name}"`;
+    const terms = [name, domain, ...(known.aliases ?? []), ...(known.entityType === "product" && known.parent ? [known.parent] : [])]
       .map((x) => x.toLowerCase());
     return {
       url: parsed ? parsed.toString() : normalizedUrl,
       domain,
       name,
       kind: "website",
+      entityType: known.entityType ?? "company",
       isPlatformHosted: false,
       parent: known.parent,
+      parentCompany: known.parent,
+      aliases: known.aliases ?? [],
+      officialDomains: known.officialDomains ?? [domain],
+      confirmedOrgAccounts: known.confirmedOrgAccounts ?? [],
+      profileIdentifiers: [],
       queryAnchor,
       terms: [...new Set(terms)],
       excludedPlatformTerms: [],
@@ -410,8 +522,14 @@ export function resolveEntityInfo(
     domain,
     name,
     kind: "website",
+    entityType: "company",
     isPlatformHosted: false,
     parent,
+    parentCompany: parent,
+    aliases: [],
+    officialDomains: [domain],
+    confirmedOrgAccounts: [],
+    profileIdentifiers: [],
     queryAnchor,
     terms,
     excludedPlatformTerms: [],
@@ -916,11 +1034,11 @@ export const MODE_DEFS: ModeDef[] = [
       "Brand Risks: Reputational, safety, competitive imitation, or commoditization risks",
     ],
     queries: [
-      "{e} brand identity positioning value proposition target audience",
-      "{e} brand history naming product ecosystem tiers",
-      "{e} public reputation customer perception reviews trust",
-      "{e} vs competitors brand differentiation market perception",
-      "{e} latest brand announcements controversies news",
+      "{e} official brand guidelines logo typography colors",
+      "{e} company history founders ownership acquisition milestones",
+      "{e} official product positioning messaging value proposition",
+      "{e} customer reviews reputation user perception pros cons",
+      "{e} independent brand analysis market differentiation competitors",
     ],
     sections: [
       "Brand Overview and Identity Architecture",
@@ -1102,9 +1220,9 @@ export function extraSites(req: RequestInput): string[] {
 }
 
 export const BUDGETS = {
-  quick: { pages: 3, searches: 1, aiAttempts: 2, pdfs: 1 },
-  standard: { pages: 8, searches: 3, aiAttempts: 3, pdfs: 2 },
-  deep: { pages: 15, searches: 5, aiAttempts: 5, pdfs: 4 },
+  quick: { pages: 5, searches: 2, aiAttempts: 2, pdfs: 1 },
+  standard: { pages: 12, searches: 5, aiAttempts: 4, pdfs: 2 },
+  deep: { pages: 25, searches: 10, aiAttempts: 7, pdfs: 4 },
 } as const;
 
 const OBJECTIVE_TARGETS: Record<DepthId, number> = {
@@ -1118,6 +1236,219 @@ const SECTION_TARGETS: Record<DepthId, number> = {
   standard: 8,   // 7–9 target band
   deep: 12,      // 10–14 target band
 };
+
+/** Deterministic template converter: broad research objective -> specific answerable research questions. */
+export function questionsForObjective(topic: string, entityName: string): string[] {
+  const low = topic.toLowerCase();
+  if (/\b(founder|founders|co-founder|founding|history|origin|acquisition|ownership|established|launched)\b/.test(low)) {
+    return [
+      `Who founded ${entityName}?`,
+      `When was ${entityName} founded and when did the product launch?`,
+      `What roles did the founders hold at ${entityName}?`,
+      `What major ownership changes, acquisitions, or milestones shaped ${entityName}?`,
+      `Are there conflicting historical accounts regarding ${entityName}'s founding or history?`,
+    ];
+  }
+  if (/\b(visual identity|brand identity|brand guide|guidelines|logo|typography|color|mascot|design language|naming)\b/.test(low)) {
+    return [
+      `What visual marks, logos, or symbols does ${entityName} use?`,
+      `What does ${entityName}'s official brand guide specify for typography, colors, and logo usage?`,
+      `What brand attributes and naming conventions are officially documented?`,
+      `How has ${entityName}'s visual and brand identity evolved over time?`,
+    ];
+  }
+  if (/\b(brand voice|tone|messaging|tagline|narrative|personality)\b/.test(low)) {
+    return [
+      `What verbal tone, editorial voice, and register does ${entityName} use on official pages?`,
+      `What primary taglines, headline promises, and narrative themes define ${entityName}'s messaging?`,
+      `How consistent is ${entityName}'s messaging across homepage, product, and documentation pages?`,
+    ];
+  }
+  if (/\b(customer perception|reputation|review|sentiment|feedback|complaint|praise)\b/.test(low)) {
+    return [
+      `What do independent customer reviews report about ${entityName}?`,
+      `What recurring positive experiences are documented by users?`,
+      `What recurring complaints or criticisms are documented?`,
+      `What sample-size or selection limitations affect review representativeness?`,
+    ];
+  }
+  if (/\b(pricing|plans|tiers|monetization|revenue|billing|quota|free tier|business model)\b/.test(low)) {
+    return [
+      `What free and paid plans does ${entityName} publish, with exact pricing and billing cadence?`,
+      `What feature limits, quotas, or enterprise terms differentiate ${entityName}'s tiers?`,
+      `How does ${entityName} monetize individual, team, and enterprise segments?`,
+    ];
+  }
+  if (/\b(competitor|alternative|differentiation|positioning|comparison|moat)\b/.test(low)) {
+    return [
+      `Who are ${entityName}'s primary direct competitors and adjacent alternatives?`,
+      `How does ${entityName} differentiate on capabilities, ecosystem, and positioning?`,
+      `Where do independent sources identify competitive advantages or vulnerabilities?`,
+    ];
+  }
+  if (/\b(trust|security|privacy|compliance|governance|controversy|risk)\b/.test(low)) {
+    return [
+      `What security certifications, privacy controls, and governance disclosures does ${entityName} publish?`,
+      `What public controversies, incidents, or trust concerns are documented by independent sources?`,
+    ];
+  }
+  const cleanTopic = topic.replace(/^[^:]{2,32}:\s*/, "").trim();
+  return [
+    `What verified facts from official and independent sources address "${cleanTopic}" for ${entityName}?`,
+    `What specific dates, figures, or named attributes support findings on "${cleanTopic}"?`,
+  ];
+}
+
+/** Deterministically maps a research objective to existing or newly suggested report sections. */
+export function mapObjectiveToSections(topic: string, availableSections: string[]): string[] {
+  const low = topic.toLowerCase();
+  if (/\b(founder|founders|co-founder|founding|leadership)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\b(founder|history|leadership|overview)\b/i.test(s));
+    return matched.length ? matched.slice(0, 2) : ["Founders and Company History"];
+  }
+  if (/\b(visual identity|brand guide|logo|typography|color|design)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\b(visual|design|identity|brand overview)\b/i.test(s));
+    return matched.length ? matched.slice(0, 2) : ["Visual Identity and Brand Guidelines"];
+  }
+  if (/\b(brand voice|tone|messaging|tagline|personality)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\b(voice|tone|messaging|personality)\b/i.test(s));
+    return matched.length ? matched.slice(0, 2) : ["Brand Voice, Tone, and Messaging Hierarchy"];
+  }
+  if (/\b(customer perception|reputation|review|sentiment)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\b(reputation|perception|review|sentiment|trust)\b/i.test(s));
+    return matched.length ? matched.slice(0, 2) : ["Public Reputation and Customer Perception"];
+  }
+  if (/\b(product ecosystem|sub-brands?|tier naming|naming conventions|apps, and extensions)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\b(ecosystem|tier naming|sub-brand|product)\b/i.test(s));
+    return matched.length ? matched.slice(0, 2) : ["Product Ecosystem and Tier Naming Strategy"];
+  }
+  if (/\b(pricing|tier|billing|monetization|business model)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\b(pricing|business model|monetization|billing|tier)\b/i.test(s));
+    return matched.length ? matched.slice(0, 2) : ["Pricing and Business Model"];
+  }
+  if (/\b(competitor|alternative|comparison|differentiation)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\b(competit|compar|different|positioning)\b/i.test(s));
+    return matched.length ? matched.slice(0, 2) : ["Competitive Landscape and Differentiation"];
+  }
+  const words = low.split(/[^a-z0-9]+/).filter((w) => w.length >= 4);
+  const scored = availableSections
+    .map((sec) => ({ sec, hits: words.filter((w) => sec.toLowerCase().includes(w)).length }))
+    .filter((x) => x.hits > 0)
+    .sort((a, b) => b.hits - a.hits);
+  if (scored.length) return scored.slice(0, 2).map((x) => x.sec);
+  const titleStem = topic.replace(/^[^:]{2,30}:\s*/, "").replace(/[.?!]+$/, "").trim();
+  if (titleStem.length >= 3 && titleStem.length <= 64) {
+    return [titleStem[0].toUpperCase() + titleStem.slice(1)];
+  }
+  return availableSections.slice(0, 1);
+}
+
+/** Deterministically builds an entity-anchored, objective-specific search query and intended source category. */
+export function buildObjectiveQuery(
+  obj: Pick<ResearchObjective, "id" | "text" | "questions">,
+  entity: TargetEntity,
+): PlannedQuery {
+  const low = obj.text.toLowerCase();
+  const anchor = entity.queryAnchor;
+  const q1 = obj.questions[0] ?? `Investigate ${obj.text} for ${entity.name}`;
+
+  if (/\b(founder|founders|co-founder|founding|history|origin|acquisition|ownership)\b/.test(low)) {
+    return {
+      query: `${anchor} company founders founding date history acquisition`,
+      objectiveIds: [obj.id],
+      targetEntity: entity.name,
+      researchQuestion: q1,
+      intendedSourceCategory: "THIRD_PARTY_REPORTING",
+    };
+  }
+  if (/\b(visual identity|brand guide|guidelines|logo|typography|color|mascot)\b/.test(low)) {
+    return {
+      query: `${anchor} official brand guidelines logo typography colors`,
+      objectiveIds: [obj.id],
+      targetEntity: entity.name,
+      researchQuestion: q1,
+      intendedSourceCategory: "OFFICIAL_DOCUMENTATION",
+    };
+  }
+  if (/\b(brand identity|naming|brand overview|architecture)\b/.test(low)) {
+    return {
+      query: `${anchor} official brand identity guidelines company positioning`,
+      objectiveIds: [obj.id],
+      targetEntity: entity.name,
+      researchQuestion: q1,
+      intendedSourceCategory: "TARGET_OFFICIAL",
+    };
+  }
+  if (/\b(customer perception|reputation|review|sentiment|feedback|complaint)\b/.test(low)) {
+    return {
+      query: `${anchor} independent customer reviews reputation pros cons`,
+      objectiveIds: [obj.id],
+      targetEntity: entity.name,
+      researchQuestion: q1,
+      intendedSourceCategory: "CUSTOMER_REVIEW",
+    };
+  }
+  if (/\b(pricing|plans|tiers|billing|monetization|business model)\b/.test(low)) {
+    return {
+      query: `${anchor} official pricing plans tiers business model`,
+      objectiveIds: [obj.id],
+      targetEntity: entity.name,
+      researchQuestion: q1,
+      intendedSourceCategory: "TARGET_OFFICIAL",
+    };
+  }
+  if (/\b(competitor|alternative|comparison|differentiation)\b/.test(low)) {
+    return {
+      query: `${anchor} competitors brand differentiation market analysis`,
+      objectiveIds: [obj.id],
+      targetEntity: entity.name,
+      researchQuestion: q1,
+      intendedSourceCategory: "THIRD_PARTY_ANALYSIS",
+    };
+  }
+  if (/\b(trust|security|privacy|compliance|controversy)\b/.test(low)) {
+    return {
+      query: `${anchor} security trust compliance controversies news`,
+      objectiveIds: [obj.id],
+      targetEntity: entity.name,
+      researchQuestion: q1,
+      intendedSourceCategory: "THIRD_PARTY_REPORTING",
+    };
+  }
+  const queryStop = new Set(["and", "for", "the", "with", "from", "made", "that", "this", "into", "over", "how", "what", "when", "where", "across", "their", "other"]);
+  const cleanKeywords = obj.text
+    .replace(/^[^:]{2,32}:\s*/, "")
+    .replace(/[^\w\s-]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !queryStop.has(w.toLowerCase()))
+    .slice(0, 6)
+    .join(" ");
+  return {
+    query: `${anchor} company ${cleanKeywords || "overview"}`.trim(),
+    objectiveIds: [obj.id],
+    targetEntity: entity.name,
+    researchQuestion: q1,
+    intendedSourceCategory: "THIRD_PARTY_ANALYSIS",
+  };
+}
+
+function classifyQuerySourceCategory(query: string): SourceOwnershipCategory {
+  const low = query.toLowerCase();
+  if (/\b(review|reviews|trustpilot|g2|capterra|customer perception|sentiment)\b/.test(low)) return "CUSTOMER_REVIEW";
+  if (/\b(guidelines|documentation|docs|api|sdk|brand guide|logo)\b/.test(low)) return "OFFICIAL_DOCUMENTATION";
+  if (/\b(official|pricing|plans|product positioning|overview)\b/.test(low)) return "TARGET_OFFICIAL";
+  if (/\b(founder|founders|history|acquisition|news|funding|announcements|controversies)\b/.test(low)) return "THIRD_PARTY_REPORTING";
+  return "THIRD_PARTY_ANALYSIS";
+}
+
+function normalizeTopicKey(text: string): string {
+  return text.toLowerCase().replace(/^[^:]{2,32}:\s*/, "").replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function makeStableObjectiveId(prefix: "obj_mode" | "obj_user", index: number, text: string): string {
+  const stem = normalizeTopicKey(text).split(" ").slice(0, 3).join("_").slice(0, 24) || `item_${index}`;
+  return `${prefix}_${index}_${stem}`;
+}
 
 export type ReportLengthSpec = {
   id: ReportLengthId;
@@ -1310,6 +1641,7 @@ export function buildPlan(
   const dedup = (x: string[]) => [...new Map(x.filter(Boolean).map((v) => [v.toLowerCase().replace(/\s+/g, " "), v])).values()];
   const e = req.plan ?? {};
   const b = BUDGETS[depth];
+  const scopeAction = e.scopeAction ?? "merge";
 
   const chosenLength: ReportLengthId | undefined = req.reportLength
     ?? (a.detail ? (a.detail.toLowerCase() as ReportLengthId) : undefined);
@@ -1318,6 +1650,285 @@ export function buildPlan(
   if (sites.length > 1 && relationship === "compare" && !plannedSections.some((s) => /compar/i.test(s))) {
     plannedSections = [...plannedSections.slice(0, Math.max(3, plannedSections.length - 1)), "Side-by-Side Comparison Matrix"];
   }
+
+  // ---- Canonical Research Objective Preservation & Merge ----
+  // Build mode-default objectives with stable IDs, priorities, research questions, and section mappings.
+  const defaultObjectives: ResearchObjective[] = dedup(topics).map((text, idx) => {
+    const isUserPromptTopic = text.startsWith("Primary Focus:") || text.startsWith("Special Interest:") || text.startsWith("Named Competitors:");
+    return {
+      id: makeStableObjectiveId(isUserPromptTopic ? "obj_user" : "obj_mode", idx + 1, text),
+      text,
+      source: isUserPromptTopic ? "user_added" : "mode_default",
+      priority: isUserPromptTopic || idx < 3 ? "high" : idx < 7 ? "medium" : "low",
+      removed: false,
+      questions: questionsForObjective(text, primaryEntity.name),
+      sectionMapping: mapObjectiveToSections(text, plannedSections),
+    };
+  });
+
+  const removedSet = new Set(e.removedObjectiveIds ?? []);
+  let mergedObjectives: ResearchObjective[];
+
+  if (scopeAction === "replace_scope" && (e.objectives?.length || e.topics?.length)) {
+    // Explicit full scope replacement requested by caller
+    mergedObjectives = (
+      e.objectives?.map((o, i) => ({
+        id: o.id || makeStableObjectiveId("obj_user", i + 1, o.text),
+        text: o.text,
+        source: o.source ?? ("user_added" as const),
+        priority: o.priority ?? ("high" as const),
+        removed: o.removed ?? false,
+        questions: o.questions?.length ? o.questions : questionsForObjective(o.text, primaryEntity.name),
+        sectionMapping: o.sectionMapping?.length ? o.sectionMapping : mapObjectiveToSections(o.text, plannedSections),
+      })) ??
+      (e.topics ?? []).map((t, i) => ({
+        id: makeStableObjectiveId("obj_user", i + 1, t),
+        text: t,
+        source: "user_added" as const,
+        priority: "high" as const,
+        removed: false,
+        questions: questionsForObjective(t, primaryEntity.name),
+        sectionMapping: mapObjectiveToSections(t, plannedSections),
+      }))
+    ).filter((o) => !o.removed && !removedSet.has(o.id));
+  } else {
+    // Default SAFE MERGE: preserve original mode-specific objectives unless explicitly marked removed!
+    const byId = new Map<string, ResearchObjective>();
+    const byNorm = new Map<string, string>();
+
+    for (const baseObj of defaultObjectives) {
+      byId.set(baseObj.id, { ...baseObj, removed: removedSet.has(baseObj.id) });
+      byNorm.set(normalizeTopicKey(baseObj.text), baseObj.id);
+    }
+
+    // Apply structured objective edits/additions/explicit removals when provided
+    if (e.objectives?.length) {
+      let userCounter = 1;
+      for (const incoming of e.objectives) {
+        const existingId = byId.has(incoming.id) ? incoming.id : byNorm.get(normalizeTopicKey(incoming.text));
+        if (existingId) {
+          const prev = byId.get(existingId)!;
+          byId.set(existingId, {
+            ...prev,
+            text: incoming.text,
+            source: incoming.text !== prev.text ? "user_edited" : (incoming.source ?? prev.source),
+            priority: incoming.priority ?? prev.priority,
+            removed: Boolean(incoming.removed) || removedSet.has(existingId),
+            questions: incoming.questions?.length ? incoming.questions : questionsForObjective(incoming.text, primaryEntity.name),
+            sectionMapping: incoming.sectionMapping?.length ? incoming.sectionMapping : mapObjectiveToSections(incoming.text, plannedSections),
+          });
+        } else if (!incoming.removed && !removedSet.has(incoming.id)) {
+          const id = incoming.id || makeStableObjectiveId("obj_user", 100 + userCounter++, incoming.text);
+          byId.set(id, {
+            id,
+            text: incoming.text,
+            source: incoming.source && incoming.source !== "mode_default" ? incoming.source : "user_added",
+            priority: incoming.priority ?? "high",
+            removed: false,
+            questions: incoming.questions?.length ? incoming.questions : questionsForObjective(incoming.text, primaryEntity.name),
+            sectionMapping: incoming.sectionMapping?.length ? incoming.sectionMapping : mapObjectiveToSections(incoming.text, plannedSections),
+          });
+          byNorm.set(normalizeTopicKey(incoming.text), id);
+        }
+      }
+    } else if (e.topics?.length) {
+      // Backwards-compatible topics[] handling:
+      // If caller sent a small subset (e.g. just ["Founders"] or 1-2 custom topics) without explicit replace_scope,
+      // MERGE them into default objectives instead of silently discarding all mode-specific objectives!
+      const incomingNorms = new Set(e.topics.map(normalizeTopicKey));
+      const matchedDefaults = defaultObjectives.filter((o) => incomingNorms.has(normalizeTopicKey(o.text))).length;
+      const looksLikeFullEditedPlan = matchedDefaults >= Math.min(3, Math.ceil(defaultObjectives.length * 0.4));
+
+      if (looksLikeFullEditedPlan) {
+        // User edited the full list (e.g. removed 1 item and added 1 item in PlanEditor)
+        for (const baseObj of defaultObjectives) {
+          if (!incomingNorms.has(normalizeTopicKey(baseObj.text))) {
+            byId.set(baseObj.id, { ...baseObj, removed: true });
+          }
+        }
+      }
+      let extraIdx = 1;
+      for (const t of e.topics) {
+        const nk = normalizeTopicKey(t);
+        if (!nk || byNorm.has(nk)) continue;
+        const id = makeStableObjectiveId("obj_user", 100 + extraIdx++, t);
+        byId.set(id, {
+          id,
+          text: t,
+          source: "user_added",
+          priority: "high",
+          removed: false,
+          questions: questionsForObjective(t, primaryEntity.name),
+          sectionMapping: mapObjectiveToSections(t, plannedSections),
+        });
+        byNorm.set(nk, id);
+      }
+    }
+
+    // Explicitly merge any `addedObjectives`
+    if (e.addedObjectives?.length) {
+      let addIdx = 1;
+      for (const added of e.addedObjectives) {
+        const nk = normalizeTopicKey(added);
+        if (!nk || byNorm.has(nk)) continue;
+        const id = makeStableObjectiveId("obj_user", 200 + addIdx++, added);
+        byId.set(id, {
+          id,
+          text: added,
+          source: "user_added",
+          priority: "high",
+          removed: false,
+          questions: questionsForObjective(added, primaryEntity.name),
+          sectionMapping: mapObjectiveToSections(added, plannedSections),
+        });
+        byNorm.set(nk, id);
+      }
+    }
+
+    // If the user edited the top-level `objective` line to mention a specific extra topic (e.g. "founders")
+    // that isn't covered yet, preserve all existing objectives AND merge the new topic!
+    if (e.objective?.trim()) {
+      const objLow = e.objective.toLowerCase();
+      const defaultHeading = `${def.label} of ${primaryEntity.name}`.toLowerCase();
+      const hasFoundersMention = /\b(founder|founders|co-founder|founding|history)\b/.test(objLow);
+      const alreadyHasFounders = [...byId.values()].some(
+        (o) => !o.removed && /\b(founder|founders|co-founder)\b/i.test(o.text),
+      );
+      if (hasFoundersMention && !alreadyHasFounders) {
+        const text = `Founders & Founding History: ${e.objective.trim()}`;
+        const id = makeStableObjectiveId("obj_user", 300, text);
+        byId.set(id, {
+          id,
+          text,
+          source: "user_added",
+          priority: "high",
+          removed: false,
+          questions: questionsForObjective(text, primaryEntity.name),
+          sectionMapping: mapObjectiveToSections(text, plannedSections),
+        });
+      } else if (
+        !objLow.startsWith(defaultHeading) &&
+        e.objective.trim().length >= 8 &&
+        !byNorm.has(normalizeTopicKey(e.objective)) &&
+        scopeAction === "add_objective"
+      ) {
+        const text = `User Objective: ${e.objective.trim()}`;
+        const id = makeStableObjectiveId("obj_user", 301, text);
+        byId.set(id, {
+          id,
+          text,
+          source: "user_added",
+          priority: "high",
+          removed: false,
+          questions: questionsForObjective(text, primaryEntity.name),
+          sectionMapping: mapObjectiveToSections(text, plannedSections),
+        });
+      }
+    }
+
+    mergedObjectives = [...byId.values()];
+  }
+
+  const activeObjectives = mergedObjectives.filter((o) => !o.removed);
+  const activeTopics = dedup(activeObjectives.map((o) => o.text)).slice(0, 35);
+
+  // Preserve existing expected sections unless explicitly replaced/removed, and add mapped sections for newly added objectives!
+  let finalSections: string[];
+  if (scopeAction === "replace_scope" && e.sections?.length) {
+    finalSections = dedup(e.sections);
+  } else if (e.sections?.length) {
+    const incomingLower = new Set(e.sections.map((s) => s.toLowerCase()));
+    const matchesBase = plannedSections.filter((s) => incomingLower.has(s.toLowerCase())).length;
+    // If caller passed only 1-2 extra sections (add_section), merge rather than wiping out plannedSections!
+    finalSections =
+      scopeAction === "add_section" || (matchesBase === 0 && e.sections.length <= 2)
+        ? dedup([...plannedSections, ...e.sections])
+        : dedup(e.sections);
+  } else {
+    finalSections = [...plannedSections];
+  }
+  if (e.addedSections?.length) {
+    finalSections = dedup([...finalSections, ...e.addedSections]);
+  }
+  for (const obj of activeObjectives) {
+    if (obj.source === "user_added") {
+      for (const sec of obj.sectionMapping) {
+        if (!finalSections.some((s) => s.toLowerCase() === sec.toLowerCase())) {
+          finalSections.push(sec);
+        }
+      }
+    }
+  }
+  finalSections = finalSections.slice(0, 25);
+
+  // Build structured, objective-linked PlannedQueries (deduplicating overlapping queries so search slots aren't wasted!)
+  const plannedQueries: PlannedQuery[] = [];
+  const seenQueryKey = new Set<string>();
+  const queryTokenSets: Set<string>[] = [];
+  const queryTokens = (q: string) =>
+    new Set(
+      q
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !["company", "official", "the", "and", "for"].includes(w)),
+    );
+  const queryOverlap = (a: Set<string>, b: Set<string>) => {
+    if (!a.size || !b.size) return 0;
+    let inter = 0;
+    for (const x of a) if (b.has(x)) inter++;
+    return inter / Math.min(a.size, b.size);
+  };
+  const pushPlanned = (pq: PlannedQuery) => {
+    const key = pq.query.toLowerCase().replace(/\s+/g, " ").trim();
+    if (!key || seenQueryKey.has(key)) return;
+    const tks = queryTokens(key);
+    // Merge/skip substantially overlapping queries (e.g. two nearly identical founder/history queries)
+    const dupIdx = queryTokenSets.findIndex((existing) => queryOverlap(existing, tks) >= 0.62);
+    if (dupIdx >= 0) {
+      const target = plannedQueries[dupIdx];
+      target.objectiveIds = [...new Set([...target.objectiveIds, ...pq.objectiveIds])];
+      return;
+    }
+    seenQueryKey.add(key);
+    queryTokenSets.push(tks);
+    plannedQueries.push(pq);
+  };
+
+  // 1. User-added high-priority objectives get explicit targeted queries first
+  for (const obj of activeObjectives.filter((o) => o.source === "user_added")) {
+    pushPlanned(buildObjectiveQuery(obj, primaryEntity));
+  }
+
+  // 2. Mode/entity queries linked to matching objectives
+  const rawQueryStrings = e.searchQueries?.length ? dedup([...e.searchQueries, ...queries]) : dedup(queries);
+  for (const qStr of rawQueryStrings) {
+    const qLow = qStr.toLowerCase();
+    const matchedObjIds = activeObjectives
+      .filter((o) => {
+        const w = normalizeTopicKey(o.text).split(" ").filter((t) => t.length >= 4);
+        return w.some((t) => qLow.includes(t));
+      })
+      .map((o) => o.id);
+    const primaryObj = activeObjectives.find((o) => matchedObjIds.includes(o.id)) ?? activeObjectives[0];
+    pushPlanned({
+      query: qStr,
+      objectiveIds: matchedObjIds.length ? matchedObjIds.slice(0, 3) : primaryObj ? [primaryObj.id] : [],
+      targetEntity: primaryEntity.name,
+      researchQuestion: primaryObj?.questions[0] ?? qStr,
+      intendedSourceCategory: classifyQuerySourceCategory(qStr),
+    });
+  }
+
+  // 3. Fill remaining query slots from uncovered high/medium objectives up to budget.searches
+  for (const obj of activeObjectives) {
+    if (plannedQueries.length >= b.searches) break;
+    if (plannedQueries.some((pq) => pq.objectiveIds.includes(obj.id))) continue;
+    pushPlanned(buildObjectiveQuery(obj, primaryEntity));
+  }
+
+  const finalPlannedQueries = plannedQueries.slice(0, b.searches);
+  const finalSearchQueries = finalPlannedQueries.map((pq) => pq.query);
 
   const budgetNotes: string[] = [];
   if (sites.length > b.pages) {
@@ -1343,8 +1954,15 @@ export function buildPlan(
         ? `${primaryEntity.name} (${primaryEntity.hostPlatform})`
         : `${primaryEntity.name} (${primaryEntity.domain})`;
 
+  const canonicalObjectiveLine =
+    e.objective?.trim()
+      ? e.objective.trim()
+      : instruction
+        ? `${def.label} of ${subjectLabel} (including: ${instruction})`
+        : `${def.label} of ${subjectLabel}`;
+
   return {
-    objective: e.objective ?? (instruction || `${def.label} of ${subjectLabel}`),
+    objective: canonicalObjectiveLine,
     mode: req.mode,
     modeLabel: def.label,
     sites,
@@ -1352,10 +1970,12 @@ export function buildPlan(
     targetSubject: userSubject || primaryEntity.name,
     targetEntities,
     suggestedMode,
-    topics: dedup(e.topics ?? topics).slice(0, 35),
+    topics: activeTopics,
+    objectives: mergedObjectives.slice(0, 40),
+    plannedQueries: finalPlannedQueries,
     priorityCategories: def.categories,
-    searchQueries: dedup(e.searchQueries ?? queries).slice(0, b.searches),
-    sections: dedup(e.sections ?? plannedSections).slice(0, 25),
+    searchQueries: finalSearchQueries,
+    sections: finalSections,
     budget: { ...b },
     options: { external: req.external ?? true, pdf: req.pdf ?? true },
     detail: lengthSpec.label,

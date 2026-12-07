@@ -15,7 +15,8 @@ export type ErrorCode =
   | "INVALID_CREDENTIALS"
   | "INVALID_REQUEST"
   | "REQUEST_TOO_LARGE"
-  | "MODEL_UNAVAILABLE";
+  | "MODEL_UNAVAILABLE"
+  | "MALFORMED_JSON";
 
 export type ErrorMeta = {
   provider?: string;

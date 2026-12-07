@@ -55,15 +55,16 @@ type CandidateRoute = {
   usable(): { ok: true; model: string; secret: string } | { ok: false; reason: string };
   maxInputChars: number;
   maxOutputCap: number;
-  call(model: string, r: AiRequest, userPrompt: string, plainJsonFallback: boolean, signal: AbortSignal, f: Fetch): Promise<Raw>;
 };
 
 const JSON_HINT = "\nRespond with a single valid JSON object only, with no markdown code fences or commentary.";
 
 const COOLDOWN_MS = {
-  MODEL_OVERLOAD: 5 * 60_000,      // 5-minute model overload cooldown
-  PROVIDER_OUTAGE: 10 * 60_000,    // 10-minute provider-wide outage cooldown
-  RATE_LIMIT_DEFAULT: 60_000,      // 1-minute default when Retry-After header is absent
+  MODEL_OVERLOAD: 3 * 60_000,      // 3-minute model overload cooldown
+  MODEL_TIMEOUT: 90_000,           // 90-second model-scoped timeout cooldown (never disables sibling models)
+  MODEL_ENVELOPE: 60_000,          // 60-second short cooldown for broken API envelope
+  PROVIDER_OUTAGE: 3 * 60_000,     // 3-minute provider outage cooldown
+  RATE_LIMIT_DEFAULT: 45_000,      // 45-second default when Retry-After header & body delay are absent
 } as const;
 
 /** Milliseconds until next daily quota reset (next midnight America/Los_Angeles for Gemini/Groq, bounded 1h..24h). */
@@ -75,10 +76,10 @@ function msUntilDailyReset(): number {
   return Math.max(3600_000, Math.min(24 * 3600_000, wrapped));
 }
 
-function parseRetryAfter(h: string | null, bodyRetryDelay?: string): number | undefined {
+function parseRetryAfter(h: string | null, bodyRetryDelay?: string, rawMessage?: string): number | undefined {
   if (h) {
     const s = Number(h);
-    if (!Number.isNaN(s) && s > 0) return Math.min(s * 1000, 3600_000);
+    if (!Number.isNaN(s) && s > 0) return Math.min(Math.ceil(s * 1000), 3600_000);
     const d = Date.parse(h);
     if (!Number.isNaN(d)) return Math.min(Math.max(d - Date.now(), 1000), 3600_000);
   }
@@ -86,10 +87,26 @@ function parseRetryAfter(h: string | null, bodyRetryDelay?: string): number | un
     const m = /^(\d+(?:\.\d+)?)s$/i.exec(bodyRetryDelay.trim());
     if (m) return Math.min(Math.ceil(Number(m[1]) * 1000), 3600_000);
   }
+  if (rawMessage) {
+    // Parse Groq / OpenAI style "Please try again in 42.5s", "try again in 1m12.3s", "try again in 800ms"
+    const mMinSec = /try again in\s+(\d+)m(\d+(?:\.\d+)?)s/i.exec(rawMessage);
+    if (mMinSec) {
+      const ms = (Number(mMinSec[1]) * 60 + Number(mMinSec[2])) * 1000;
+      return Math.min(Math.max(Math.ceil(ms), 2_000), 3600_000);
+    }
+    const mSec = /try again in\s+(\d+(?:\.\d+)?)s\b/i.exec(rawMessage);
+    if (mSec) {
+      return Math.min(Math.max(Math.ceil(Number(mSec[1]) * 1000), 2_000), 3600_000);
+    }
+    const mMs = /try again in\s+(\d+(?:\.\d+)?)ms\b/i.exec(rawMessage);
+    if (mMs) {
+      return Math.min(Math.max(Math.ceil(Number(mMs[1])), 2_000), 3600_000);
+    }
+  }
   return undefined;
 }
 
-/** Extract sanitized upstream error code, message, invalid field, retry delay, and scope. */
+/** Extract sanitized upstream error code, message, invalid field, retry delay, and normalized text. */
 function extractUpstreamError(j: unknown): {
   providerCode?: string;
   message?: string;
@@ -134,33 +151,74 @@ function extractUpstreamError(j: unknown): {
 
   let detailText = "";
   try {
-    detailText = sanitizeErrorText(JSON.stringify(j), 600).toLowerCase();
+    detailText = sanitizeErrorText(JSON.stringify(j), 700).toLowerCase();
   } catch {
     detailText = "";
   }
 
   return {
     providerCode: rawCode ? sanitizeErrorText(rawCode, 80) : undefined,
-    message: rawMsg ? sanitizeErrorText(rawMsg, 200) : undefined,
+    message: rawMsg ? sanitizeErrorText(rawMsg, 220) : undefined,
     invalidField: invalidField ? sanitizeErrorText(invalidField, 100) : undefined,
     retryDelay,
     detailText,
   };
 }
 
-async function readProviderJson(res: Response, provider: ProviderId, model: string, attempt: number): Promise<Record<string, unknown>> {
+function isAbortLikeError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (!err || typeof err !== "object") return false;
+  const name = (err as { name?: string }).name ?? "";
+  const msg = (err as { message?: string }).message ?? "";
+  return name === "AbortError" || /aborted|abort/i.test(msg);
+}
+
+/**
+ * Strips leading OpenRouter/proxy SSE keep-alive comment lines (e.g. `: OPENROUTER PROCESSING\n`)
+ * and surrounding whitespace before parsing the HTTP API JSON envelope.
+ */
+function cleanApiEnvelopeText(raw: string): string {
+  return raw
+    .replace(/^\uFEFF/, "")
+    .replace(/^(?:\s*:[^\n]*\r?\n)+/g, "")
+    .trim();
+}
+
+async function readProviderJson(
+  res: Response,
+  provider: ProviderId,
+  model: string,
+  attempt: number,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  let rawText = "";
+  try {
+    rawText = await res.text();
+  } catch (e) {
+    // Re-throw aborts/timeouts untouched so they are NEVER mislabelled as malformed JSON!
+    if (isAbortLikeError(e, signal)) throw e;
+    throw new AwraError("PROVIDER_UNAVAILABLE", `${provider} (${model}): failed reading response stream`, {
+      provider,
+      model,
+      status: res.status,
+      attempt,
+      scope: "model",
+    });
+  }
+
+  const cleaned = cleanApiEnvelopeText(rawText);
+
   if (!res.ok) {
     let parsedBody: unknown = null;
-    try {
-      parsedBody = await res.json();
-    } catch {
+    if (cleaned) {
       try {
-        const txt = await res.text();
-        if (txt) parsedBody = { message: txt.slice(0, 240) };
-      } catch { /* ignore */ }
+        parsedBody = JSON.parse(cleaned);
+      } catch {
+        parsedBody = { message: cleaned.slice(0, 240) };
+      }
     }
     const up = extractUpstreamError(parsedBody);
-    const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"), up.retryDelay);
+    const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"), up.retryDelay, up.message);
     const hint = up.message ? `: ${up.message}` : "";
     const meta = {
       provider,
@@ -174,18 +232,26 @@ async function readProviderJson(res: Response, provider: ProviderId, model: stri
     const dt = up.detailText;
     const codeStr = (up.providerCode ?? "").toUpperCase();
 
-    // 1. Credentials / permission errors -> provider-wide
+    // 1. Credentials / permission errors -> provider-wide config_error
     if (res.status === 401 || res.status === 403 || /api_key_invalid|invalid_api_key|permission_denied|unauthenticated/.test(dt)) {
       throw new AwraError("INVALID_CREDENTIALS", `${provider} (${model}): credentials rejected${hint}`, { ...meta, scope: "provider" });
     }
 
-    // 2. Request / token-per-minute payload size limit (e.g. Groq 413 or 400/429 TPM request-too-large)
+    // 2. Single-request payload / TPM ceiling exceeded (e.g. Groq 413 or 400/429 "Request too large" or "Limit 8000, Requested 9200")
+    const limitReqMatch = /limit\s+(\d+).*?requested\s+(\d+)/i.exec(dt);
+    const singleRequestExceedsLimit =
+      Boolean(limitReqMatch) && Number(limitReqMatch![2]) > Number(limitReqMatch![1]);
     if (
       res.status === 413 ||
-      (/request too large|context_length_exceeded|maximum context length|prompt is too long|reduce your prompt/.test(dt) &&
+      singleRequestExceedsLimit ||
+      (/request too large|context_length_exceeded|maximum context length|prompt is too long|reduce your prompt|max_completion_tokens/.test(dt) &&
         (res.status === 400 || res.status === 429))
     ) {
-      throw new AwraError("REQUEST_TOO_LARGE", `${provider} (${model}): request exceeded model token limit${hint}`, { ...meta, scope: "model" });
+      throw new AwraError("REQUEST_TOO_LARGE", `${provider} (${model}): request exceeded model token limit${hint}`, {
+        ...meta,
+        providerCode: up.providerCode || "REQUEST_TOO_LARGE",
+        scope: "request",
+      });
     }
 
     // 3. Model not found / unsupported / decommissioned -> model-specific disable
@@ -197,7 +263,7 @@ async function readProviderJson(res: Response, provider: ProviderId, model: stri
       throw new AwraError("MODEL_UNAVAILABLE", `${provider} (${model}): model unavailable${hint}`, { ...meta, scope: "model" });
     }
 
-    // 4. High demand / model overload (Gemini 503 UNAVAILABLE with MODEL_OVERLOADED / HIGH_DEMAND vs provider-wide 503 SERVICE_UNAVAILABLE)
+    // 4. High demand / model overload
     if (res.status === 503 || res.status === 529 || /model_overloaded|high_demand|experiencing high demand|overloaded/.test(dt)) {
       const isModelSpecific =
         /model_overloaded|high_demand|this model is currently experiencing high demand|model .* is overloaded/.test(dt) &&
@@ -209,32 +275,38 @@ async function readProviderJson(res: Response, provider: ProviderId, model: stri
       );
     }
 
-    // 5. Quota exhaustion vs Rate limits (402 / 429 / RESOURCE_EXHAUSTED)
+    // 5. Rate limits vs Daily/Billing Quota Exhaustion (402 / 429 / RESOURCE_EXHAUSTED)
     if (res.status === 402 || res.status === 429 || codeStr === "RESOURCE_EXHAUSTED") {
+      const isPerMinuteRateLimit =
+        /\b(tpm|rpm|tokens per minute|requests per minute|rate_limit_exceeded|rate limit reached)\b/.test(dt) &&
+        !/\b(tpd|rpd|perday|per_day|tokens per day|requests per day|daily)\b/.test(dt);
       const isDaily =
         res.status === 402 ||
-        /perday|per_day|requests_per_day|tokens_per_day|daily|billing|credits|insufficient_quota|plan and billing/.test(dt);
+        (!isPerMinuteRateLimit &&
+          /perday|per_day|requests_per_day|tokens_per_day|tokens per day|requests per day|\btpd\b|\brpd\b|daily|billing|credits|insufficient_quota|plan and billing/.test(dt));
       const isModelScopedQuota =
-        provider === "gemini" && /generaterequestsperdayperprojectpermodel|permodel/.test(dt.replace(/[^a-z]/g, ""));
-      if (isDaily || (/quota|resource_exhausted/.test(dt) && !retryAfterMs)) {
+        provider !== "gemini" || /generaterequestsperdayperprojectpermodel|permodel/.test(dt.replace(/[^a-z]/g, ""));
+
+      if (isDaily || (!isPerMinuteRateLimit && /quota|resource_exhausted/.test(dt) && !retryAfterMs)) {
         throw new AwraError("QUOTA_EXHAUSTED", `${provider} (${model}): quota exhausted${hint}`, {
           ...meta,
           providerCode: up.providerCode || "RESOURCE_EXHAUSTED",
-          scope: provider === "gemini" && !isModelScopedQuota ? "provider" : "model",
+          scope: isModelScopedQuota ? "model" : "provider",
           dailyQuota: isDaily,
         });
       }
       throw new AwraError("RATE_LIMITED", `${provider} (${model}): rate limited${hint}`, {
         ...meta,
-        scope: provider === "gemini" && !isModelScopedQuota ? "provider" : "model",
+        providerCode: up.providerCode || (isPerMinuteRateLimit ? "TPM_RATE_LIMITED" : "RATE_LIMITED"),
+        scope: isModelScopedQuota ? "model" : "provider",
       });
     }
 
-    // 6. Transient upstream server / timeout statuses -> provider-wide
+    // 6. Transient upstream server / timeout statuses
     if (res.status === 408 || res.status === 425 || res.status >= 500) {
       throw new AwraError("PROVIDER_UNAVAILABLE", `${provider} (${model}): temporarily unavailable (${res.status})${hint}`, {
         ...meta,
-        scope: "provider",
+        scope: res.status === 408 ? "model" : "provider",
       });
     }
 
@@ -243,27 +315,84 @@ async function readProviderJson(res: Response, provider: ProviderId, model: stri
       throw new AwraError("INVALID_REQUEST", `${provider} (${model}): structured JSON generation rejected${hint}`, {
         ...meta,
         invalidField: up.invalidField ?? "response_format",
-        scope: "model",
+        scope: "request",
       });
     }
 
-    // 8. Other 4xx INVALID_REQUEST (preserve exact provider, model, status, code, invalidField, message)
+    // 8. Other 4xx INVALID_REQUEST
     throw new AwraError("INVALID_REQUEST", `${provider} (${model}): request rejected (${res.status})${hint}`, {
       ...meta,
-      scope: "model",
+      scope: "request",
     });
   }
 
-  try {
-    return (await res.json()) as Record<string, unknown>;
-  } catch {
-    throw new AwraError("PROVIDER_UNAVAILABLE", `${provider} (${model}): malformed JSON response from API`, {
+  // HTTP 2xx API envelope parsing (clearly distinguished from model-generated JSON content parsing!)
+  if (!cleaned) {
+    throw new AwraError("PROVIDER_UNAVAILABLE", `${provider} (${model}): empty HTTP ${res.status} response body from API`, {
       provider,
       model,
+      status: res.status,
+      providerCode: "EMPTY_API_ENVELOPE",
       attempt,
-      scope: "provider",
+      scope: "model",
     });
   }
+  try {
+    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") throw new Error("non-object envelope");
+    // OpenRouter occasionally returns `{ error: { code, message } }` inside an HTTP 200 JSON body
+    if (parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.choices) && !Array.isArray(parsed.candidates)) {
+      const up = extractUpstreamError(parsed);
+      const hint = up.message ? `: ${up.message}` : "";
+      const isRate = /rate|429|limit|capacity/i.test(up.detailText);
+      throw new AwraError(
+        isRate ? "RATE_LIMITED" : "PROVIDER_UNAVAILABLE",
+        `${provider} (${model}): upstream error in HTTP 200 payload${hint}`,
+        {
+          provider,
+          model,
+          status: res.status,
+          providerCode: up.providerCode || "EMBEDDED_API_ERROR",
+          retryAfterMs: parseRetryAfter(null, up.retryDelay, up.message),
+          attempt,
+          scope: "model",
+        },
+      );
+    }
+    return parsed;
+  } catch (e) {
+    if (isAwraError(e)) throw e;
+    const preview = sanitizeErrorText(cleaned.slice(0, 80), 80);
+    throw new AwraError("PROVIDER_UNAVAILABLE", `${provider} (${model}): malformed API JSON envelope (${preview || "unparseable"})`, {
+      provider,
+      model,
+      status: res.status,
+      providerCode: "MALFORMED_API_ENVELOPE",
+      attempt,
+      scope: "model",
+    });
+  }
+}
+
+/** Extracts visible text from OpenAI-compatible `message.content` (supports both string and content-part arrays). */
+function extractChatMessageText(msg: unknown): string {
+  if (!msg || typeof msg !== "object") return "";
+  const rec = msg as Record<string, unknown>;
+  if (typeof rec.content === "string") return rec.content;
+  if (Array.isArray(rec.content)) {
+    return rec.content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object") {
+          const p = part as Record<string, unknown>;
+          if (p.type === "reasoning" || p.type === "thinking") return "";
+          if (typeof p.text === "string") return p.text;
+        }
+        return "";
+      })
+      .join("");
+  }
+  return "";
 }
 
 /** Provider-specific adapter: Google Gemini (`v1beta` `generateContent`). */
@@ -306,7 +435,7 @@ async function callGemini(
       body: JSON.stringify(payload),
     },
   );
-  const body = await readProviderJson(res, "gemini", model, attempt);
+  const body = await readProviderJson(res, "gemini", model, attempt, signal);
   const candidates = Array.isArray(body.candidates) ? (body.candidates as Record<string, unknown>[]) : [];
   const first = candidates[0];
   const finishReason = typeof first?.finishReason === "string" ? first.finishReason : "";
@@ -319,9 +448,9 @@ async function callGemini(
   if (!text) {
     const blockReason = (body.promptFeedback as { blockReason?: string } | undefined)?.blockReason ?? finishReason;
     throw new AwraError(
-      "PROVIDER_UNAVAILABLE",
+      "MALFORMED_JSON",
       `gemini (${model}): empty candidate response${blockReason ? ` (${blockReason})` : ""}`,
-      { provider: "gemini", model, attempt, scope: "model" },
+      { provider: "gemini", model, attempt, providerCode: "EMPTY_MODEL_CONTENT", scope: "request" },
     );
   }
   const u = body.usageMetadata as { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number } | undefined;
@@ -332,7 +461,11 @@ async function callGemini(
   };
 }
 
-/** Provider-specific adapter: Groq (`openai/gpt-oss-120b` with 8,000 TPM free-tier awareness). */
+/**
+ * Provider-specific adapter: Groq (`openai/gpt-oss-120b` with conservative 8,000 TPM free-tier awareness).
+ * - Never sends Gemini-specific JSON schema fields or OpenRouter-specific parameters.
+ * - Uses `max_completion_tokens` and `reasoning_effort: "low"` for reasoning models.
+ */
 async function callGroq(
   model: string,
   r: AiRequest,
@@ -343,13 +476,14 @@ async function callGroq(
   attempt: number,
 ): Promise<Raw> {
   const isReasoning = /gpt-oss|deepseek-r1|qwen.*qwq/i.test(model);
-  // Keep input + max_completion_tokens comfortably within Groq's free-tier TPM/completion limits
-  const estInputTokens = Math.ceil(((r.system?.length ?? 0) + userPrompt.length) / 3.8);
-  const safeHeadroom = env.freeTierOnly() && /gpt-oss-120b/i.test(model)
-    ? Math.max(1200, Math.min(4200, 7600 - estInputTokens))
+  // Conservative token estimate (~3.4 chars/token + message framing overhead) to stay strictly under Groq's 8,000 TPM limit
+  const estInputTokens = Math.ceil(((r.system?.length ?? 0) + userPrompt.length) / 3.4) + 140;
+  const isFreeGptOss = env.freeTierOnly() && /gpt-oss-120b/i.test(model);
+  const safeHeadroom = isFreeGptOss
+    ? Math.max(900, Math.min(3400, 7600 - estInputTokens))
     : 6000;
   const requested = r.maxOutputTokens ?? 1500;
-  const maxTokens = Math.min(isReasoning ? Math.max(requested, 2400) : requested, safeHeadroom);
+  const maxTokens = Math.min(isReasoning ? Math.max(requested, 2200) : requested, safeHeadroom);
   const useJsonObject = !!r.json && !plainJsonFallback && !caches.schemaCompat.get(`groq:${model}`);
 
   const messages = [
@@ -374,17 +508,16 @@ async function callGroq(
     headers: { "content-type": "application/json", authorization: `Bearer ${env.groqKey()}` },
     body: JSON.stringify(payload),
   });
-  const body = await readProviderJson(res, "groq", model, attempt);
+  const body = await readProviderJson(res, "groq", model, attempt, signal);
   const choice = Array.isArray(body.choices) ? (body.choices[0] as Record<string, unknown> | undefined) : undefined;
-  const msg = choice?.message as { content?: unknown } | undefined;
-  const text = typeof msg?.content === "string" ? msg.content : "";
-  if (!text) {
-    throw new AwraError("PROVIDER_UNAVAILABLE", `groq (${model}): empty completion response`, {
-      provider: "groq",
-      model,
-      attempt,
-      scope: "model",
-    });
+  const text = extractChatMessageText(choice?.message);
+  if (!text.trim()) {
+    const finish = typeof choice?.finish_reason === "string" ? choice.finish_reason : "";
+    throw new AwraError(
+      "MALFORMED_JSON",
+      `groq (${model}): empty completion content${finish ? ` (finish_reason=${finish})` : ""}`,
+      { provider: "groq", model, attempt, providerCode: "EMPTY_MODEL_CONTENT", scope: "request" },
+    );
   }
   const u = body.usage as { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined;
   return {
@@ -394,7 +527,7 @@ async function callGroq(
   };
 }
 
-/** Provider-specific adapter: OpenRouter Free (`openrouter/free` zero-cost router). */
+/** Provider-specific adapter: OpenRouter Free (`openrouter/free` zero-cost router, absolute last resort). */
 async function callOpenRouter(
   model: string,
   r: AiRequest,
@@ -427,17 +560,16 @@ async function callOpenRouter(
     },
     body: JSON.stringify(payload),
   });
-  const body = await readProviderJson(res, "openrouter", model, attempt);
+  const body = await readProviderJson(res, "openrouter", model, attempt, signal);
   const choice = Array.isArray(body.choices) ? (body.choices[0] as Record<string, unknown> | undefined) : undefined;
-  const msg = choice?.message as { content?: unknown } | undefined;
-  const text = typeof msg?.content === "string" ? msg.content : "";
-  if (!text) {
-    throw new AwraError("PROVIDER_UNAVAILABLE", `openrouter (${model}): empty completion response`, {
-      provider: "openrouter",
-      model,
-      attempt,
-      scope: "provider",
-    });
+  const text = extractChatMessageText(choice?.message);
+  if (!text.trim()) {
+    const finish = typeof choice?.finish_reason === "string" ? choice.finish_reason : "";
+    throw new AwraError(
+      "MALFORMED_JSON",
+      `openrouter (${model}): empty completion content${finish ? ` (finish_reason=${finish})` : ""}`,
+      { provider: "openrouter", model, attempt, providerCode: "EMPTY_MODEL_CONTENT", scope: "request" },
+    );
   }
   const u = body.usage as { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined;
   return {
@@ -447,13 +579,20 @@ async function callOpenRouter(
   };
 }
 
-/** Traffic-aware priority chain: Gemini 3.8 Flash -> Gemini 3.8 Flash-Lite (verified/skipped) -> Gemini 3.5 Flash-Lite -> Groq GPT-OSS 120B -> OpenRouter Free. */
+/**
+ * Strict free-tier routing priority:
+ * 1. Gemini 3.8 Flash
+ * 2. Gemini 3.8 Flash-Lite (only if confirmed)
+ * 3. Gemini 3.5 Flash-Lite
+ * 4. Groq — openai/gpt-oss-120b (ALWAYS before OpenRouter)
+ * 5. OpenRouter — openrouter/free (absolute last resort)
+ */
 function buildRoutes(): CandidateRoute[] {
   return [
     {
       slotId: "gemini_primary",
       provider: "gemini",
-      label: "Gemini Primary",
+      label: "Gemini 3.8 Flash",
       maxInputChars: 48_000,
       maxOutputCap: 16_384,
       usable: () => {
@@ -462,7 +601,6 @@ function buildRoutes(): CandidateRoute[] {
         const check = verifyGeminiModel(env.geminiModel());
         return check.ok ? { ok: true, model: check.model, secret: key } : check;
       },
-      call: (model, r, prompt, plain, sig, f) => callGemini(model, r, prompt, plain, sig, f, 0),
     },
     {
       slotId: "gemini_flash_lite_next",
@@ -476,7 +614,6 @@ function buildRoutes(): CandidateRoute[] {
         const check = verifyGeminiModel(env.geminiFlashLiteModel());
         return check.ok ? { ok: true, model: check.model, secret: key } : check;
       },
-      call: (model, r, prompt, plain, sig, f) => callGemini(model, r, prompt, plain, sig, f, 0),
     },
     {
       slotId: "gemini_fallback",
@@ -490,27 +627,27 @@ function buildRoutes(): CandidateRoute[] {
         const check = verifyGeminiModel(env.geminiFallbackModel());
         return check.ok ? { ok: true, model: check.model, secret: key } : check;
       },
-      call: (model, r, prompt, plain, sig, f) => callGemini(model, r, prompt, plain, sig, f, 0),
     },
     {
       slotId: "groq",
       provider: "groq",
       label: "Groq GPT-OSS 120B",
-      maxInputChars: 13_500, // ~3,500 tokens so prompt + completion fits within Groq's 8,000 TPM free-tier limit
-      maxOutputCap: 4_200,
+      // Strict input budget (~3,300–3,600 tokens + ~1,200 system tokens = ~4,600 input tokens)
+      // leaving 2,600–3,200 completion tokens safely inside Groq's 8,000 TPM free-tier ceiling.
+      maxInputChars: 11_500,
+      maxOutputCap: 3_400,
       usable: () => {
         const key = env.groqKey();
         if (!key) return { ok: false, reason: "GROQ_API_KEY not set" };
         const check = verifyGroqModel(env.groqModel());
         return check.ok ? { ok: true, model: check.model, secret: key } : check;
       },
-      call: (model, r, prompt, plain, sig, f) => callGroq(model, r, prompt, plain, sig, f, 0),
     },
     {
       slotId: "openrouter",
       provider: "openrouter",
       label: "OpenRouter Free",
-      maxInputChars: 28_000,
+      maxInputChars: 24_000,
       maxOutputCap: 6_000,
       usable: () => {
         const key = env.openrouterKey();
@@ -519,27 +656,220 @@ function buildRoutes(): CandidateRoute[] {
         if (!openrouterModelApproved(m)) return { ok: false, reason: "OPENROUTER_MODEL is not free-tier (FREE_TIER_ONLY)" };
         return { ok: true, model: m, secret: key };
       },
-      call: (model, r, prompt, plain, sig, f) => callOpenRouter(model, r, prompt, plain, sig, f, 0),
     },
   ];
 }
 
-export function parseJsonLoose(t: string): unknown {
-  // Strip reasoning `<think>...</think>` blocks and markdown code fences returned by free/reasoning models
-  const stripped = t
+/** Removes trailing commas before `}` or `]` outside quoted strings. */
+function stripTrailingCommas(jsonText: string): string {
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < jsonText.length; i++) {
+    const ch = jsonText[i];
+    if (inStr) {
+      out += ch;
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < jsonText.length && /\s/.test(jsonText[j])) j++;
+      if (jsonText[j] === "}" || jsonText[j] === "]") continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** Extracts balanced top-level `{ ... }` candidates respecting JSON string literals and escapes. */
+function extractBalancedJsonObjects(text: string): string[] {
+  const candidates: string[] = [];
+  let inStr = false;
+  let esc = false;
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0 && start >= 0) {
+          candidates.push(text.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+/**
+ * Deterministic structural salvage for truncated JSON objects (e.g. `finish_reason === "length"`):
+ * trims the incomplete trailing fragment back to the last clean comma/value boundary and closes
+ * open brackets/braces so already-completed valid sections can be preserved and later completed.
+ * Never fabricates new fields, facts, or citations.
+ */
+function salvageTruncatedJsonObject(text: string): unknown | null {
+  const start = text.indexOf("{");
+  if (start < 0) return null;
+  const slice = text.slice(start).trim();
+  if (slice.length < 40) return null;
+
+  const stack: string[] = [];
+  let inStr = false;
+  let esc = false;
+  const safeCutPoints: number[] = [];
+
+  for (let i = 0; i < slice.length; i++) {
+    const ch = slice[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === "{") stack.push("}");
+    else if (ch === "[") stack.push("]");
+    else if (ch === "}" || ch === "]") {
+      if (stack.length && stack[stack.length - 1] === ch) stack.pop();
+      safeCutPoints.push(i + 1);
+    } else if (ch === ",") {
+      safeCutPoints.push(i);
+    }
+  }
+
+  // Try closing from the last few safe cut points backward (max 12 tries, strictly deterministic)
+  for (let idx = safeCutPoints.length - 1; idx >= Math.max(0, safeCutPoints.length - 12); idx--) {
+    const cut = slice.slice(0, safeCutPoints[idx]).replace(/,\s*$/, "");
+    // Recompute remaining unclosed delimiters for this prefix
+    const rem: string[] = [];
+    let sIn = false;
+    let sEsc = false;
+    for (let j = 0; j < cut.length; j++) {
+      const c = cut[j];
+      if (sIn) {
+        if (sEsc) sEsc = false;
+        else if (c === "\\") sEsc = true;
+        else if (c === '"') sIn = false;
+        continue;
+      }
+      if (c === '"') sIn = true;
+      else if (c === "{") rem.push("}");
+      else if (c === "[") rem.push("]");
+      else if ((c === "}" || c === "]") && rem.length && rem[rem.length - 1] === c) rem.pop();
+    }
+    if (sIn) continue;
+    const closed = stripTrailingCommas(cut) + rem.reverse().join("");
+    try {
+      const parsed = JSON.parse(closed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {
+      // try earlier boundary
+    }
+  }
+  return null;
+}
+
+/**
+ * Deterministic model-output JSON recovery pipeline:
+ * 1. Strips `<think>` / `<reasoning>` tags.
+ * 2. Extracts fenced ```json ... ``` blocks when present.
+ * 3. Parses clean JSON directly.
+ * 4. Extracts balanced `{ ... }` objects from surrounding prose (with safe trailing-comma cleanup).
+ * 5. When `allowTruncatedSalvage` is true, salvages completed sections from truncated JSON (caller marks `truncated: true`).
+ */
+export function recoverJsonFromModelText(
+  raw: string,
+  opts: { allowTruncatedSalvage?: boolean } = {},
+): { ok: true; value: unknown; salvagedTruncated: boolean } | { ok: false; reason: string } {
+  const withoutThinking = raw
     .replace(/<think>[\s\S]*?<\/think>/gi, "")
-    .trim()
+    .replace(/<reasoning>[\s\S]*?<\/reasoning>/gi, "")
+    .trim();
+
+  if (!withoutThinking) return { ok: false, reason: "empty model output after stripping reasoning tags" };
+
+  // Collect candidate strings in priority order: fenced code blocks -> bare stripped text
+  const fencedBlocks: string[] = [];
+  const fenceRe = /```(?:json|JSON)?\s*\n?([\s\S]*?)```/g;
+  let fm: RegExpExecArray | null;
+  while ((fm = fenceRe.exec(withoutThinking)) !== null) {
+    const inner = fm[1].trim();
+    if (inner) fencedBlocks.push(inner);
+  }
+
+  const strippedBare = withoutThinking
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/, "")
     .trim();
-  try {
-    return JSON.parse(stripped);
-  } catch {
-    const a = stripped.indexOf("{");
-    const b = stripped.lastIndexOf("}");
-    if (a >= 0 && b > a) return JSON.parse(stripped.slice(a, b + 1));
-    throw new Error("bad json");
+
+  const tryParseStrictOrClean = (s: string): unknown | undefined => {
+    try {
+      return JSON.parse(s);
+    } catch {
+      try {
+        return JSON.parse(stripTrailingCommas(s));
+      } catch {
+        return undefined;
+      }
+    }
+  };
+
+  for (const candidate of [...fencedBlocks, strippedBare]) {
+    const direct = tryParseStrictOrClean(candidate);
+    if (direct !== undefined && typeof direct === "object" && direct !== null) {
+      return { ok: true, value: direct, salvagedTruncated: false };
+    }
+    const balanced = extractBalancedJsonObjects(candidate).sort((a, b) => b.length - a.length);
+    for (const objStr of balanced) {
+      const parsed = tryParseStrictOrClean(objStr);
+      if (parsed !== undefined && typeof parsed === "object" && parsed !== null) {
+        return { ok: true, value: parsed, salvagedTruncated: false };
+      }
+    }
   }
+
+  if (opts.allowTruncatedSalvage) {
+    for (const candidate of [...fencedBlocks, strippedBare]) {
+      const salvaged = salvageTruncatedJsonObject(candidate);
+      if (salvaged !== null) {
+        return { ok: true, value: salvaged, salvagedTruncated: true };
+      }
+    }
+  }
+
+  return { ok: false, reason: "no valid JSON object found in model output" };
+}
+
+export function parseJsonLoose(t: string): unknown {
+  const rec = recoverJsonFromModelText(t, { allowTruncatedSalvage: false });
+  if (rec.ok) return rec.value;
+  throw new Error(rec.reason);
 }
 
 function recordCircuitFailure(route: CandidateRoute, model: string, secret: string, err: AwraError, latencyMs: number) {
@@ -547,68 +877,162 @@ function recordCircuitFailure(route: CandidateRoute, model: string, secret: stri
   const modelKey = `${route.provider}:${model}`;
   const credTag = configFingerprint(secret);
   const modelTag = configFingerprint(secret, model);
+  const outcome = sanitizeErrorText(err.message, 180);
 
+  // 1. Auth / Credentials failure -> provider-wide configuration error (disabled until config changes)
   if (err.code === "INVALID_CREDENTIALS") {
     providerHealth.recordFailure({
       key: providerKey,
       provider: route.provider,
       category: err.code,
+      status: "config_error",
       disableUntilConfigChange: true,
       latencyMs,
+      outcome,
       configTag: credTag,
     });
     caches.availability.set(route.provider, { reason: err.code }, 3600_000);
     return;
   }
 
+  // 2. Invalid / decommissioned model -> disable strictly that model until configuration changes
   if (err.code === "MODEL_UNAVAILABLE") {
     providerHealth.recordFailure({
       key: modelKey,
       provider: route.provider,
       model,
       category: err.code,
+      status: "disabled",
       disableUntilConfigChange: true,
       latencyMs,
+      outcome,
       configTag: modelTag,
     });
     return;
   }
 
+  // 3. Malformed model JSON -> output-format failure ONLY! Never put provider or model into cooldown!
+  if (err.code === "MALFORMED_JSON") {
+    providerHealth.recordFailure({
+      key: modelKey,
+      provider: route.provider,
+      model,
+      category: err.opts.providerCode ?? "MALFORMED_JSON",
+      status: "invalid_response",
+      latencyMs,
+      outcome,
+      configTag: modelTag,
+    });
+    return;
+  }
+
+  // 4. Oversized prompt / request parameter error -> request-construction issue, NOT a provider outage!
+  if (err.code === "REQUEST_TOO_LARGE" || err.code === "INVALID_REQUEST") {
+    providerHealth.recordFailure({
+      key: modelKey,
+      provider: route.provider,
+      model,
+      category: err.opts.providerCode ?? err.code,
+      status: "degraded",
+      latencyMs,
+      outcome,
+      configTag: modelTag,
+    });
+    return;
+  }
+
+  // 5. Model overload -> bounded model-scoped cooldown
   if (err.code === "MODEL_OVERLOADED") {
     const cd = err.opts.retryAfterMs ?? COOLDOWN_MS.MODEL_OVERLOAD;
-    providerHealth.recordFailure({ key: modelKey, provider: route.provider, model, category: "MODEL_OVERLOADED", cooldownMs: cd, latencyMs });
+    providerHealth.recordFailure({
+      key: modelKey,
+      provider: route.provider,
+      model,
+      category: "MODEL_OVERLOADED",
+      status: "cooling_down",
+      cooldownMs: cd,
+      latencyMs,
+      outcome,
+      configTag: modelTag,
+    });
     return;
   }
 
-  if (err.code === "QUOTA_EXHAUSTED") {
-    const cd = err.opts.retryAfterMs ?? (err.opts.dailyQuota ? msUntilDailyReset() : COOLDOWN_MS.PROVIDER_OUTAGE);
-    const key = err.opts.scope === "provider" ? providerKey : modelKey;
-    providerHealth.recordFailure({ key, provider: route.provider, model: err.opts.scope === "provider" ? undefined : model, category: "QUOTA_EXHAUSTED", cooldownMs: cd, latencyMs });
-    if (err.opts.scope === "provider" || route.provider !== "gemini") caches.availability.set(route.provider, { reason: err.code }, cd);
-    return;
-  }
-
+  // 6. Rate limit -> respect Retry-After, explicit `rate_limited` state (model-scoped unless provider-wide)
   if (err.code === "RATE_LIMITED") {
     const cd = err.opts.retryAfterMs ?? COOLDOWN_MS.RATE_LIMIT_DEFAULT;
-    const key = err.opts.scope === "provider" ? providerKey : modelKey;
-    providerHealth.recordFailure({ key, provider: route.provider, model: err.opts.scope === "provider" ? undefined : model, category: "RATE_LIMITED", cooldownMs: cd, latencyMs });
-    if (err.opts.scope === "provider" || route.provider !== "gemini") caches.availability.set(route.provider, { reason: err.code }, cd);
+    const isProviderScope = err.opts.scope === "provider";
+    const key = isProviderScope ? providerKey : modelKey;
+    providerHealth.recordFailure({
+      key,
+      provider: route.provider,
+      model: isProviderScope ? undefined : model,
+      category: err.opts.providerCode ?? "RATE_LIMITED",
+      status: "rate_limited",
+      cooldownMs: cd,
+      latencyMs,
+      outcome,
+      configTag: isProviderScope ? credTag : modelTag,
+    });
+    if (isProviderScope) caches.availability.set(route.provider, { reason: err.code }, cd);
     return;
   }
 
-  if (err.code === "TIMEOUT" || err.code === "PROVIDER_UNAVAILABLE") {
-    const isProviderWide = err.opts.scope === "provider" || err.code === "TIMEOUT";
-    const cd = err.opts.retryAfterMs ?? (isProviderWide ? COOLDOWN_MS.PROVIDER_OUTAGE : COOLDOWN_MS.MODEL_OVERLOAD);
+  // 7. Daily / billing quota exhaustion -> cooldown until reset
+  if (err.code === "QUOTA_EXHAUSTED") {
+    const cd = err.opts.retryAfterMs ?? (err.opts.dailyQuota ? msUntilDailyReset() : COOLDOWN_MS.PROVIDER_OUTAGE);
+    const isProviderScope = err.opts.scope === "provider";
+    const key = isProviderScope ? providerKey : modelKey;
+    providerHealth.recordFailure({
+      key,
+      provider: route.provider,
+      model: isProviderScope ? undefined : model,
+      category: "QUOTA_EXHAUSTED",
+      status: "cooling_down",
+      cooldownMs: cd,
+      latencyMs,
+      outcome,
+      configTag: isProviderScope ? credTag : modelTag,
+    });
+    if (isProviderScope) caches.availability.set(route.provider, { reason: err.code }, cd);
+    return;
+  }
+
+  // 8. Timeout -> strictly model-scoped bounded cooldown (90s) so sibling models (e.g. Gemini 3.5 Flash-Lite) & Groq remain eligible!
+  if (err.code === "TIMEOUT") {
+    const cd = err.opts.retryAfterMs ?? COOLDOWN_MS.MODEL_TIMEOUT;
+    providerHealth.recordFailure({
+      key: modelKey,
+      provider: route.provider,
+      model,
+      category: "TIMEOUT",
+      status: "cooling_down",
+      cooldownMs: cd,
+      latencyMs,
+      outcome,
+      configTag: modelTag,
+    });
+    return;
+  }
+
+  // 9. Provider unavailable / network / broken API envelope
+  if (err.code === "PROVIDER_UNAVAILABLE") {
+    const isEnvelope = err.opts.providerCode === "MALFORMED_API_ENVELOPE" || err.opts.providerCode === "EMPTY_API_ENVELOPE";
+    const isProviderWide = err.opts.scope === "provider" && !isEnvelope;
+    const cd = err.opts.retryAfterMs ?? (isEnvelope ? COOLDOWN_MS.MODEL_ENVELOPE : isProviderWide ? COOLDOWN_MS.PROVIDER_OUTAGE : COOLDOWN_MS.MODEL_OVERLOAD);
     const key = isProviderWide ? providerKey : modelKey;
     providerHealth.recordFailure({
       key,
       provider: route.provider,
       model: isProviderWide ? undefined : model,
       category: err.opts.providerCode ?? err.code,
+      status: isEnvelope ? "invalid_response" : "cooling_down",
       cooldownMs: cd,
       latencyMs,
+      outcome,
+      configTag: isProviderWide ? credTag : modelTag,
     });
-    if (isProviderWide || route.provider !== "gemini") caches.availability.set(route.provider, { reason: err.code }, cd);
+    if (isProviderWide) caches.availability.set(route.provider, { reason: err.code }, cd);
   }
 }
 
@@ -620,9 +1044,10 @@ function isSchemaParamError(err: AwraError): boolean {
 
 /**
  * Traffic-aware sequential AI execution across verified free-tier models.
+ * Priority: Gemini 3.8 Flash -> Gemini 3.8 Flash-Lite (only if confirmed) -> Gemini 3.5 Flash-Lite -> Groq GPT-OSS 120B -> OpenRouter Free.
  * - Never makes probe calls or parallel provider calls.
+ * - Groq ALWAYS takes priority over OpenRouter; OpenRouter is never invoked while Groq is eligible & unattempted.
  * - Every network attempt calls `budget.consume("ai")` first.
- * - Reserves attempts for Groq & OpenRouter so Gemini failures never starve fallback providers.
  */
 export async function generate(
   r: AiRequest,
@@ -638,19 +1063,21 @@ export async function generate(
   let skipAllGemini = false;
   let geminiAttemptsUsed = 0;
 
-  // Count how many non-Gemini fallback providers (Groq, OpenRouter) are currently configured & healthy
-  const healthyNonGemini = routes.filter((rt) => {
-    if (rt.provider === "gemini") return false;
+  const isRouteHealthyNow = (rt: CandidateRoute): boolean => {
     if (opts.providers && !opts.providers.includes(rt.provider)) return false;
     const u = rt.usable();
     if (!u.ok) return false;
-    if (caches.availability.get(rt.provider)) return false;
+    const legacyCd = caches.availability.get(rt.provider);
+    if (legacyCd && providerHealth.isBlocked(`${rt.provider}:*`, configFingerprint(u.secret)).blocked) return false;
     if (providerHealth.isBlocked(`${rt.provider}:*`, configFingerprint(u.secret)).blocked) return false;
     if (providerHealth.isBlocked(`${rt.provider}:${u.model}`, configFingerprint(u.secret, u.model)).blocked) return false;
     return true;
-  }).length;
+  };
+
+  const healthyNonGemini = routes.filter((rt) => rt.provider !== "gemini" && isRouteHealthyNow(rt)).length;
 
   for (const route of routes) {
+    if (attempts.length > 0 && !budget.canUse("ai")) break;
     if (opts.providers && !opts.providers.includes(route.provider)) continue;
     if (route.provider === "gemini" && skipAllGemini) {
       skipped.push(`${route.label}: skipped due to provider-wide Gemini unavailability`);
@@ -666,12 +1093,7 @@ export async function generate(
     const pmKey = `${route.provider}:${u.model}`;
     if (triedProviderModels.has(pmKey)) continue;
 
-    // Check legacy availability cache + circuit-breaker health cache
-    const legacyCd = caches.availability.get(route.provider);
-    if (legacyCd && (route.provider !== "gemini" || providerHealth.isBlocked("gemini:*", configFingerprint(u.secret)).blocked)) {
-      skipped.push(`${route.provider} (${u.model}): cooling down (${legacyCd.reason})`);
-      continue;
-    }
+    // Check circuit-breaker health cache (strictly per-model + provider-wide)
     const provBlock = providerHealth.isBlocked(`${route.provider}:*`, configFingerprint(u.secret));
     if (provBlock.blocked) {
       skipped.push(`${route.provider} (${u.model}): provider ${provBlock.reason}`);
@@ -693,15 +1115,22 @@ export async function generate(
 
     triedProviderModels.add(pmKey);
 
-    // Allow at most 1 plain-JSON compatibility retry on the same model ONLY if schema parameter was rejected AND no other healthy providers exist
-    for (const plainJsonFallback of [false, true]) {
-      if (plainJsonFallback && (!r.json || healthyNonGemini > 0)) break;
+    let activeMaxInputChars = route.maxInputChars;
+    let plainJsonFallback = false;
+
+    // At most 2 attempts on the same model:
+    // - 1st attempt: normal mode
+    // - 2nd attempt ONLY when:
+    //   (a) REQUEST_TOO_LARGE occurred -> retry with stricter compacted input (without cooling down provider), OR
+    //   (b) schema param rejected AND no other healthy fallback providers remain -> retry plain JSON mode.
+    for (let localTry = 0; localTry < 2; localTry++) {
+      if (localTry > 0 && !budget.canUse("ai")) break;
 
       budget.consume("ai"); // throws BUDGET_EXHAUSTED before exceeding limit
       if (route.provider === "gemini") geminiAttemptsUsed++;
       const attemptNo = budget.used.ai;
       const userPrompt = r.userForProvider
-        ? r.userForProvider({ provider: route.provider, model: u.model, maxInputChars: route.maxInputChars })
+        ? r.userForProvider({ provider: route.provider, model: u.model, maxInputChars: activeMaxInputChars })
         : r.user;
       budget.addEstimatedTokens((r.system?.length ?? 0) + userPrompt.length);
 
@@ -710,17 +1139,19 @@ export async function generate(
       budget.signal.addEventListener("abort", onAbort);
       r.signal?.addEventListener("abort", onAbort);
       let timedOut = false;
-      // Bound AI timeout dynamically by provider characteristics, target output size, and remaining job time
-      // (reserving headroom so a slow Gemini attempt can fall back to Groq before the overall job deadline).
+
       const modelBaseTimeout =
         route.provider === "groq"
           ? 28_000
           : route.provider === "openrouter"
-            ? 34_000
+            ? 38_000
             : Math.min(48_000, 26_000 + Math.round(((r.maxOutputTokens ?? 4000) / 1000) * 1_600));
       const requestedTimeout = r.timeoutMs ? Math.min(r.timeoutMs, modelBaseTimeout) : modelBaseTimeout;
       const remJob = budget.remainingJobMs();
-      const hasFallbackLeft = route.provider === "gemini" && healthyNonGemini > 0 && budget.limits.ai - budget.used.ai >= 1;
+      const hasFallbackLeft =
+        route.provider !== "openrouter" &&
+        budget.limits.ai - budget.used.ai >= 1 &&
+        routes.some((other) => other.slotId !== route.slotId && !triedProviderModels.has(`${other.provider}:${other.usable().ok ? (other.usable() as { ok: true; model: string }).model : ""}`) && isRouteHealthyNow(other));
       const jobCap = Number.isFinite(remJob)
         ? Math.max(8_000, hasFallbackLeft ? Math.floor((remJob - 3_000) * 0.58) : remJob - 2_500)
         : requestedTimeout;
@@ -730,6 +1161,7 @@ export async function generate(
         ctl.abort();
       }, timeoutMs);
       const startedAt = Date.now();
+      providerHealth.markProcessing(pmKey, route.provider, u.model, configFingerprint(u.secret, u.model));
 
       try {
         const raw =
@@ -741,17 +1173,20 @@ export async function generate(
         const latencyMs = Date.now() - startedAt;
 
         let json: unknown;
+        let salvagedTruncated = false;
         if (r.json) {
-          try {
-            json = parseJsonLoose(raw.text);
-          } catch {
-            throw new AwraError("PROVIDER_UNAVAILABLE", `${route.provider} (${u.model}): invalid JSON output`, {
+          const recovered = recoverJsonFromModelText(raw.text, { allowTruncatedSalvage: Boolean(raw.truncated) });
+          if (!recovered.ok) {
+            throw new AwraError("MALFORMED_JSON", `${route.provider} (${u.model}): malformed model JSON (${recovered.reason})`, {
               provider: route.provider,
               model: u.model,
+              providerCode: "MALFORMED_MODEL_JSON",
               attempt: attemptNo,
-              scope: "model",
+              scope: "request",
             });
           }
+          json = recovered.value;
+          salvagedTruncated = recovered.salvagedTruncated;
         }
 
         // Restore healthy status strictly on this model (and clear provider-wide cooldown without leaking latency to sibling models)
@@ -772,7 +1207,7 @@ export async function generate(
           json,
           provider: route.provider,
           model: u.model,
-          truncated: raw.truncated,
+          truncated: Boolean(raw.truncated || salvagedTruncated),
           usage: raw.usage,
           attempts,
         };
@@ -791,7 +1226,7 @@ export async function generate(
             provider: route.provider,
             model: u.model,
             attempt: attemptNo,
-            scope: "provider",
+            scope: "model",
           });
         } else {
           err = new AwraError("PROVIDER_UNAVAILABLE", `${route.provider} (${u.model}): network failure`, {
@@ -818,21 +1253,37 @@ export async function generate(
 
         if (err.code === "CANCELLED") throw err;
 
-        // Update circuit breaker & provider health cache
+        // Update circuit breaker & provider health cache (calibrated per failure category)
         recordCircuitFailure(route, u.model, u.secret, err, latencyMs);
 
-        // Provider-wide Gemini failures skip all remaining Gemini models immediately
+        // Provider-wide Gemini failures (e.g. invalid API key or provider outage) skip remaining Gemini models immediately
         if (route.provider === "gemini" && err.opts.scope === "provider") {
           skipAllGemini = true;
         }
 
-        // Diagnose structured-schema incompatibility: cache plain-JSON fallback for this model
+        // Oversized prompt recovery: tighten prompt compaction on the SAME provider if budget permits
+        if (err.code === "REQUEST_TOO_LARGE" && localTry === 0 && r.userForProvider && budget.canUse("ai")) {
+          activeMaxInputChars = Math.max(5_200, Math.floor(activeMaxInputChars * 0.6));
+          budget.warnings.push(`${route.provider} (${u.model}) rejected oversized prompt; retrying with tighter evidence compaction`);
+          continue;
+        }
+
+        // Structured-schema incompatibility: cache plain-JSON fallback for this model
         if (isSchemaParamError(err)) {
           caches.schemaCompat.set(pmKey, { plainJsonOnly: true });
-          if (!plainJsonFallback && healthyNonGemini === 0 && budget.canUse("ai")) {
+          if (localTry === 0 && r.json && !plainJsonFallback && healthyNonGemini === 0 && budget.canUse("ai")) {
+            plainJsonFallback = true;
             budget.warnings.push(`${route.provider} (${u.model}) rejected structured schema parameter; retrying with compatible JSON-text mode`);
-            continue; // try plainJsonFallback = true on same model when no external fallbacks exist
+            continue;
           }
+        }
+
+        // Single malformed model JSON on Groq/Gemini when Groq is preferred or no healthier fallback remains:
+        // try plainJsonFallback once ONLY if no other eligible fallback exists; otherwise advance cleanly to next provider
+        if (err.code === "MALFORMED_JSON" && localTry === 0 && r.json && !plainJsonFallback && !hasFallbackLeft && budget.canUse("ai")) {
+          plainJsonFallback = true;
+          budget.warnings.push(`${route.provider} (${u.model}) returned malformed JSON; retrying with stricter JSON format`);
+          continue;
         }
 
         budget.warnings.push(
@@ -854,7 +1305,9 @@ export async function generate(
       last.code === "INVALID_REQUEST" ||
       last.code === "REQUEST_TOO_LARGE" ||
       last.code === "INVALID_CREDENTIALS" ||
-      last.code === "MODEL_OVERLOADED"
+      last.code === "MODEL_OVERLOADED" ||
+      last.code === "MALFORMED_JSON" ||
+      last.code === "TIMEOUT"
         ? last.code
         : "PROVIDER_UNAVAILABLE";
     const err = new AwraError(finalCode, `All eligible AI providers failed (${attempts.length} attempt(s)). Last: ${last.message}`, {

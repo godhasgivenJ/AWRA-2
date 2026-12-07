@@ -17,7 +17,7 @@ import {
   deleteSavedReport, duplicateSavedReport, importReportBackup, listSavedReports,
   renameSavedReport, saveReportLocal, type HistorySort, type HistoryStatusFilter, type SavedReport,
 } from "@/lib/awra/storage";
-import { AppHeader, AppLeftSidebar } from "./app-shell";
+import { AppHeader } from "./app-shell";
 import { ExportDialog } from "./export-dialog";
 import { Reveal } from "./reveal";
 
@@ -203,29 +203,21 @@ export function HistoryView({ heading = "Saved Reports" }: { heading?: string })
   }
 
   return (
-    <div className="flex min-h-screen flex-col text-[16px]">
+    <div className="flex min-h-screen flex-col text-[15px]">
       <AppHeader />
-      <AppLeftSidebar />
 
-      <main className="mx-auto w-full max-w-[1140px] flex-1 px-4 py-10 sm:px-6">
+      <main className="mx-auto w-full max-w-[1040px] flex-1 px-6 py-10 sm:px-10">
         <Reveal>
-          <div className="flex flex-wrap items-end justify-between gap-4 border-b pb-6">
+          <div className="flex flex-wrap items-end justify-between gap-4 border-b border-aw-border/80 pb-6">
             <div>
-              <p className="mb-2 inline-flex items-center gap-2 font-aw-mono text-[13px] uppercase tracking-wider text-aw-muted">
-                <BookmarkCheck size={15} className="text-aw-accent" />
-                <span>Local Browser Library · IndexedDB</span>
-              </p>
-              <h1 className="text-[36px] font-medium tracking-[-0.032em] sm:text-[44px]">{heading}</h1>
-              <p className="mt-2 flex items-center gap-2 text-[15px] text-aw-muted">
-                <HardDrive size={17} className="shrink-0 text-aw-accent" />
-                <span>
-                  Completed and partial reports persist locally in this browser across sessions — reopen or export PDF anytime with zero API calls.
-                </span>
+              <h1 className="font-aw-serif text-[clamp(36px,3.8vw,48px)] font-normal leading-[1.05] tracking-[-0.02em]">{heading}</h1>
+              <p className="mt-1.5 text-[15px] text-aw-muted">
+                Saved locally in this browser for reopening and export.
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2.5 text-[15px]">
-              <label className="inline-flex h-11 cursor-pointer items-center gap-2 rounded-md border bg-aw-surface/90 px-4 font-medium backdrop-blur-sm transition-colors hover:bg-aw-elevated">
-                <Upload size={18} />
+            <div className="flex flex-wrap items-center gap-2.5 text-[14px]">
+              <label className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-aw-surface/90 px-3.5 font-medium backdrop-blur-sm transition-colors hover:bg-aw-elevated">
+                <Upload size={15} />
                 <span>Import JSON</span>
                 <input
                   type="file"
@@ -239,10 +231,9 @@ export function HistoryView({ heading = "Saved Reports" }: { heading?: string })
               </label>
               <Link
                 href="/awra"
-                className="inline-flex h-11 items-center gap-2 rounded-md bg-aw-accent px-5 font-semibold text-white shadow-sm hover:brightness-110"
+                className="inline-flex h-9 items-center rounded-md bg-aw-accent px-4 font-medium text-white transition-colors hover:bg-aw-accent-hover"
               >
-                <Plus size={19} />
-                <span>New Research</span>
+                New research
               </Link>
             </div>
           </div>
@@ -264,7 +255,7 @@ export function HistoryView({ heading = "Saved Reports" }: { heading?: string })
 
         {/* Search, Filter & Sort Controls */}
         <Reveal className="mt-7 grid gap-3 sm:grid-cols-2 lg:grid-cols-[1fr_auto_auto_auto]">
-          <div className="flex h-11 items-center gap-2.5 rounded-lg border bg-aw-surface/90 px-3.5 backdrop-blur-sm">
+          <div className="flex h-11 items-center gap-2.5 rounded-lg border bg-aw-surface/90 px-3.5 backdrop-blur-sm transition-colors focus-within:border-[var(--aw-input-focus)]">
             <Search size={19} className="shrink-0 text-aw-muted" />
             <input
               value={query}

@@ -3,17 +3,40 @@ import { AwraError } from "./errors.ts";
 export type Depth = "quick" | "standard" | "deep";
 export type Kind = "page" | "search" | "ai" | "firecrawl" | "externalExtract" | "pdf";
 
-const LIMITS: Record<Depth, Record<Kind, number>> = {
-  quick:    { page: 3,  search: 1, ai: 2, firecrawl: 1, externalExtract: 1, pdf: 1 },
-  standard: { page: 8,  search: 3, ai: 3, firecrawl: 3, externalExtract: 3, pdf: 2 },
-  deep:     { page: 15, search: 5, ai: 5, firecrawl: 5, externalExtract: 5, pdf: 4 },
+export const DEFAULT_BUDGET_LIMITS: Record<Depth, Record<Kind, number>> = {
+  quick:    { page: 5,  search: 2,  ai: 2, firecrawl: 1, externalExtract: 2, pdf: 1 },
+  standard: { page: 12, search: 5,  ai: 4, firecrawl: 3, externalExtract: 4, pdf: 2 },
+  deep:     { page: 25, search: 10, ai: 7, firecrawl: 5, externalExtract: 6, pdf: 4 },
 };
 
-/** Per-report budget. Every attempt (including fallbacks) must call consume() before the request. */
+function resolveConfiguredLimits(depth: Depth, overrides?: Partial<Record<Kind, number>>): Record<Kind, number> {
+  const base = { ...DEFAULT_BUDGET_LIMITS[depth] };
+  const prefix = `AWRA_BUDGET_${depth.toUpperCase()}_`;
+  const envMap: Partial<Record<Kind, string>> = {
+    page: process.env[`${prefix}PAGES`],
+    search: process.env[`${prefix}SEARCHES`],
+    ai: process.env[`${prefix}AI`],
+    pdf: process.env[`${prefix}PDFS`],
+  };
+  for (const [k, raw] of Object.entries(envMap) as [Kind, string | undefined][]) {
+    const parsed = raw ? Number(raw) : NaN;
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 40) base[k] = Math.floor(parsed);
+  }
+  if (overrides) {
+    for (const [k, v] of Object.entries(overrides) as [Kind, number | undefined][]) {
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) base[k] = Math.floor(v);
+    }
+  }
+  return base;
+}
+
+/** Per-report budget. Every live attempt (including fallbacks/retries) must call consume() before the request. */
 export class Budget {
   readonly limits: Record<Kind, number>;
   used: Record<Kind, number> = { page: 0, search: 0, ai: 0, firecrawl: 0, externalExtract: 0, pdf: 0 };
   pagesRetrieved = 0;
+  cachedSearchReuses = 0;
+  cachedPageReuses = 0;
   estInputTokens = 0;
   reportedUsage = { input: 0, output: 0, total: 0 };
   warnings: string[] = [];
@@ -21,7 +44,9 @@ export class Budget {
   private startedAt = Date.now();
   private jobDeadlineAt?: number;
 
-  constructor(public depth: Depth = "quick") { this.limits = { ...LIMITS[depth] }; }
+  constructor(public depth: Depth = "quick", overrides?: Partial<Record<Kind, number>>) {
+    this.limits = resolveConfiguredLimits(depth, overrides);
+  }
 
   get signal() { return this.ctl.signal; }
   cancel() { this.ctl.abort(); }
@@ -70,6 +95,8 @@ export class Budget {
     this.used[kind] += n;
   }
   canUse(kind: Kind) { return this.used[kind] < this.limits[kind] && !this.ctl.signal.aborted; }
+  recordCachedSearch() { this.cachedSearchReuses++; }
+  recordCachedPage() { this.cachedPageReuses++; }
   addEstimatedTokens(chars: number) { this.estInputTokens += Math.ceil(chars / 4); }
   addUsage(u?: { input?: number; output?: number; total?: number }) {
     if (!u) return;

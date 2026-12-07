@@ -10,7 +10,7 @@ export function Menu<T extends string>({
   options,
   onChange,
 }: {
-  icon: React.ReactNode;
+  icon?: React.ReactNode;
   label: string;
   shortLabel?: string;
   value: T;
@@ -51,23 +51,23 @@ export function Menu<T extends string>({
             setOpen((o) => !o);
           }
         }}
-        className={`flex h-10 items-center gap-2 rounded-md border px-3 text-[15px] transition-colors ${
+        className={`flex h-10 items-center gap-1.5 rounded-md px-2.5 text-[clamp(16px,1.25vw,17.5px)] transition-colors ${
           open
-            ? "border-aw-muted bg-aw-elevated text-aw-fg"
-            : "border-aw-border/80 bg-aw-bg/70 text-aw-fg hover:border-aw-muted hover:bg-aw-elevated"
+            ? "bg-aw-elevated text-aw-fg"
+            : "text-aw-fg/92 hover:bg-aw-elevated/70 hover:text-aw-fg"
         }`}
       >
-        <span className="shrink-0 text-aw-muted">{icon}</span>
-        {shortLabel && <span className="hidden text-[13px] text-aw-muted xl:inline">{shortLabel}:</span>}
+        {icon && <span className="shrink-0 text-aw-muted">{icon}</span>}
+        {shortLabel && <span className="text-[14.5px] text-aw-muted">{shortLabel}:</span>}
         <span className="font-medium">{value}</span>
-        <ChevronDown size={15} className="shrink-0 text-aw-muted" />
+        <ChevronDown size={15} strokeWidth={1.75} className="shrink-0 text-aw-muted" />
       </button>
       {open && (
         <ul
           role="listbox"
-          className="absolute left-0 top-11 z-30 max-h-80 w-max min-w-52 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-lg border bg-aw-elevated p-1.5 shadow-xl shadow-black/30"
+          className="absolute left-0 top-11 z-30 max-h-80 w-max min-w-52 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-lg border border-aw-border/90 bg-aw-elevated p-1.5 shadow-lg shadow-black/25"
         >
-          <li className="px-2.5 py-1.5 text-[11px] uppercase tracking-wider text-aw-muted">{label}</li>
+          <li className="px-2.5 py-1.5 text-[12px] font-medium uppercase tracking-wider text-aw-muted">{label}</li>
           {options.map((o) => (
             <li key={o} role="option" aria-selected={o === value}>
               <button
@@ -84,10 +84,10 @@ export function Menu<T extends string>({
                     setOpen(false);
                   }
                 }}
-                className="flex w-full items-center justify-between gap-4 whitespace-nowrap rounded-md px-2.5 py-2 text-left text-[15px] transition-colors hover:bg-aw-surface"
+                className="flex w-full items-center justify-between gap-4 whitespace-nowrap rounded-md px-2.5 py-2 text-left text-[15px] text-aw-fg transition-colors hover:bg-aw-surface"
               >
                 <span>{o}</span>
-                {o === value && <Check size={16} className="shrink-0 text-aw-accent" />}
+                {o === value && <Check size={15} className="shrink-0 text-aw-accent" />}
               </button>
             </li>
           ))}

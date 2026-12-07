@@ -1,13 +1,12 @@
 "use client";
-import { useEffect, useState } from "react";
-import { ArrowRight, ChevronDown, ChevronRight, Layers, ListChecks, Plus, RefreshCw, Search, SlidersHorizontal, Sparkles, UserCheck, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, Plus, RefreshCw, X } from "lucide-react";
 import { loadResearchDraft, saveResearchDraft } from "@/lib/awra/draft";
-import { buildPlan, questionsFor } from "@/lib/awra/modes";
-import type { ModeId, Plan, RequestInput } from "@/lib/awra/schema";
+import { buildObjectiveQuery, buildPlan, mapObjectiveToSections, questionsForObjective, questionsFor } from "@/lib/awra/modes";
+import type { ModeId, Plan, RequestInput, ResearchObjective } from "@/lib/awra/schema";
 import { Reveal } from "./reveal";
 
 function PlanGroup({
-  icon,
   title,
   subtitle,
   items,
@@ -16,7 +15,6 @@ function PlanGroup({
   maxItems = 30,
   defaultOpen = true,
 }: {
-  icon: React.ReactNode;
   title: string;
   subtitle?: string;
   items: string[];
@@ -38,55 +36,47 @@ function PlanGroup({
   }
 
   return (
-    <section className="rounded-xl border bg-aw-surface/90 backdrop-blur-md">
+    <section className="rounded-lg border border-aw-border/80 bg-aw-surface/90 backdrop-blur-md">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-aw-elevated/50"
+        className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors hover:bg-aw-elevated/40"
       >
-        <div className="flex items-center gap-3">
-          <span className="text-aw-accent">{icon}</span>
-          <div>
-            <h2 className="text-[20px] font-medium tracking-[-0.02em] text-aw-fg">{title}</h2>
-            {subtitle && <p className="text-[13px] text-aw-muted">{subtitle}</p>}
-          </div>
+        <div>
+          <h2 className="text-[17px] font-medium tracking-[-0.015em] text-aw-fg">{title}</h2>
+          {subtitle && <p className="mt-0.5 text-[13px] text-aw-muted">{subtitle}</p>}
         </div>
-        <div className="flex items-center gap-2.5">
-          <span className="rounded-md border bg-aw-bg px-2.5 py-0.5 font-aw-mono text-[13px] text-aw-muted">
-            {items.length}
-          </span>
-          {open ? <ChevronDown size={20} className="text-aw-muted" /> : <ChevronRight size={20} className="text-aw-muted" />}
+        <div className="flex items-center gap-2.5 text-aw-muted">
+          <span className="font-aw-mono text-[12px]">{items.length}</span>
+          {open ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
         </div>
       </button>
 
       {open && (
-        <div className="border-t px-5 py-4">
+        <div className="border-t border-aw-border/70 px-5 py-3.5">
           {items.length === 0 ? (
-            <p className="py-2 text-[15px] text-aw-muted">No items configured. Add an item below.</p>
+            <p className="py-2 text-[14px] text-aw-muted">No items configured. Add an item below.</p>
           ) : (
-            <ul className="max-h-[420px] space-y-2 overflow-y-auto pr-1">
+            <ul className="max-h-[380px] divide-y divide-aw-border/60 overflow-y-auto pr-1">
               {items.map((t, i) => {
                 const isExpanded = expandedIdx === i;
                 return (
-                  <li
-                    key={i}
-                    className="rounded-lg border bg-aw-bg/75 p-2.5 transition-colors focus-within:border-aw-muted"
-                  >
-                    <div className="flex items-start gap-2.5">
+                  <li key={i} className="py-1.5">
+                    <div className="flex items-start gap-2">
                       <button
                         type="button"
                         onClick={() => setExpandedIdx(isExpanded ? null : i)}
                         aria-label={isExpanded ? `Collapse ${title} ${i + 1}` : `Expand ${title} ${i + 1}`}
-                        title={isExpanded ? "Collapse objective" : "Expand objective for multi-line editing"}
+                        title={isExpanded ? "Collapse" : "Expand for multi-line editing"}
                         className="mt-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded text-aw-muted hover:bg-aw-elevated hover:text-aw-fg"
                       >
                         {numbered ? (
-                          <span className="font-aw-mono text-[13px]">{i + 1}.</span>
+                          <span className="font-aw-mono text-[12px]">{i + 1}.</span>
                         ) : isExpanded ? (
-                          <ChevronDown size={15} />
+                          <ChevronDown size={14} />
                         ) : (
-                          <ChevronRight size={15} />
+                          <ChevronRight size={14} />
                         )}
                       </button>
 
@@ -96,14 +86,14 @@ function PlanGroup({
                           rows={3}
                           aria-label={`${title} ${i + 1}`}
                           onChange={(e) => onChange(items.map((x, j) => (j === i ? e.target.value : x)))}
-                          className="min-w-0 flex-1 resize-y bg-transparent py-1 text-[16px] leading-relaxed text-aw-fg outline-none"
+                          className="min-w-0 flex-1 resize-y bg-transparent py-1 text-[15px] leading-relaxed text-aw-fg outline-none"
                         />
                       ) : (
                         <input
                           value={t}
                           aria-label={`${title} ${i + 1}`}
                           onChange={(e) => onChange(items.map((x, j) => (j === i ? e.target.value : x)))}
-                          className="h-9 min-w-0 flex-1 bg-transparent text-[16px] text-aw-fg outline-none"
+                          className="h-9 min-w-0 flex-1 bg-transparent text-[15px] text-aw-fg outline-none"
                         />
                       )}
 
@@ -113,7 +103,7 @@ function PlanGroup({
                         aria-label={`Remove ${title} ${i + 1}`}
                         className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-aw-muted transition-colors hover:bg-aw-elevated hover:text-aw-accent"
                       >
-                        <X size={17} />
+                        <X size={15} />
                       </button>
                     </div>
                   </li>
@@ -128,21 +118,22 @@ function PlanGroup({
                 e.preventDefault();
                 addItem();
               }}
-              className="mt-3 flex gap-2"
+              className="mt-3 flex gap-2 border-t border-aw-border/60 pt-3"
             >
               <input
                 value={draft}
+                data-plan-add="true"
                 onChange={(e) => setDraft(e.target.value)}
                 placeholder={`Add to ${title.toLowerCase()}…`}
                 aria-label={`Add to ${title}`}
-                className="h-10 min-w-0 flex-1 rounded-md border bg-aw-bg px-3.5 text-[16px] text-aw-fg outline-none placeholder:text-aw-muted/60 focus:border-aw-muted"
+                className="h-9 min-w-0 flex-1 rounded-md border bg-aw-bg/80 px-3 text-[14px] text-aw-fg outline-none placeholder:text-aw-muted/60 focus:border-aw-muted"
               />
               <button
                 type="submit"
                 aria-label={`Add ${title}`}
-                className="inline-flex h-10 items-center gap-1.5 rounded-md border bg-aw-bg px-3.5 text-[15px] font-medium text-aw-fg transition-colors hover:border-aw-muted hover:bg-aw-elevated"
+                className="inline-flex h-9 items-center gap-1 rounded-md border bg-aw-bg/80 px-3 text-[14px] text-aw-fg transition-colors hover:bg-aw-elevated"
               >
-                <Plus size={18} />
+                <Plus size={15} />
                 <span>Add</span>
               </button>
             </form>
@@ -174,8 +165,51 @@ export function PlanEditor({
     return draft?.url === base.url ? draft.answers : {};
   });
   const [qOpen, setQOpen] = useState(false);
+  const submittedRef = useRef(false);
   const b = plan.budget;
   const hasPlatformTarget = Boolean(plan.targetEntities?.some((t) => t.isPlatformHosted || t.ambiguous));
+  const canStart = plan.sites.length > 0 && plan.objective.trim().length > 0;
+
+  const triggerStart = useCallback(() => {
+    if (submittedRef.current || !canStart) return;
+    submittedRef.current = true;
+    onStart(answers);
+    setTimeout(() => {
+      submittedRef.current = false;
+    }, 1000);
+  }, [answers, canStart, onStart]);
+
+  // Stage 2 keyboard submission: Enter starts research (except inside textareas, dropdowns, buttons, add-item inputs, or IME)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Enter" || e.isComposing || e.shiftKey) return;
+      if (e.metaKey || e.ctrlKey) {
+        e.preventDefault();
+        triggerStart();
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          tag === "BUTTON" ||
+          tag === "A" ||
+          tag === "SUMMARY" ||
+          target.isContentEditable ||
+          target.dataset.planAdd === "true" ||
+          target.closest('[role="listbox"], [role="option"], [role="menu"]')
+        ) {
+          return;
+        }
+      }
+      e.preventDefault();
+      triggerStart();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [triggerStart]);
 
   // Persist edited plan fields & questionnaire answers back to the local research draft (debounced)
   useEffect(() => {
@@ -187,38 +221,108 @@ export function PlanEditor({
         targetSubject: plan.targetSubject,
         editedObjective: plan.objective,
         editedTopics: plan.topics,
+        editedObjectives: plan.objectives,
         editedSections: plan.sections,
         editedSearchQueries: plan.searchQueries,
       });
     }, 260);
     return () => clearTimeout(timer);
-  }, [mock, answers, plan.targetSubject, plan.objective, plan.topics, plan.sections, plan.searchQueries]);
+  }, [mock, answers, plan.targetSubject, plan.objective, plan.topics, plan.objectives, plan.sections, plan.searchQueries]);
+
+  // Preserve canonical ResearchObjective metadata (IDs, user_added, removed, sectionMapping, queries) on topic edits
+  function updateTopicsCanonical(nextTopics: string[]) {
+    const primaryEntity = plan.targetEntities?.[0];
+    const entityName = primaryEntity?.name ?? plan.targetSubject ?? plan.sites[0] ?? "the target";
+    const existing = plan.objectives ?? [];
+    const activeExisting = existing.filter((o) => !o.removed);
+    const nextSections = [...plan.sections];
+    const nextQueries = [...plan.searchQueries];
+
+    const updatedObjectives: ResearchObjective[] = [];
+    const usedIds = new Set<string>();
+
+    // Map each active topic back to existing objective or create a new user_added objective
+    nextTopics.forEach((text, idx) => {
+      const exact = activeExisting.find((o) => !usedIds.has(o.id) && o.text === text);
+      if (exact) {
+        usedIds.add(exact.id);
+        updatedObjectives.push(exact);
+        return;
+      }
+      // In-place edit when array length is unchanged
+      if (nextTopics.length === activeExisting.length && activeExisting[idx] && !usedIds.has(activeExisting[idx].id)) {
+        const prev = activeExisting[idx];
+        usedIds.add(prev.id);
+        updatedObjectives.push({
+          ...prev,
+          text,
+          source: "user_edited",
+          questions: questionsForObjective(text, entityName),
+          sectionMapping: mapObjectiveToSections(text, nextSections),
+        });
+        return;
+      }
+      // Brand new user-added objective
+      const id = `obj_user_${Date.now().toString(36)}_${idx}`;
+      const sectionMapping = mapObjectiveToSections(text, nextSections);
+      for (const sec of sectionMapping) {
+        if (!nextSections.some((s) => s.toLowerCase() === sec.toLowerCase())) {
+          nextSections.push(sec);
+        }
+      }
+      const newObj: ResearchObjective = {
+        id,
+        text,
+        source: "user_added",
+        priority: "high",
+        removed: false,
+        questions: questionsForObjective(text, entityName),
+        sectionMapping,
+      };
+      updatedObjectives.push(newObj);
+      if (primaryEntity) {
+        const pq = buildObjectiveQuery(newObj, primaryEntity);
+        if (!nextQueries.some((q) => q.toLowerCase() === pq.query.toLowerCase())) {
+          if (nextQueries.length < plan.budget.searches) nextQueries.unshift(pq.query);
+          else if (nextQueries.length > 0) nextQueries[nextQueries.length - 1] = pq.query;
+        }
+      }
+    });
+
+    // Retain explicitly removed objectives with `removed: true` so backend merges honor user removals
+    for (const prev of existing) {
+      if (!usedIds.has(prev.id)) {
+        updatedObjectives.push({ ...prev, removed: true });
+      }
+    }
+
+    setPlan({
+      ...plan,
+      topics: nextTopics,
+      objectives: updatedObjectives,
+      sections: nextSections.slice(0, 25),
+      searchQueries: nextQueries.slice(0, plan.budget.searches),
+    });
+  }
 
   return (
-    <div className="mt-8 space-y-5">
+    <div className="mt-7 space-y-4">
       <Reveal>
-        <div
-          className={`rounded-xl border px-5 py-3.5 text-[15px] backdrop-blur-md ${
-            mock ? "border-aw-accent/55 bg-aw-surface/90 text-aw-fg" : "bg-aw-surface/88 text-aw-muted"
-          }`}
-        >
+        <p className="text-[13.5px] text-aw-muted">
           {mock
-            ? "Development mock mode: uses deterministic sample data only. Zero external API requests will be made."
-            : `Live research mode: executes within strict per-report caps (${b.pages} pages, ${b.searches} searches, ${b.aiAttempts} AI attempts${plan.options.pdf ? `, up to ${b.pdfs} PDFs` : ""}).`}
-        </div>
+            ? "Mock preview mode — uses local sample data only with no external API requests."
+            : `Per-report budget: ${b.pages} pages · ${b.searches} searches · ${b.aiAttempts} AI attempts${plan.options.pdf ? ` · up to ${b.pdfs} PDFs` : ""}`}
+        </p>
       </Reveal>
 
       {plan.suggestedMode && onSwitchMode && (
         <Reveal>
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-aw-accent/45 bg-aw-surface/92 px-5 py-3.5 text-[14px] backdrop-blur-md">
-            <p className="flex items-center gap-2.5 text-aw-fg">
-              <Sparkles size={17} className="shrink-0 text-aw-accent" />
-              <span>{plan.suggestedMode.reason}</span>
-            </p>
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-aw-border/80 bg-aw-surface/90 px-4 py-3 text-[14px] backdrop-blur-md">
+            <p className="text-aw-muted">{plan.suggestedMode.reason}</p>
             <button
               type="button"
               onClick={() => onSwitchMode(plan.suggestedMode!.id)}
-              className="h-9 shrink-0 rounded-md border border-aw-accent/60 bg-aw-bg px-3.5 text-[14px] font-medium text-aw-fg hover:bg-aw-elevated"
+              className="shrink-0 font-medium text-aw-accent transition-opacity hover:opacity-80"
             >
               Switch to {plan.suggestedMode.label}
             </button>
@@ -228,34 +332,48 @@ export function PlanEditor({
 
       {hasPlatformTarget && (
         <Reveal>
-          <div className="rounded-xl border bg-aw-surface/90 p-5 backdrop-blur-md">
+          <div className="rounded-lg border border-aw-border/80 bg-aw-surface/90 p-5 backdrop-blur-md">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <label htmlFor="plan-subject" className="flex items-center gap-2 text-[14px] font-medium text-aw-fg">
-                <UserCheck size={17} className="text-aw-accent" />
-                <span>Confirmed Research Subject</span>
+              <label htmlFor="plan-subject" className="text-[14px] font-medium text-aw-fg">
+                Confirmed Research Subject
               </label>
               <span className="font-aw-mono text-[12px] text-aw-muted">
                 {plan.targetEntities?.map((t) => `${t.name}${t.hostPlatform ? ` on ${t.hostPlatform}` : ""}`).join(" · ")}
               </span>
             </div>
             <p className="mt-1 text-[13px] text-aw-muted">
-              AWRA detected a platform-hosted profile, repository, or article. Confirm or refine the subject below so research stays focused on the subject—not the hosting platform.
+              Confirm or refine the subject so research focuses on the subject rather than the hosting platform.
             </p>
             <div className="mt-2.5 flex gap-2">
               <input
                 id="plan-subject"
                 value={plan.targetSubject ?? ""}
                 onChange={(e) => setPlan({ ...plan, targetSubject: e.target.value })}
-                placeholder="e.g. Jonathan Rony (godhasgivenJ)"
-                className="h-10 min-w-0 flex-1 rounded-md border bg-aw-bg px-3.5 text-[15px] text-aw-fg outline-none focus:border-aw-muted"
+                placeholder="Subject name or identifier"
+                className="h-9 min-w-0 flex-1 rounded-md border bg-aw-bg/80 px-3 text-[14.5px] text-aw-fg outline-none focus:border-aw-muted"
               />
               <button
                 type="button"
-                onClick={() => setPlan(buildPlan({ ...base, answers, targetSubject: plan.targetSubject }))}
-                className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-md border bg-aw-bg px-3.5 text-[14px] font-medium text-aw-fg hover:bg-aw-elevated"
+                onClick={() =>
+                  setPlan(
+                    buildPlan({
+                      ...base,
+                      answers,
+                      targetSubject: plan.targetSubject,
+                      plan: {
+                        objective: plan.objective,
+                        targetSubject: plan.targetSubject,
+                        objectives: plan.objectives,
+                        sections: plan.sections,
+                        scopeAction: "merge",
+                      },
+                    }),
+                  )
+                }
+                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-md border bg-aw-bg/80 px-3 text-[13.5px] text-aw-fg hover:bg-aw-elevated"
               >
-                <RefreshCw size={15} />
-                <span>Update Queries</span>
+                <RefreshCw size={14} />
+                <span>Update queries</span>
               </button>
             </div>
           </div>
@@ -263,37 +381,35 @@ export function PlanEditor({
       )}
 
       <Reveal>
-        <div className="rounded-xl border bg-aw-surface/90 p-5 backdrop-blur-md">
+        <div className="rounded-lg border border-aw-border/80 bg-aw-surface/90 p-5 backdrop-blur-md">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label htmlFor="plan-objective" className="text-[14px] font-medium text-aw-muted">
-              Primary research objective · {plan.modeLabel}
+            <label htmlFor="plan-objective" className="text-[13.5px] text-aw-muted">
+              Research objective · {plan.modeLabel}
             </label>
-            <span className="font-aw-mono text-[13px] text-aw-muted">
-              Length: {plan.detail} · Priority: {plan.priorityCategories.join(", ")}
+            <span className="font-aw-mono text-[12px] text-aw-muted">
+              {plan.detail}
             </span>
           </div>
           <input
             id="plan-objective"
             value={plan.objective}
             onChange={(e) => setPlan({ ...plan, objective: e.target.value })}
-            className="mt-2 h-11 w-full rounded-md border bg-aw-bg px-3.5 text-[17px] font-medium text-aw-fg outline-none focus:border-aw-muted"
+            className="mt-2 h-10 w-full rounded-md border bg-aw-bg/80 px-3 text-[15.5px] font-medium text-aw-fg outline-none focus:border-aw-muted"
           />
         </div>
       </Reveal>
 
-      <Reveal className="grid gap-5 lg:grid-cols-2">
+      <Reveal className="grid gap-4 lg:grid-cols-2">
         <PlanGroup
-          icon={<ListChecks size={22} />}
-          title="Topics to Investigate"
-          subtitle="Click any item arrow to expand multi-line notes, edit, reorder, or add objectives"
+          title="Topics to investigate"
+          subtitle="Edit, expand, or remove objectives before running"
           items={plan.topics}
           maxItems={30}
-          onChange={(topics) => setPlan({ ...plan, topics })}
+          onChange={updateTopicsCanonical}
         />
         <PlanGroup
-          icon={<Layers size={22} />}
-          title="Expected Report Sections"
-          subtitle="Controls the target section outline of your generated report"
+          title="Expected report sections"
+          subtitle="Target section structure for the report"
           items={plan.sections}
           numbered
           maxItems={25}
@@ -303,8 +419,7 @@ export function PlanEditor({
 
       <Reveal>
         <PlanGroup
-          icon={<Search size={21} />}
-          title="External Search Queries"
+          title="External search queries"
           subtitle={plan.options.external ? `Up to ${b.searches} targeted search query(s)` : "External web search disabled"}
           items={plan.searchQueries}
           maxItems={b.searches}
@@ -314,29 +429,26 @@ export function PlanEditor({
       </Reveal>
 
       <Reveal>
-        <div className="rounded-xl border bg-aw-surface/90 backdrop-blur-md">
+        <div className="rounded-lg border border-aw-border/80 bg-aw-surface/90 backdrop-blur-md">
           <button
             type="button"
             onClick={() => setQOpen((v) => !v)}
             aria-expanded={qOpen}
-            className="flex w-full items-center justify-between px-5 py-4 text-left transition-colors hover:bg-aw-elevated/50"
+            className="flex w-full items-center justify-between px-5 py-3.5 text-left transition-colors hover:bg-aw-elevated/40"
           >
-            <span className="flex items-center gap-3 text-[18px] font-medium">
-              <SlidersHorizontal size={20} className="text-aw-accent" />
-              <span>Optional Research Questionnaire</span>
-            </span>
-            <span className="text-[14px] text-aw-muted">{qOpen ? "Hide (skip)" : "Customize context"}</span>
+            <span className="text-[16px] font-medium text-aw-fg">Research context (optional)</span>
+            <span className="text-[13.5px] text-aw-muted">{qOpen ? "Hide" : "Customize"}</span>
           </button>
           {qOpen && (
-            <div className="grid gap-4 border-t p-5 text-[15px] sm:grid-cols-2">
+            <div className="grid gap-4 border-t border-aw-border/70 p-5 text-[14.5px] sm:grid-cols-2">
               {questionsFor(plan.mode).map((q) => (
                 <label key={q.id} className="block">
-                  <span className="text-[14px] text-aw-muted">{q.label}</span>
+                  <span className="text-[13.5px] text-aw-muted">{q.label}</span>
                   {q.kind === "choice" ? (
                     <select
                       value={answers[q.id] ?? ""}
                       onChange={(e) => setAnswers({ ...answers, [q.id]: e.target.value })}
-                      className="mt-1.5 h-10 w-full rounded-md border bg-aw-bg px-3 text-[15px] text-aw-fg"
+                      className="mt-1.5 h-9 w-full rounded-md border bg-aw-bg/80 px-3 text-[14px] text-aw-fg"
                     >
                       <option value="">—</option>
                       {q.options!.map((o) => (
@@ -348,7 +460,7 @@ export function PlanEditor({
                       value={answers[q.id] ?? ""}
                       onChange={(e) => setAnswers({ ...answers, [q.id]: e.target.value })}
                       maxLength={500}
-                      className="mt-1.5 h-10 w-full rounded-md border bg-aw-bg px-3 text-[15px] text-aw-fg outline-none focus:border-aw-muted"
+                      className="mt-1.5 h-9 w-full rounded-md border bg-aw-bg/80 px-3 text-[14px] text-aw-fg outline-none focus:border-aw-muted"
                     />
                   )}
                 </label>
@@ -356,11 +468,24 @@ export function PlanEditor({
               <div className="sm:col-span-2">
                 <button
                   type="button"
-                  onClick={() => setPlan(buildPlan({ ...base, answers }))}
-                  className="inline-flex h-10 items-center gap-2 rounded-md border bg-aw-bg px-4 text-[15px] hover:bg-aw-elevated"
+                  onClick={() =>
+                    setPlan(
+                      buildPlan({
+                        ...base,
+                        answers,
+                        targetSubject: plan.targetSubject,
+                        plan: {
+                          objectives: plan.objectives,
+                          sections: plan.sections,
+                          scopeAction: "merge",
+                        },
+                      }),
+                    )
+                  }
+                  className="inline-flex h-9 items-center gap-1.5 rounded-md border bg-aw-bg/80 px-3.5 text-[14px] hover:bg-aw-elevated"
                 >
-                  <RefreshCw size={16} />
-                  <span>Rebuild Plan from Answers</span>
+                  <RefreshCw size={14} />
+                  <span>Rebuild plan</span>
                 </button>
               </div>
             </div>
@@ -369,16 +494,17 @@ export function PlanEditor({
       </Reveal>
 
       <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
-        <p className="font-aw-mono text-[13px] text-aw-muted">
-          Sites: {plan.sites.join(", ")} · Budget: {b.pages}p / {b.searches}s / {b.aiAttempts} AI
+        <p className="font-aw-mono text-[12px] text-aw-muted">
+          {plan.sites.join(" · ")}
         </p>
         <button
           type="button"
-          onClick={() => onStart(answers)}
-          className="inline-flex h-12 items-center gap-2.5 rounded-lg bg-aw-accent px-6 text-[17px] font-medium text-white shadow-lg shadow-black/20 transition-all hover:brightness-110"
+          disabled={!canStart}
+          onClick={triggerStart}
+          title={mock ? "Run mock preview (Enter)" : "Start research (Enter)"}
+          className="inline-flex h-10 items-center rounded-md bg-aw-accent px-5 text-[14.5px] font-medium text-white transition-colors hover:bg-aw-accent-hover disabled:opacity-45"
         >
-          <span>{mock ? "Run Mock Preview" : "Start Research"}</span>
-          <ArrowRight size={21} />
+          {mock ? "Run mock preview" : "Start research"}
         </button>
       </div>
     </div>

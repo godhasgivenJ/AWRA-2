@@ -3,25 +3,51 @@ import { caches } from "./cache.ts";
 import { AwraError, isAwraError } from "./errors.ts";
 import type { ExtractedPage } from "./extract.ts";
 import { parsePublicUrl, safeFetch } from "./security.ts";
-import { normalizeUrl } from "./source.ts";
+import { classifyGitHubUrlKind, normalizeUrl } from "./source.ts";
 
-export type DiscoveryMode = "product" | "company" | "competitor" | "general";
-type Cat = "about" | "products" | "features" | "pricing" | "services" | "docs" | "faq" | "blog" | "changelog" | "news" | "case_studies" | "contact" | "security" | "legal" | "positioning";
+export type DiscoveryMode = "product" | "company" | "competitor" | "brand" | "general";
+type Cat =
+  | "about"
+  | "brand"
+  | "products"
+  | "features"
+  | "pricing"
+  | "services"
+  | "docs"
+  | "faq"
+  | "blog"
+  | "changelog"
+  | "news"
+  | "case_studies"
+  | "contact"
+  | "security"
+  | "legal"
+  | "positioning";
 
 const PATTERNS: Record<Cat, RegExp> = {
-  about: /\b(about|company|team|who-we-are|our-story|careers?)\b/, products: /\b(products?|solutions?|platform|apps?)\b/,
-  features: /\b(features?|capabilities|how-it-works|integrations?)\b/, pricing: /\b(pricing|plans?|prices?|cost|billing)\b/,
-  services: /\b(services?|offerings?)\b/, docs: /\b(docs?|documentation|developers?|api|guides?|help|support)\b/,
-  faq: /\b(faq|faqs|questions)\b/, blog: /\b(blog|insights|articles?)\b/, changelog: /\b(changelog|release-notes|releases|whats-new|updates)\b/,
-  news: /\b(news|press|newsroom|media)\b/, case_studies: /\b(case-stud(y|ies)|customers?|success-stor(y|ies)|testimonials)\b/,
-  contact: /\b(contact|contact-us)\b/, security: /\b(security|trust|compliance)\b/, legal: /\b(terms|privacy|legal|tos)\b/,
+  about: /\b(about|company|team|who-we-are|our-story|history|founders?|leadership|mission|careers?)\b/,
+  brand: /\b(brand|branding|brand-guidelines|guidelines|logos?|identity|design-system|primer|press-kit|media-kit|visual-identity)\b/,
+  products: /\b(products?|solutions?|platform|apps?)\b/,
+  features: /\b(features?|capabilities|how-it-works|integrations?)\b/,
+  pricing: /\b(pricing|plans?|prices?|cost|billing)\b/,
+  services: /\b(services?|offerings?)\b/,
+  docs: /\b(docs?|documentation|developers?|api|guides?|help|support)\b/,
+  faq: /\b(faq|faqs|questions)\b/,
+  blog: /\b(blog|insights|articles?)\b/,
+  changelog: /\b(changelog|release-notes|releases|whats-new|updates)\b/,
+  news: /\b(news|press|newsroom|media|announcements?)\b/,
+  case_studies: /\b(case-stud(y|ies)|customers?|success-stor(y|ies)|testimonials)\b/,
+  contact: /\b(contact|contact-us)\b/,
+  security: /\b(security|trust|compliance)\b/,
+  legal: /\b(terms|privacy|legal|tos)\b/,
   positioning: /\b(why|vs|versus|compare|comparison|alternatives?)\b/,
 };
 const W: Record<DiscoveryMode, Partial<Record<Cat, number>>> = {
   product: { products: 9, features: 10, pricing: 10, docs: 8, faq: 4, changelog: 5, security: 3, case_studies: 3, about: 3, legal: 1 },
-  company: { about: 10, services: 8, news: 8, products: 6, blog: 4, case_studies: 5, contact: 5, security: 3, legal: 2, pricing: 3 },
-  competitor: { features: 10, pricing: 10, positioning: 9, case_studies: 8, products: 6, about: 3, docs: 3, blog: 2 },
-  general: { about: 6, products: 6, features: 6, pricing: 6, docs: 5, news: 4, faq: 3, changelog: 3, security: 2, legal: 1 },
+  company: { about: 11, brand: 7, services: 8, news: 8, products: 6, blog: 4, case_studies: 4, contact: 5, security: 3, legal: 2, pricing: 3 },
+  brand: { brand: 13, about: 11, pricing: 7, news: 7, products: 6, positioning: 6, blog: 4, docs: 3, case_studies: 2, security: 2 },
+  competitor: { features: 10, pricing: 10, positioning: 9, case_studies: 6, products: 6, about: 3, docs: 3, blog: 2 },
+  general: { about: 7, brand: 4, products: 6, features: 6, pricing: 6, docs: 5, news: 4, faq: 3, changelog: 3, security: 2, legal: 1 },
 };
 const EXCLUDE = /(\/|^)(login|log-in|signin|sign-in|signup|sign-up|register|cart|checkout|account|admin|wp-admin|wp-login|password|oauth|auth|logout|unsubscribe|search|tag|tags|author|feed|rss|cdn-cgi)(\/|$|\?)/i;
 const CALENDAR = /(\/\d{4}\/\d{1,2}(\/\d{1,2})?(\/|$)|[?&](date|month|year|calendar|day)=|\/calendar|\/events\/\d{4})/i;
@@ -132,10 +158,33 @@ export async function discoverPages(
       continue;
     }
     if (!robotsAllows(rules, u.pathname)) continue;
+    // Never pull arbitrary user repositories OR sample/template repos during GitHub corporate site discovery
+    if (host === "github.com" && !scopePrefix) {
+      const ghKind = classifyGitHubUrlKind(u);
+      if (ghKind === "user_repo_or_profile" || ghKind === "first_party_sample_repo") continue;
+    }
     const { score, cats } = scoreUrl(n, f.anchor, mode); if (score <= 0) continue;
     const cur = best.get(n); if (!cur || cur.score < score) best.set(n, { url: n, score: Math.round(score * 10) / 10, categories: cats, source: f.src });
   }
-  const candidates = [...best.values()].sort((a, b) => b.score - a.score || a.url.length - b.url.length).slice(0, opts.limit ?? 20);
+
+  // Category-balanced ranking so generic case-studies or industry solution pages cannot monopolize the retrieval queue
+  const sorted = [...best.values()].sort((a, b) => b.score - a.score || a.url.length - b.url.length);
+  const limit = opts.limit ?? 20;
+  const catCounts = new Map<string, number>();
+  const diverse: Candidate[] = [];
+  const overflow: Candidate[] = [];
+  for (const cand of sorted) {
+    const primaryCat = cand.categories[0] ?? "other";
+    const cap = primaryCat === "case_studies" || primaryCat === "blog" ? 2 : primaryCat === "products" ? 3 : 4;
+    const curCount = catCounts.get(primaryCat) ?? 0;
+    if (curCount < cap) {
+      catCounts.set(primaryCat, curCount + 1);
+      diverse.push(cand);
+    } else {
+      overflow.push(cand);
+    }
+  }
+  const candidates = [...diverse, ...overflow].slice(0, limit);
   const d: Discovery = { candidates, robotsChecked, sitemapsChecked: fetched, warnings };
   caches.links.set(ck, d);
   return d;

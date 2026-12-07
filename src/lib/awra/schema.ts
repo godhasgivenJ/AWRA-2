@@ -38,15 +38,56 @@ export const ENTITY_KINDS = [
 ] as const;
 export type EntityKind = (typeof ENTITY_KINDS)[number];
 
+export const ENTITY_TYPES = [
+  "company",
+  "product",
+  "individual",
+  "organization",
+  "software_repository",
+  "publication",
+  "marketplace_listing",
+  "community_platform",
+] as const;
+export type EntityType = (typeof ENTITY_TYPES)[number];
+
+export const SOURCE_OWNERSHIP_CATEGORIES = [
+  "TARGET_OFFICIAL",
+  "PARENT_COMPANY_OFFICIAL",
+  "OFFICIAL_DOCUMENTATION",
+  "THIRD_PARTY_REPORTING",
+  "THIRD_PARTY_ANALYSIS",
+  "CUSTOMER_REVIEW",
+  "COMMUNITY_CONTENT",
+  "USER_GENERATED_REPOSITORY",
+  "PARTNER_OR_VENDOR",
+  "UNKNOWN",
+] as const;
+export type SourceOwnershipCategory = (typeof SOURCE_OWNERSHIP_CATEGORIES)[number];
+
+export const RELEVANCE_OUTCOMES = [
+  "DIRECTLY_RELEVANT",
+  "SUPPORTING_CONTEXT",
+  "LOW_RELEVANCE",
+  "OFF_TOPIC",
+  "INVALID_CONTENT",
+] as const;
+export type RelevanceOutcome = (typeof RELEVANCE_OUTCOMES)[number];
+
 export const TargetEntitySchema = z.object({
   url: z.string(),
   domain: z.string(),
   name: z.string(),
   kind: z.enum(ENTITY_KINDS),
+  entityType: z.enum(ENTITY_TYPES).optional(),
   isPlatformHosted: z.boolean(),
   hostPlatform: z.string().optional(),
   handle: z.string().optional(),
   parent: z.string().optional(),
+  parentCompany: z.string().optional(),
+  aliases: z.array(z.string()).default([]),
+  officialDomains: z.array(z.string()).default([]),
+  confirmedOrgAccounts: z.array(z.string()).default([]),
+  profileIdentifiers: z.array(z.string()).default([]),
   scopedPathPrefix: z.string().optional(),
   ambiguous: z.boolean().optional(),
   queryAnchor: z.string(),
@@ -68,11 +109,46 @@ export const UrlCoverageSchema = z.object({
 });
 export type UrlCoverage = z.infer<typeof UrlCoverageSchema>;
 
+export const ResearchObjectiveSchema = z.object({
+  id: z.string().trim().min(1).max(60),
+  text: z.string().trim().min(1).max(320),
+  source: z.enum(["mode_default", "user_added", "user_edited"]).default("mode_default"),
+  priority: z.enum(["high", "medium", "low"]).default("medium"),
+  removed: z.boolean().default(false),
+  questions: z.array(z.string().trim().min(1).max(240)).max(8).default([]),
+  sectionMapping: z.array(z.string().trim().min(1).max(140)).max(6).default([]),
+});
+export type ResearchObjective = z.infer<typeof ResearchObjectiveSchema>;
+
+export const PlannedQuerySchema = z.object({
+  query: z.string().trim().min(1).max(260),
+  objectiveIds: z.array(z.string()).default([]),
+  targetEntity: z.string(),
+  researchQuestion: z.string(),
+  intendedSourceCategory: z.enum(SOURCE_OWNERSHIP_CATEGORIES).default("UNKNOWN"),
+});
+export type PlannedQuery = z.infer<typeof PlannedQuerySchema>;
+
+export const PLAN_SCOPE_ACTIONS = [
+  "merge",
+  "add_objective",
+  "edit_objective",
+  "add_section",
+  "regenerate_section",
+  "replace_scope",
+] as const;
+export type PlanScopeAction = (typeof PLAN_SCOPE_ACTIONS)[number];
+
 export const PlanEditsSchema = z.object({
   objective: z.string().trim().max(500).optional(),
   targetSubject: z.string().trim().max(160).optional(),
   topics: z.array(z.string().trim().min(1).max(300)).max(40).optional(),
-  searchQueries: z.array(z.string().trim().min(1).max(240)).max(8).optional(),
+  objectives: z.array(ResearchObjectiveSchema).max(45).optional(),
+  addedObjectives: z.array(z.string().trim().min(1).max(300)).max(20).optional(),
+  removedObjectiveIds: z.array(z.string().trim().min(1).max(60)).max(40).optional(),
+  addedSections: z.array(z.string().trim().min(1).max(140)).max(15).optional(),
+  scopeAction: z.enum(PLAN_SCOPE_ACTIONS).optional(),
+  searchQueries: z.array(z.string().trim().min(1).max(260)).max(12).optional(),
   sections: z.array(z.string().trim().min(1).max(140)).max(30).optional(),
 });
 export type PlanEdits = z.infer<typeof PlanEditsSchema>;
@@ -108,6 +184,8 @@ export const PlanSchema = z.object({
   targetEntities: z.array(TargetEntitySchema).optional(),
   suggestedMode: z.object({ id: z.enum(MODE_IDS), label: z.string(), reason: z.string() }).optional(),
   topics: z.array(z.string()),
+  objectives: z.array(ResearchObjectiveSchema).optional(),
+  plannedQueries: z.array(PlannedQuerySchema).optional(),
   priorityCategories: z.array(z.string()),
   searchQueries: z.array(z.string()),
   sections: z.array(z.string()),
@@ -163,6 +241,21 @@ export const ClaimSchema = z.object({
 });
 export type Claim = z.infer<typeof ClaimSchema>;
 
+export const DOCUMENT_PURPOSES = [
+  "corporate_page",
+  "brand_guidelines",
+  "product_documentation",
+  "sample_or_template_repo",
+  "community_resource",
+  "news_or_analysis",
+  "customer_review",
+  "unknown",
+] as const;
+export type DocumentPurpose = (typeof DOCUMENT_PURPOSES)[number];
+
+export const SOURCE_AUTHORITY_TIERS = ["primary", "high", "standard", "low", "suspicious"] as const;
+export type SourceAuthorityTier = (typeof SOURCE_AUTHORITY_TIERS)[number];
+
 export const SourceOutSchema = z.object({
   id: z.string(),
   n: z.number().int(),
@@ -171,6 +264,16 @@ export const SourceOutSchema = z.object({
   url: z.string(),
   canonicalUrl: z.string(),
   domain: z.string(),
+  hostingDomain: z.string().optional(),
+  publisher: z.string().optional(),
+  contentAuthor: z.string().optional(),
+  ownership: z.enum(SOURCE_OWNERSHIP_CATEGORIES).optional(),
+  documentPurpose: z.enum(DOCUMENT_PURPOSES).optional(),
+  authorityTier: z.enum(SOURCE_AUTHORITY_TIERS).optional(),
+  authorityNotes: z.array(z.string()).optional(),
+  provenance: z.string().optional(),
+  relevanceOutcome: z.enum(RELEVANCE_OUTCOMES).optional(),
+  relevanceReason: z.string().optional(),
   type: z.string(),
   statementClass: z.enum(["official", "independent", "community", "search_snippet"]),
   origin: z.string(),
@@ -181,6 +284,43 @@ export const SourceOutSchema = z.object({
   excerpts: z.array(z.string()),
 });
 export type SourceOut = z.infer<typeof SourceOutSchema>;
+
+export const EvidenceMatrixEntrySchema = z.object({
+  objectiveId: z.string(),
+  objective: z.string(),
+  priority: z.enum(["high", "medium", "low"]),
+  questions: z.array(z.string()),
+  sectionMapping: z.array(z.string()),
+  sourceIds: z.array(z.string()),
+  passageIds: z.array(z.string()),
+  extractedDates: z.array(z.string()),
+  extractedNumbers: z.array(z.string()),
+  quotations: z.array(z.string()),
+  conflictingEvidence: z.array(z.string()),
+  coverage: z.enum(["covered", "partially_covered", "uncovered", "conflicting"]),
+  evidenceStrength: z.enum(["strong", "moderate", "weak", "none"]).optional(),
+  independentSourceCount: z.number().int().optional(),
+  supportedQuestions: z.array(z.string()).optional(),
+  partiallySupportedQuestions: z.array(z.string()).optional(),
+  unansweredQuestions: z.array(z.string()),
+});
+export type EvidenceMatrixEntry = z.infer<typeof EvidenceMatrixEntrySchema>;
+
+export const UsageAccountingSchema = z.object({
+  liveSearchAttempts: z.number().int(),
+  cachedSearchReuses: z.number().int(),
+  pageRetrievalAttempts: z.number().int(),
+  cachedPageReuses: z.number().int(),
+  fullPageRetrievals: z.number().int(),
+  partialPageRetrievals: z.number().int(),
+  snippetOnlySources: z.number().int(),
+  invalidSources: z.number().int(),
+  offTopicSources: z.number().int(),
+  duplicateSources: z.number().int(),
+  sourcesUsedInSynthesis: z.number().int(),
+  aiRequestAttempts: z.number().int(),
+});
+export type UsageAccounting = z.infer<typeof UsageAccountingSchema>;
 
 export const ConflictSchema = z.object({
   id: z.string(),
@@ -240,6 +380,43 @@ export const LastAiErrorSchema = z.object({
 });
 export type LastAiError = z.infer<typeof LastAiErrorSchema>;
 
+export const QualityGateCategorySchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  score: z.number(),
+  maxScore: z.number(),
+  method: z.enum(["deterministic", "mixed", "heuristic"]),
+  summary: z.string(),
+});
+
+export const QualityGateDimensionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  score: z.number(),
+  maxScore: z.number(),
+  method: z.enum(["deterministic", "mixed", "heuristic"]),
+  summary: z.string(),
+});
+
+export const QualityGateResultSchema = z.object({
+  passed: z.boolean(),
+  verdict: z.enum(["PASS", "PARTIAL", "FAILED"]).optional(),
+  score: z.number(),
+  threshold: z.number(),
+  disclaimer: z.string(),
+  categories: z.array(QualityGateCategorySchema),
+  dimensions: z.array(QualityGateDimensionSchema).optional(),
+  passedChecks: z.array(z.string()),
+  failedChecks: z.array(z.string()),
+  mandatoryFailures: z.array(z.string()),
+  affectedObjectives: z.array(z.string()),
+  missingSections: z.array(z.string()),
+  missingEvidence: z.array(z.string()),
+  unusedEvidenceHighlights: z.array(z.string()),
+  recommendedActions: z.array(z.string()),
+});
+export type QualityGateResult = z.infer<typeof QualityGateResultSchema>;
+
 export const ReportSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -248,7 +425,9 @@ export const ReportSchema = z.object({
   urlRelationship: z.enum(URL_RELATIONSHIP_IDS).optional(),
   urlCoverage: z.array(UrlCoverageSchema).optional(),
   coverageStatus: z.enum(["complete", "limited"]).optional(),
-  sourceStats: z.object({ collected: z.number().int(), relevant: z.number().int(), rejected: z.number().int() }).optional(),
+  sourceStats: z.object({ collected: z.number().int(), relevant: z.number().int(), rejected: z.number().int(), invalid: z.number().int().optional(), offTopic: z.number().int().optional(), duplicates: z.number().int().optional() }).optional(),
+  evidenceMatrix: z.array(EvidenceMatrixEntrySchema).optional(),
+  qualityGate: QualityGateResultSchema.optional(),
   mode: z.enum(MODE_IDS),
   modeLabel: z.string(),
   depth: z.enum(DEPTH_IDS),
@@ -279,6 +458,7 @@ export const ReportSchema = z.object({
     estInputTokens: z.number(),
     reportedTokens: z.number(),
     aiAttempts: z.array(AiAttemptSchema),
+    accounting: UsageAccountingSchema.optional(),
   }),
   warnings: z.array(z.string()),
 });

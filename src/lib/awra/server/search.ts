@@ -4,6 +4,7 @@ import { Budget } from "./budget.ts";
 import { caches } from "./cache.ts";
 import { env } from "./env.ts";
 import { AwraError, isAwraError } from "./errors.ts";
+import { classifySourceOwnership, detectInvalidContent, normalizeUrl } from "./source.ts";
 
 export type SearchMode = "company" | "product" | "pricing" | "competitors" | "recent" | "custom";
 export type SearchResult = {
@@ -98,23 +99,43 @@ export function scoreSearchResultRelevance(
 
   if (!dom || LOW_VALUE_DOMAINS.test(urlLow)) return -5;
 
+  // Reject dead/error/404 pages even in search results
+  const validity = detectInvalidContent({ title: r.title, text: r.snippet, url: r.url, completeness: "search_snippet_only" });
+  if (validity.invalid) return -10;
+
   const platformEntities = targetEntities.filter((e) => e.isPlatformHosted);
   const nonPlatformDomains = targetEntities.length
     ? targetEntities.filter((e) => !e.isPlatformHosted).map((e) => e.domain)
     : targetDomains;
 
-  // 1. Exact official website OR exact scoped platform URL (e.g. github.com/godhasgivenJ/...)
-  const isOfficialSite = nonPlatformDomains.some((d) => {
-    const clean = d.toLowerCase().replace(/^www\./, "");
-    return clean && (dom === clean || dom.endsWith("." + clean));
+  // Classify ownership, document purpose & authority first so:
+  // 1) arbitrary user repos AND first-party sample/skill/template repos NEVER enter as corporate strategy evidence
+  // 2) suspicious parasite-SEO subdomains are rejected before consuming extraction budget!
+  const cls = classifySourceOwnership(r.url, targetEntities, {
+    officialDomainFallback: nonPlatformDomains[0],
+    title: r.title,
+    snippet: r.snippet,
   });
+  if (cls.ownership === "USER_GENERATED_REPOSITORY" || cls.documentPurpose === "sample_or_template_repo") {
+    return -9;
+  }
+  if (cls.authorityTier === "suspicious") {
+    return -8;
+  }
+
+  // 1. Confirmed Target Official / Official Docs / Scoped Platform Entity
   const isScopedOfficial = platformEntities.some((e) => matchesScopedPlatformUrl(r.url, e));
+  if (cls.ownership === "TARGET_OFFICIAL" || cls.ownership === "OFFICIAL_DOCUMENTATION" || isScopedOfficial) {
+    // Boost brand guidelines, about, history, pricing, docs pages
+    const highValueBonus = /\b(brand|guidelines|logo|typography|color|about|history|pricing|docs|overview)\b/i.test(`${r.url} ${r.title}`) ? 2 : 0;
+    return 12 + highValueBonus;
+  }
+
   const excludedPlatformTerms = new Set(platformEntities.flatMap((e) => e.excludedPlatformTerms));
   const isKnownAlias = entityTerms.some(
-    (t) => t.includes(".") && !excludedPlatformTerms.has(t) && (dom === t || dom.endsWith("." + t)),
+    (t) => t.includes(".") && t !== "github.com" && !excludedPlatformTerms.has(t) && (dom === t || dom.endsWith("." + t)),
   );
-
-  if (isOfficialSite || isScopedOfficial || isKnownAlias) return 12;
+  if (isKnownAlias) return 11;
 
   // Reject unrelated "how to get your brand mentioned/ranked in X" SEO articles
   if (UNRELATED_BRAND_SEO_NOISE.test(r.title) || UNRELATED_BRAND_SEO_NOISE.test(r.snippet)) {
@@ -131,7 +152,6 @@ export function scoreSearchResultRelevance(
   const isOnHostingPlatform = platformEntities.some((e) => dom === e.domain || dom.endsWith("." + e.domain));
   const matchTerm = (text: string, term: string) => {
     if (term.includes(" ")) return text.includes(term);
-    // Avoid accidental substring false positives on short tokens
     if (term.length <= 4) return new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text);
     return text.includes(term);
   };
@@ -142,7 +162,6 @@ export function scoreSearchResultRelevance(
   );
   const inSnippet = normalizedTerms.some((t) => matchTerm(hay, t));
 
-  // Reject results that only mention the hosting platform (e.g. GitHub pricing/valuation/revenue)
   if (platformEntities.length > 0 && !inTitle && !inUrl && !inSnippet) {
     return -8;
   }
@@ -162,7 +181,12 @@ export function scoreSearchResultRelevance(
   if (inTitle) score += 4;
   if (inUrl) score += 3;
   if (inSnippet) score += 2;
-  if (REPUTABLE_INDEPENDENT.test(dom)) score += 2;
+  if (cls.ownership === "PARENT_COMPANY_OFFICIAL" && (inTitle || inSnippet)) score += 4;
+  if (cls.ownership === "THIRD_PARTY_REPORTING" || cls.ownership === "THIRD_PARTY_ANALYSIS") score += 2;
+  if (cls.ownership === "CUSTOMER_REVIEW") score += 2;
+  if (cls.authorityTier === "high") score += 2.5;
+  else if (cls.authorityTier === "low") score -= 2.5;
+  if (REPUTABLE_INDEPENDENT.test(dom)) score += 1.5;
 
   // Penalize generic prompt/tutorial listicles that aren't analyzing the entity itself
   if (/\b(cheat\s*sheet|top\s+\d+\s+prompts|prompt\s+engineering\s+guide|tutorial\s+for\s+beginners)\b/i.test(r.title)) {
@@ -207,7 +231,12 @@ export function filterRelevantSearchResults(
   let rejectedCount = 0;
   const seenUrl = new Set<string>();
   for (const r of results) {
-    const key = r.url.toLowerCase().replace(/\/+$/, "");
+    let key: string;
+    try {
+      key = normalizeUrl(r.url).toLowerCase();
+    } catch {
+      key = r.url.toLowerCase().replace(/\/+$/, "");
+    }
     if (seenUrl.has(key)) {
       rejectedCount++;
       continue;
@@ -312,6 +341,7 @@ export async function webSearch(
   const key = `${mode}|${q.toLowerCase()}|${max}`;
   const hit = caches.search.get(key) as SearchResult[] | undefined;
   if (hit) {
+    budget.recordCachedSearch();
     const filtered = filterRelevantSearchResults(hit, subject, opts.extraDomains, opts.entityTerms, opts.targetEntities);
     return { results: filtered.accepted, cached: true, warnings: [], rejectedCount: filtered.rejectedCount };
   }

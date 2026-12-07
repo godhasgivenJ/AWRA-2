@@ -16,7 +16,7 @@ const g = globalThis as unknown as { __awraActive?: boolean };
 export async function POST(req: Request) {
   const denied = checkApiAccess(req, "research");
   if (denied) return denied;
-  const parsed = await readBoundedJson(req, 350_000);
+  const parsed = await readBoundedJson(req, 1_500_000);
   if (!parsed.ok) return parsed.response;
   const body = parsed.body;
   if (g.__awraActive) {

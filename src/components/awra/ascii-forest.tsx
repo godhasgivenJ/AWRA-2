@@ -162,9 +162,9 @@ function readThemePalette(explicitTheme?: "dark" | "light"): Palette {
   const rawThemeMatches = (root.getAttribute("data-theme") ?? "dark") === themeAttr;
 
   const fallbackBg: RGB = isDark ? [20, 18, 11] : [247, 246, 240];
-  const fallbackFg: RGB = isDark ? [214, 209, 194] : [119, 118, 109];
-  const fallbackMid: RGB = isDark ? [152, 147, 136] : [168, 166, 156];
-  const fallbackDense: RGB = isDark ? [232, 227, 214] : [85, 84, 77];
+  const fallbackFg: RGB = isDark ? [226, 222, 209] : [100, 99, 90];
+  const fallbackMid: RGB = isDark ? [170, 166, 154] : [146, 144, 134];
+  const fallbackDense: RGB = isDark ? [242, 238, 226] : [64, 63, 57];
   const fallbackAccent: RGB = isDark ? [217, 106, 50] : [188, 87, 42];
 
   return {
@@ -440,12 +440,12 @@ export function AsciiForest({ theme, activity }: { theme: "dark" | "light"; acti
       ctx.fillStyle = `rgb(${br},${bgc},${bb})`;
       ctx.fillRect(0, 0, w, h);
       ctx.save();
-      ctx.globalAlpha = darkMix * 0.08 + lightMix * 0.07;
+      ctx.globalAlpha = darkMix * 0.11 + lightMix * 0.09;
       ctx.drawImage(backdrop, 0, 0, w, h);
       ctx.restore();
 
       // 2. Stationary monospace ASCII forest grid with ambient shimmer, active research pulse & cursor interaction
-      ctx.font = `500 ${CELL}px ui-monospace, "SF Mono", Menlo, monospace`;
+      ctx.font = `500 ${CELL}px var(--font-jetbrains-mono), ui-monospace, "SF Mono", Menlo, monospace`;
       ctx.textBaseline = "top";
 
       const shimmerAmp = (0.095 + pulseSmoothed * 0.075) * (darkMix * 1.0 + lightMix * 0.85);
@@ -474,10 +474,10 @@ export function AsciiForest({ theme, activity }: { theme: "dark" | "light"; acti
           const rawLum = lum[i];
 
           // Theme-specific luminance mapping (NOT simple inversion):
-          // - Dark mode emphasizes luminous misty clearing & canopy rims against dark conifer cutouts
-          // - Light mode emphasizes dense graphite conifer & mountain silhouettes against soft warm off-white mist
-          const darkTone = rawLum;
-          const lightTone = Math.pow(1 - rawLum, 0.82) * 0.92 + 0.08;
+          // - Dark mode emphasizes luminous misty clearing & canopy rims in crisp warm cream/gray
+          // - Light mode emphasizes rich graphite conifer & mountain silhouettes against soft off-white mist
+          const darkTone = Math.pow(rawLum, 0.86);
+          const lightTone = Math.pow(1 - rawLum, 0.78) * 0.94 + 0.06;
           const mappedBase = darkTone * darkMix + lightTone * lightMix;
 
           const x = c * CELL;
@@ -571,10 +571,10 @@ export function AsciiForest({ theme, activity }: { theme: "dark" | "light"; acti
           const drawY = y + dispY;
           const tiltAlpha = 1 - defocus * (0.42 * darkMix + 0.34 * lightMix);
 
-          // Stronger, crisp graphite visibility in Light mode; calm warm cream/gray in Dark mode
-          const darkAlpha = (0.1 + v * 0.25 + stageWave * 0.32) * tiltAlpha + cursorInfluence * 0.35 + rippleRing * 0.11;
-          const lightAlpha = (0.2 + v * 0.44 + stageWave * 0.28) * tiltAlpha + cursorInfluence * 0.32 + rippleRing * 0.11;
-          const maxAlpha = cursorInfluence > 0.05 ? (darkMix > 0.5 ? 0.93 : 0.96) : darkMix > 0.5 ? 0.52 : 0.68;
+          // Increased neutral cream/graphite ASCII definition (+~35% visibility) in both dark & light themes
+          const darkAlpha = (0.16 + v * 0.36 + stageWave * 0.34) * tiltAlpha + cursorInfluence * 0.36 + rippleRing * 0.11;
+          const lightAlpha = (0.28 + v * 0.54 + stageWave * 0.3) * tiltAlpha + cursorInfluence * 0.32 + rippleRing * 0.11;
+          const maxAlpha = cursorInfluence > 0.05 ? (darkMix > 0.5 ? 0.96 : 0.98) : darkMix > 0.5 ? 0.68 : 0.82;
           const alpha = Math.min(maxAlpha, darkAlpha * darkMix + lightAlpha * lightMix);
           if (alpha < 0.03) continue;
 
@@ -648,9 +648,9 @@ export function AsciiForest({ theme, activity }: { theme: "dark" | "light"; acti
         ctx.fillRect(mx, my, mote.s, mote.s);
       }
 
-      // 4. Center readability veil (lighter in Light mode so surrounding graphite forest stays vivid!)
-      const centerVeil = darkMix * 0.42 + lightMix * 0.26;
-      const edgeVeil = darkMix * 0.28 + lightMix * 0.1;
+      // 4. Subtle localized center readability veil (preserves forest silhouette depth across viewport)
+      const centerVeil = darkMix * 0.27 + lightMix * 0.16;
+      const edgeVeil = darkMix * 0.15 + lightMix * 0.05;
       const vig = ctx.createRadialGradient(w * 0.5, h * 0.4, h * 0.07, w * 0.5, h * 0.48, Math.max(w, h) * 0.66);
       vig.addColorStop(0, `rgba(${br},${bgc},${bb},${centerVeil.toFixed(3)})`);
       vig.addColorStop(0.58, `rgba(${br},${bgc},${bb},${(centerVeil * 0.32).toFixed(3)})`);

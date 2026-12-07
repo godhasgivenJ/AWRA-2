@@ -5,7 +5,7 @@ import { TEMPLATES, type TemplateId } from "@/lib/awra/doc";
 import { MODE_DEFS } from "@/lib/awra/modes";
 import type { ModeId, ReportLengthId } from "@/lib/awra/schema";
 import { DEFAULT_SETTINGS, LANGUAGES, loadSettings, saveSettings, TONES, type UserSettings } from "@/lib/awra/settings";
-import { AppHeader, AppLeftSidebar } from "./app-shell";
+import { AppHeader } from "./app-shell";
 import { useAwraTheme } from "./awra-root";
 import { ProviderStatus } from "./provider-status";
 import { Reveal } from "./reveal";
@@ -28,22 +28,21 @@ export function SettingsView() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col text-[16px]">
+    <div className="flex min-h-screen flex-col text-[15px]">
       <AppHeader />
-      <AppLeftSidebar />
 
-      <main className="mx-auto w-full max-w-[880px] flex-1 space-y-6 px-4 py-10 sm:px-6">
+      <main className="mx-auto w-full max-w-[840px] flex-1 space-y-6 px-6 py-10 sm:px-10">
         <Reveal>
-          <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center justify-between gap-4 border-b border-aw-border/80 pb-5">
             <div>
-              <h1 className="text-[32px] font-medium tracking-[-0.03em] sm:text-[38px]">Settings</h1>
-              <p className="mt-1.5 text-[15px] text-aw-muted">
-                Non-sensitive preferences stored locally in this browser. API keys stay server-side in environment variables.
+              <h1 className="font-aw-serif text-[clamp(36px,3.8vw,48px)] font-normal leading-[1.05] tracking-[-0.02em]">Settings</h1>
+              <p className="mt-1 text-[14.5px] text-aw-muted">
+                Preferences stored locally in this browser. API keys stay server-side.
               </p>
             </div>
             {savedMsg && (
-              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md border bg-aw-surface px-3 py-1.5 text-[14px] text-aw-accent">
-                <Check size={16} />
+              <span className="inline-flex shrink-0 items-center gap-1.5 text-[13.5px] text-aw-accent">
+                <Check size={15} />
                 {savedMsg}
               </span>
             )}

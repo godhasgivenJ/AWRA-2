@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Check, ChevronDown, FileText, Globe, Loader2, RefreshCw, Search } from "lucide-react";
+import { Check, ChevronDown, Loader2 } from "lucide-react";
 import { loadResearchDraft, saveResearchDraft } from "@/lib/awra/draft";
 import { buildPlan, hostOf } from "@/lib/awra/modes";
 import { buildMockReport, MOCK_REPORT } from "@/lib/awra/mock-report";
@@ -10,7 +10,7 @@ import { TIMELINE } from "@/lib/awra/mock";
 import type { Counters, ModeId, Plan, ProgressEvent, Report, RequestInput, Stage, UrlRelationshipId } from "@/lib/awra/schema";
 import { accessTokenHeaders } from "@/lib/awra/settings";
 import { getSavedReport, type SavedReport } from "@/lib/awra/storage";
-import { AppHeader, AppLeftSidebar } from "./app-shell";
+import { AppHeader } from "./app-shell";
 import { useAwraShell } from "./awra-root";
 import { PlanEditor } from "./plan-editor";
 import { ReportWorkspace } from "./report-workspace";
@@ -145,7 +145,12 @@ export function Workspace() {
       if (draft && draft.url.trim() === base.url.trim() && draft.mode === base.mode) {
         if (draft.targetSubject) built.targetSubject = draft.targetSubject;
         if (draft.editedObjective) built.objective = draft.editedObjective;
-        if (draft.editedTopics?.length) built.topics = draft.editedTopics;
+        if (draft.editedObjectives?.length) {
+          built.objectives = draft.editedObjectives;
+          built.topics = draft.editedObjectives.filter((o) => !o.removed).map((o) => o.text);
+        } else if (draft.editedTopics?.length) {
+          built.topics = draft.editedTopics;
+        }
         if (draft.editedSections?.length) built.sections = draft.editedSections;
         if (draft.editedSearchQueries?.length) built.searchQueries = draft.editedSearchQueries.slice(0, built.budget.searches);
         if (draft.answers && Object.keys(draft.answers).length) {
@@ -260,8 +265,10 @@ export function Workspace() {
             objective: plan.objective,
             targetSubject: plan.targetSubject,
             topics: plan.topics,
+            objectives: plan.objectives,
             searchQueries: plan.searchQueries,
             sections: plan.sections,
+            scopeAction: "merge",
           },
         }),
       });
@@ -357,30 +364,24 @@ export function Workspace() {
   return (
     <div className="flex min-h-screen flex-col">
       <AppHeader />
-      <AppLeftSidebar />
 
-      <main className="mx-auto w-full max-w-[980px] flex-1 px-4 py-10 sm:px-6">
+      <main className="mx-auto w-full max-w-[960px] flex-1 px-6 py-10 sm:px-10">
         {phase === "loading" ? (
-          <div className="rounded-xl border bg-aw-surface/90 p-8 backdrop-blur-md">
-            <p className="flex items-center gap-3 text-[16px] text-aw-muted">
-              <Loader2 size={20} className="animate-spin text-aw-accent" />
-              <span>Restoring saved report from local storage…</span>
+          <div className="rounded-lg border border-aw-border/80 bg-aw-surface/90 p-7 backdrop-blur-md">
+            <p className="flex items-center gap-3 text-[15px] text-aw-muted">
+              <Loader2 size={18} className="animate-spin text-aw-accent" />
+              <span>Restoring saved report…</span>
             </p>
           </div>
         ) : (
           <article>
             <Reveal>
-              <p className="font-aw-mono text-[14px] text-aw-muted">
+              <p className="font-aw-mono text-[13px] text-aw-muted">
                 {[url, ...(base.extraUrls ?? [])].filter(Boolean).join("  ·  ")}
               </p>
-              <h1 className="mt-2 text-[32px] font-medium leading-tight tracking-[-0.03em] sm:text-[42px]">
+              <h1 className="mt-2 font-aw-serif text-[clamp(34px,3.6vw,46px)] font-normal leading-[1.06] tracking-[-0.02em]">
                 {mock && question ? question : `Research Plan: ${plan.targetSubject || host || "New Research"}`}
               </h1>
-              {mock && (
-                <p className="mt-2 inline-block rounded-md border border-aw-accent/45 bg-aw-surface/80 px-2.5 py-1 font-aw-mono text-[13px] text-aw-accent">
-                  Development mock mode · sample data · zero external requests
-                </p>
-              )}
             </Reveal>
 
             {phase === "plan" && (
@@ -393,11 +394,11 @@ export function Workspace() {
               const friendly = humanizeResearchError(liveErr?.code ?? "", liveErr?.message ?? "");
               return (
                 <Reveal>
-                  <div role="alert" className="mt-8 space-y-4 rounded-xl border border-aw-accent/55 bg-aw-surface/92 p-6 backdrop-blur-md">
+                  <div role="alert" className="mt-8 space-y-4 rounded-lg border border-aw-accent/45 bg-aw-surface/92 p-6 backdrop-blur-md">
                     <div>
-                      <p className="text-[18px] font-medium text-aw-fg">{friendly.headline}</p>
+                      <p className="text-[17px] font-medium text-aw-fg">{friendly.headline}</p>
                       <p className="mt-1 text-[14px] text-aw-muted">
-                        Your research draft and edited plan have been preserved. Choose how you would like to recover below.
+                        Your research draft and edited plan have been preserved.
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2.5 text-[14px] text-aw-fg">
@@ -406,18 +407,16 @@ export function Workspace() {
                           <button
                             type="button"
                             onClick={() => void startLive(lastAnswers)}
-                            className="inline-flex h-10 items-center gap-2 rounded-md bg-aw-accent px-4 font-medium text-white transition-colors hover:bg-aw-accent-hover"
+                            className="inline-flex h-9 items-center rounded-md bg-aw-accent px-4 font-medium text-white transition-colors hover:bg-aw-accent-hover"
                           >
-                            <RefreshCw size={15} />
-                            <span>Retry collection</span>
+                            Retry collection
                           </button>
                           <button
                             type="button"
                             onClick={() => void startLive(lastAnswers, { forceExternal: true })}
-                            className="inline-flex h-10 items-center gap-2 rounded-md border bg-aw-bg px-4 font-medium hover:bg-aw-elevated"
+                            className="inline-flex h-9 items-center rounded-md border bg-aw-bg/80 px-4 font-medium hover:bg-aw-elevated"
                           >
-                            <Search size={15} className="text-aw-accent" />
-                            <span>Search alternative sources</span>
+                            Search alternative sources
                           </button>
                         </>
                       )}
@@ -425,7 +424,7 @@ export function Workspace() {
                         <button
                           type="button"
                           onClick={() => setPhase("plan")}
-                          className="h-10 rounded-md border bg-aw-bg px-4 hover:bg-aw-elevated"
+                          className="h-9 rounded-md border bg-aw-bg/80 px-4 hover:bg-aw-elevated"
                         >
                           Return to research plan
                         </button>
@@ -438,7 +437,7 @@ export function Workspace() {
                       </Link>
                     </div>
                     {(friendly.detail || technicalLogs.length > 0) && (
-                      <details className="rounded-lg border bg-aw-bg/50 px-4 py-2.5 text-[12px] text-aw-muted">
+                      <details className="rounded-md border border-aw-border/75 bg-aw-bg/45 px-4 py-2.5 text-[12px] text-aw-muted">
                         <summary className="cursor-pointer font-medium text-aw-fg">Technical Details</summary>
                         <div className="mt-2 space-y-1 font-aw-mono">
                           {liveErr?.code && <p>Error category: {liveErr.code}</p>}
@@ -457,18 +456,14 @@ export function Workspace() {
             {phase === "running" && (
               <Reveal>
                 <div
-                  className="mt-8 space-y-6 rounded-xl border bg-aw-surface/90 p-6 shadow-xl shadow-black/15 backdrop-blur-md sm:p-7"
+                  className="mt-8 space-y-6 rounded-lg border border-aw-border/80 bg-aw-surface/90 p-6 backdrop-blur-md sm:p-7"
                   aria-live="polite"
                 >
-                  {/* Primary Friendly Stage Indicator */}
+                  {/* Primary Stage Indicator */}
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div className="flex items-center gap-3">
-                      <span className="relative flex h-3.5 w-3.5 items-center justify-center">
-                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-aw-accent opacity-45" />
-                        <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-aw-accent" />
-                      </span>
-                      <Loader2 size={20} className="animate-spin text-aw-accent" />
-                      <h2 className="text-[20px] font-medium text-aw-fg">
+                      <Loader2 size={18} className="animate-spin text-aw-accent" />
+                      <h2 className="text-[19px] font-medium text-aw-fg">
                         {mock
                           ? PROGRESS_PHASES[activePhaseIdx].label
                           : friendlyStageLabel(currentStage, lastStageEvent?.type === "stage" ? lastStageEvent.label : undefined)}
@@ -485,31 +480,25 @@ export function Workspace() {
                           ctl.current?.abort();
                         }
                       }}
-                      className="h-10 rounded-md border bg-aw-bg/85 px-4 text-[14px] font-medium text-aw-fg transition-colors hover:bg-aw-elevated"
+                      className="h-9 rounded-md border bg-aw-bg/80 px-3.5 text-[13.5px] font-medium text-aw-fg transition-colors hover:bg-aw-elevated"
                     >
                       Cancel research
                     </button>
                   </div>
 
                   {/* Clean Headline Progress Metrics */}
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div className="flex items-center gap-3 rounded-lg border bg-aw-bg/55 px-4 py-3">
-                      <Globe size={19} className="shrink-0 text-aw-accent" />
-                      <div>
-                        <p className="text-[12px] uppercase tracking-wider text-aw-muted">Website pages analysed</p>
-                        <p className="font-aw-mono text-[18px] font-medium text-aw-fg">
-                          {mock ? Math.min(step, 3) : counters?.pagesRetrieved ?? 0}
-                        </p>
-                      </div>
+                  <div className="grid gap-4 border-y border-aw-border/70 py-4 sm:grid-cols-2">
+                    <div>
+                      <p className="text-[12px] text-aw-muted">Website pages analysed</p>
+                      <p className="mt-0.5 font-aw-mono text-[20px] font-medium text-aw-fg">
+                        {mock ? Math.min(step, 3) : counters?.pagesRetrieved ?? 0}
+                      </p>
                     </div>
-                    <div className="flex items-center gap-3 rounded-lg border bg-aw-bg/55 px-4 py-3">
-                      <FileText size={19} className="shrink-0 text-aw-accent" />
-                      <div>
-                        <p className="text-[12px] uppercase tracking-wider text-aw-muted">Sources collected</p>
-                        <p className="font-aw-mono text-[18px] font-medium text-aw-fg">
-                          {mock ? Math.min(step + 1, 4) : counters?.sources ?? 0}
-                        </p>
-                      </div>
+                    <div>
+                      <p className="text-[12px] text-aw-muted">Sources collected</p>
+                      <p className="mt-0.5 font-aw-mono text-[20px] font-medium text-aw-fg">
+                        {mock ? Math.min(step + 1, 4) : counters?.sources ?? 0}
+                      </p>
                     </div>
                   </div>
 
@@ -521,18 +510,14 @@ export function Workspace() {
                       return (
                         <li
                           key={item.label}
-                          className={`flex items-center gap-3 rounded-lg border px-3.5 py-2.5 text-[15px] transition-colors ${
-                            active
-                              ? "border-aw-accent/55 bg-aw-bg text-aw-fg"
-                              : done
-                                ? "bg-aw-elevated/55 text-aw-fg/90"
-                                : "bg-aw-bg/30 text-aw-muted opacity-65"
+                          className={`flex items-center gap-3 py-1.5 text-[14.5px] transition-colors ${
+                            active ? "font-medium text-aw-fg" : done ? "text-aw-fg/80" : "text-aw-muted/70"
                           }`}
                         >
                           <span
                             className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] ${
                               done
-                                ? "bg-aw-accent/20 text-aw-accent"
+                                ? "bg-aw-accent/15 text-aw-accent"
                                 : active
                                   ? "border border-aw-accent text-aw-accent"
                                   : "border border-aw-border text-aw-muted"
@@ -540,29 +525,29 @@ export function Workspace() {
                           >
                             {done ? <Check size={12} /> : idx + 1}
                           </span>
-                          <span className="font-medium">{item.label}</span>
+                          <span>{item.label}</span>
                         </li>
                       );
                     })}
                   </ol>
 
-                  {/* Category B: Calm Recoverable Provider Status Notice (Never Raw Technical Source Errors) */}
+                  {/* Category B: Calm Recoverable Provider Status Notice */}
                   {!mock && recoverableNotices.length > 0 && (
-                    <div className="rounded-lg border bg-aw-bg/55 px-4 py-2.5 text-[14px] text-aw-muted">
+                    <div className="border-t border-aw-border/70 pt-3 text-[13.5px] text-aw-muted">
                       {recoverableNotices.slice(-2).map((msg, i) => (
                         <p key={i}>{msg}</p>
                       ))}
                     </div>
                   )}
 
-                  {/* Optional Collapsed Research Details (API Usage & Internal Non-Critical Logs) */}
+                  {/* Optional Collapsed Research Details */}
                   {!mock && (counters || technicalLogs.length > 0) && (
-                    <details className="rounded-lg border bg-aw-bg/45 px-4 py-2.5 text-[13px] text-aw-muted">
+                    <details className="rounded-md border border-aw-border/75 bg-aw-bg/40 px-4 py-2.5 text-[13px] text-aw-muted">
                       <summary className="flex cursor-pointer list-none items-center justify-between font-medium text-aw-fg">
                         <span>Research Details</span>
-                        <ChevronDown size={16} className="text-aw-muted" />
+                        <ChevronDown size={15} className="text-aw-muted" />
                       </summary>
-                      <div className="mt-3 space-y-2 border-t pt-3">
+                      <div className="mt-3 space-y-2 border-t border-aw-border/70 pt-3">
                         {counters && (
                           <p className="font-aw-mono text-[12px]">
                             Pages: {counters.pagesRetrieved} analysed / {counters.pagesAttempted} attempted ({counters.pagesDiscovered} discovered) · Searches: {counters.used.search}/{counters.limits.search} · AI attempts: {counters.used.ai}/{counters.limits.ai}

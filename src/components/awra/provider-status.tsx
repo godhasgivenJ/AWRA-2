@@ -16,6 +16,7 @@ type P = {
   lastAttemptAt?: string;
   lastSuccessAt?: string;
   lastFailureAt?: string;
+  lastOutcome?: string;
   latencyMs?: number;
   lastFailureLatencyMs?: number;
   errorCategory?: string;
@@ -33,10 +34,20 @@ type Payload = {
   providers: P[];
 };
 
-function badgeTone(status: string): string {
-  if (status === "Available") return "border-emerald-500/40 bg-emerald-500/10 text-emerald-500";
-  if (status === "Configured" || status === "Not yet tested") return "border-aw-border bg-aw-surface text-aw-fg";
-  if (status === "Cooling down") return "border-amber-500/40 bg-amber-500/10 text-aw-fg";
+function badgeTone(status: string, availability?: string): string {
+  if (availability === "operational" || status.startsWith("Operational") || status === "Available") {
+    return "border-emerald-500/40 bg-emerald-500/10 text-emerald-500";
+  }
+  if (availability === "processing") return "border-sky-500/40 bg-sky-500/10 text-sky-400";
+  if (availability === "configured" || status === "Configured" || status.startsWith("Configured")) {
+    return "border-aw-border bg-aw-surface text-aw-fg";
+  }
+  if (availability === "rate_limited" || availability === "cooling_down" || availability === "invalid_response") {
+    return "border-amber-500/40 bg-amber-500/10 text-aw-fg";
+  }
+  if (availability === "config_error" || availability === "unavailable") {
+    return "border-red-500/40 bg-red-500/10 text-red-400";
+  }
   return "border-aw-border/70 bg-aw-bg/60 text-aw-muted";
 }
 
@@ -117,21 +128,35 @@ export function ProviderStatus() {
         {data.providers.map((p) => {
           const status =
             p.statusLabel ||
-            (p.configured ? (p.liveTested ? "Available" : "Not yet tested") : "Not configured");
+            (p.configured ? (p.liveTested ? "Operational" : "Configured, not yet attempted") : "Not configured");
+          const metaParts: string[] = [];
+          if (p.model) metaParts.push(p.model);
+          if (p.eligible !== false && typeof p.cooldownSeconds === "number" && p.cooldownSeconds > 0) {
+            metaParts.push(`${p.cooldownSeconds}s cooldown`);
+          }
+          if (p.eligible !== false && typeof p.latencyMs === "number") {
+            metaParts.push(`ok ${p.latencyMs}ms`);
+          } else if (p.eligible !== false && p.lastFailureAt && typeof p.lastFailureLatencyMs === "number") {
+            metaParts.push(`failed ${p.lastFailureLatencyMs}ms`);
+          }
           return (
             <li key={p.id} className="rounded-md border bg-aw-bg/50 px-3 py-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[14px] font-medium text-aw-fg">
                   {p.label} <span className="font-normal text-[12px] text-aw-muted">· {p.role}</span>
                 </span>
-                <span className={`shrink-0 rounded border px-2 py-0.5 font-aw-mono text-[11px] ${badgeTone(status)}`}>
+                <span className={`shrink-0 rounded border px-2 py-0.5 font-aw-mono text-[11px] ${badgeTone(status, p.availability)}`}>
                   {status}
                 </span>
               </div>
-              {p.model && (
+              {metaParts.length > 0 && (
                 <p className="mt-1 truncate font-aw-mono text-[12px] text-aw-muted">
-                  {p.model}
-                  {p.eligible !== false && p.liveTested && typeof p.latencyMs === "number" ? ` · ${p.latencyMs}ms` : ""}
+                  {metaParts.join(" · ")}
+                </p>
+              )}
+              {p.lastOutcome && p.availability !== "operational" && p.availability !== "configured" && (
+                <p className="mt-0.5 truncate text-[11.5px] text-aw-muted/90" title={p.lastOutcome}>
+                  {p.lastOutcome}
                 </p>
               )}
             </li>

@@ -1,10 +1,20 @@
 import * as cheerio from "cheerio";
+import type { TargetEntity } from "../schema.ts";
 import { Budget } from "./budget.ts";
 import { caches } from "./cache.ts";
 import { env } from "./env.ts";
 import { AwraError, isAwraError } from "./errors.ts";
 import { assertPublicUrl, parsePublicUrl, safeFetch } from "./security.ts";
-import { classifySource, hashText, normalizeUrl, sourceId, collectEvidence, type ExtractionMethod, type ResearchSource } from "./source.ts";
+import {
+  classifySourceOwnership,
+  collectEvidence,
+  detectInvalidContent,
+  hashText,
+  normalizeUrl,
+  sourceId,
+  type ExtractionMethod,
+  type ResearchSource,
+} from "./source.ts";
 
 type Fetch = typeof fetch;
 export type Link = { url: string; text: string };
@@ -16,6 +26,8 @@ export type ExtractedPage = {
   pricing: PriceHint[]; techHints: string[]; entityOrg?: string; entityName?: string; profileName?: string; profileBio?: string;
   publishedDate?: string; modifiedDate?: string;
   method: ExtractionMethod; fetchedAt: string; truncated: boolean;
+  cachedReuse?: boolean;
+  invalidReason?: string;
 };
 
 const MAX_TEXT = 40_000;
@@ -212,7 +224,10 @@ export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchI
   const url = parsePublicUrl(rawUrl).toString();
   const key = normalizeUrl(url);
   const hit = caches.extraction.get(key) as ExtractedPage | undefined;
-  if (hit) return hit;
+  if (hit) {
+    budget.recordCachedPage();
+    return { ...hit, cachedReuse: true };
+  }
   budget.consume("page");
 
   let local: ExtractedPage | undefined; let blocked = false; let failure: AwraError | undefined;
@@ -285,15 +300,55 @@ export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchI
   if (!local) throw failure ?? new AwraError("EXTRACTION_FAILED", "Could not extract page content");
   return cacheSet(key, local, budget);
 }
-function cacheSet(key: string, p: ExtractedPage, budget: Budget) { budget.pagesRetrieved++; caches.extraction.set(key, p); return p; }
+function cacheSet(key: string, p: ExtractedPage, budget: Budget) {
+  const validity = detectInvalidContent({ title: p.title, text: p.text, url: p.url });
+  const enriched: ExtractedPage = validity.invalid ? { ...p, invalidReason: validity.reason } : p;
+  if (!validity.invalid) budget.pagesRetrieved++;
+  caches.extraction.set(key, enriched);
+  return enriched;
+}
 
-export function pageToSource(p: ExtractedPage, officialDomain?: string, origin: ResearchSource["origin"] = "site_discovery", terms: string[] = []): ResearchSource {
+export function pageToSource(
+  p: ExtractedPage,
+  targetEntitiesOrDomain?: TargetEntity[] | string,
+  origin: ResearchSource["origin"] = "site_discovery",
+  terms: string[] = [],
+): ResearchSource {
   const thin = p.text.length < 300;
+  const entities = Array.isArray(targetEntitiesOrDomain) ? targetEntitiesOrDomain : [];
+  const fallbackDom = typeof targetEntitiesOrDomain === "string" ? targetEntitiesOrDomain : undefined;
+  const cls = classifySourceOwnership(p.canonicalUrl || p.url, entities, {
+    authorHint: p.profileName ?? p.entityOrg,
+    officialDomainFallback: fallbackDom,
+    title: p.title,
+    snippet: p.description ?? p.text.slice(0, 400),
+  });
   const s: ResearchSource = {
-    id: sourceId(p.canonicalUrl), title: p.title, url: p.url, canonicalUrl: p.canonicalUrl, domain: new URL(p.url).hostname.replace(/^www\./, ""),
-    type: classifySource(p.canonicalUrl, officialDomain), origin, publishedDate: p.publishedDate ?? p.modifiedDate, accessDate: p.fetchedAt,
-    text: p.text, excerpts: [], extractionMethod: p.method, extractionStatus: thin ? "partial" : "ok",
-    completeness: thin || p.truncated ? "partial_page" : "full_page", contentHash: hashText(p.text),
+    id: sourceId(p.canonicalUrl || p.url),
+    title: p.title,
+    url: p.url,
+    canonicalUrl: p.canonicalUrl || normalizeUrl(p.url),
+    domain: new URL(p.url).hostname.replace(/^www\./, ""),
+    hostingDomain: cls.hostingDomain || new URL(p.url).hostname.replace(/^www\./, ""),
+    publisher: cls.publisher,
+    contentAuthor: cls.contentAuthor,
+    ownership: cls.ownership,
+    documentPurpose: cls.documentPurpose,
+    authorityTier: cls.authorityTier,
+    authorityNotes: cls.authorityNotes,
+    metaDescription: p.description,
+    provenance: cls.provenance,
+    type: cls.type,
+    origin,
+    publishedDate: p.publishedDate ?? p.modifiedDate,
+    accessDate: p.fetchedAt,
+    text: p.text,
+    excerpts: [],
+    extractionMethod: p.method,
+    extractionStatus: thin ? "partial" : "ok",
+    completeness: thin || p.truncated ? "partial_page" : "full_page",
+    contentHash: hashText(p.text),
+    cachedReuse: p.cachedReuse,
   };
   s.excerpts = collectEvidence(s, terms);
   return s;
@@ -309,7 +364,11 @@ export function discoverDocuments(p: ExtractedPage, max = 5): PublicDocument[] {
     .sort((a, b) => b.relevance - a.relevance).slice(0, max);
 }
 
-export async function extractPdf(doc: PublicDocument, budget: Budget, officialDomain?: string): Promise<ResearchSource> {
+export async function extractPdf(
+  doc: PublicDocument,
+  budget: Budget,
+  targetEntitiesOrDomain?: TargetEntity[] | string,
+): Promise<ResearchSource> {
   budget.consume("pdf"); budget.consume("page");
   try {
     const r = await safeFetch(doc.url, { signal: budget.signal, maxBytes: 8_000_000, timeoutMs: 20_000, accept: ["application/pdf"] });
@@ -320,10 +379,32 @@ export async function extractPdf(doc: PublicDocument, budget: Budget, officialDo
     const t = clean(String(text)).slice(0, MAX_TEXT);
     if (t.length < 100) { doc.accessStatus = "unsupported"; throw new AwraError("UNSUPPORTED_CONTENT", "PDF has no extractable text (OCR not supported)"); }
     doc.accessStatus = "accessible"; budget.pagesRetrieved++;
-    const s: ResearchSource = { id: sourceId(r.finalUrl), title: doc.title, url: r.finalUrl, canonicalUrl: normalizeUrl(r.finalUrl), domain: new URL(r.finalUrl).hostname.replace(/^www\./, ""),
-      type: "public_pdf", origin: "pdf_link", accessDate: new Date().toISOString(), text: t, excerpts: [], extractionMethod: "pdf_text",
-      extractionStatus: "ok", completeness: String(text).length > MAX_TEXT ? "partial_page" : "full_page", contentHash: hashText(t) };
-    void officialDomain; s.excerpts = collectEvidence(s);
+    const entities = Array.isArray(targetEntitiesOrDomain) ? targetEntitiesOrDomain : [];
+    const fallbackDom = typeof targetEntitiesOrDomain === "string" ? targetEntitiesOrDomain : undefined;
+    const cls = classifySourceOwnership(r.finalUrl, entities, { isPdf: true, officialDomainFallback: fallbackDom });
+    const dom = new URL(r.finalUrl).hostname.replace(/^www\./, "");
+    const s: ResearchSource = {
+      id: sourceId(r.finalUrl),
+      title: doc.title,
+      url: r.finalUrl,
+      canonicalUrl: normalizeUrl(r.finalUrl),
+      domain: dom,
+      hostingDomain: cls.hostingDomain || dom,
+      publisher: cls.publisher,
+      contentAuthor: cls.contentAuthor,
+      ownership: cls.ownership,
+      provenance: `${cls.provenance}:pdf`,
+      type: "public_pdf",
+      origin: "pdf_link",
+      accessDate: new Date().toISOString(),
+      text: t,
+      excerpts: [],
+      extractionMethod: "pdf_text",
+      extractionStatus: "ok",
+      completeness: String(text).length > MAX_TEXT ? "partial_page" : "full_page",
+      contentHash: hashText(t),
+    };
+    s.excerpts = collectEvidence(s);
     return s;
   } catch (e) {
     if (isAwraError(e)) { if (doc.accessStatus === "unchecked") doc.accessStatus = e.code === "UNSUPPORTED_CONTENT" ? "unsupported" : "inaccessible"; throw e; }

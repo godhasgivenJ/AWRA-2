@@ -3,9 +3,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  AlertCircle, BookmarkCheck, Check, CheckCircle2, Copy, Download, Eye, EyeOff, FileClock,
-  FolderCheck, History, Info, Link2, ListTree, Loader2, Palette, PanelLeft, PanelRight, Pencil, Plus,
-  Quote, Redo2, RotateCw, Save, Settings2, Undo2,
+  AlertCircle, Check, CheckCircle2, Copy, Download, Eye, EyeOff, FileClock,
+  FolderCheck, Info, ListTree, Loader2, Palette, PanelRight, Pencil, Plus,
+  Quote, Redo2, RotateCw, Save, Undo2,
 } from "lucide-react";
 import {
   addSection, commit as commitHist, defaultStyle, isEvidenceOnlyReport, newHist, recite,
@@ -16,7 +16,6 @@ import { BUDGETS, hostOf } from "@/lib/awra/modes";
 import type { ProgressEvent, Report } from "@/lib/awra/schema";
 import { accessTokenHeaders, loadSettings, saveSettings } from "@/lib/awra/settings";
 import { saveReportLocal, type SavedReport } from "@/lib/awra/storage";
-import { AppLeftSidebar } from "./app-shell";
 import { useAwraShell } from "./awra-root";
 import { ExportDialog } from "./export-dialog";
 import { ReportDocument, type AiUi, type RetryAnalysisUi } from "./report-document";
@@ -41,7 +40,7 @@ export function ReportWorkspace({
   autoRetryOnOpen?: boolean;
 }) {
   const router = useRouter();
-  const { setSidebarOpen, setActivity } = useAwraShell();
+  const { setActivity } = useAwraShell();
 
   const [hist, setHist] = useState(() =>
     saved
@@ -431,36 +430,25 @@ export function ReportWorkspace({
   })();
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden text-[15px]">
-      <AppLeftSidebar />
-
+    <div className="flex h-screen flex-col overflow-hidden text-[14.5px]">
       {/* Top Navigation + Workspace Action Header */}
-      <header className="relative z-30 shrink-0 border-b bg-aw-surface/92 px-3 py-2 backdrop-blur-md">
+      <header className="relative z-30 shrink-0 border-b border-aw-border/80 bg-aw-surface/94 px-4 py-2.5 backdrop-blur-md">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          {/* Left: Main left-sidebar toggle + Wordmark + actual researched domain/entity summary + live save status */}
-          <div className="relative flex min-w-0 items-center gap-2">
-            <button
-              type="button"
-              className={iconBtn}
-              onClick={() => setSidebarOpen((v) => !v)}
-              aria-label="Toggle navigation sidebar"
-              title="Toggle navigation sidebar"
-            >
-              <PanelLeft size={19} />
-            </button>
+          {/* Left: Compact AWRA wordmark + actual researched domain/entity summary + subtle save status */}
+          <div className="relative flex min-w-0 items-center gap-3">
             <Wordmark compact />
+            <span className="hidden h-4 w-px bg-aw-border md:block" aria-hidden="true" />
             <button
               type="button"
               onClick={() => setMenu((m) => (m === "urls" ? null : "urls"))}
               aria-expanded={menu === "urls"}
               title={researchedUrls.join("\n") || primaryDisplayHost}
-              className="hidden min-w-0 items-center gap-1.5 truncate rounded-md px-2 py-1 font-aw-mono text-[13px] text-aw-muted transition-colors hover:bg-aw-elevated hover:text-aw-fg md:flex"
+              className="hidden min-w-0 items-center truncate rounded-md px-1.5 py-1 font-aw-mono text-[13px] text-aw-muted transition-colors hover:bg-aw-elevated/70 hover:text-aw-fg md:flex"
             >
-              <Link2 size={14} className="shrink-0" />
               <span className="max-w-52 truncate">{primaryDisplayHost}</span>
             </button>
             {menu === "urls" && researchedUrls.length > 0 && (
-              <div className="absolute left-10 top-11 z-40 w-80 max-w-[calc(100vw-3rem)] rounded-lg border bg-aw-elevated p-3 shadow-xl shadow-black/30">
+              <div className="absolute left-0 top-10 z-40 w-80 max-w-[calc(100vw-3rem)] rounded-lg border bg-aw-elevated p-3 shadow-lg shadow-black/25">
                 <p className="text-[11px] font-medium uppercase tracking-wider text-aw-muted">
                   Researched URLs ({researchedUrls.length})
                   {d.report.urlRelationship ? ` · ${d.report.urlRelationship.replace("_", " + ")}` : ""}
@@ -485,7 +473,7 @@ export function ReportWorkspace({
             {mock && (
               <span
                 title="Mock sample · zero external API calls"
-                className="hidden shrink-0 whitespace-nowrap rounded border border-aw-accent/50 px-2 py-0.5 text-[11px] text-aw-accent sm:inline"
+                className="hidden shrink-0 whitespace-nowrap font-aw-mono text-[11px] text-aw-accent sm:inline"
               >
                 Sample Preview
               </span>
@@ -493,49 +481,43 @@ export function ReportWorkspace({
             <span
               role="status"
               aria-live="polite"
-              title={saveErr || (saveState === "saved" ? "Stored locally in browser IndexedDB" : "Saving to IndexedDB…")}
-              className={`hidden items-center gap-1.5 rounded-md border px-2.5 py-1 font-aw-mono text-[12px] 2xl:inline-flex ${
-                saveState === "error"
-                  ? "border-red-500/60 bg-red-500/10 text-red-400"
-                  : "bg-aw-bg/65 text-aw-muted"
+              title={saveErr || (saveState === "saved" ? "Stored locally in browser IndexedDB" : "Saving…")}
+              className={`hidden items-center gap-1.5 font-aw-mono text-[12px] 2xl:inline-flex ${
+                saveState === "error" ? "text-red-400" : "text-aw-muted"
               }`}
             >
               {saveState === "saving" ? (
                 <>
-                  <Loader2 size={13} className="animate-spin text-aw-accent" />
+                  <Loader2 size={12} className="animate-spin text-aw-accent" />
                   <span>Saving…</span>
                 </>
               ) : saveState === "saved" ? (
                 <>
-                  <CheckCircle2 size={13} className="text-emerald-500" />
+                  <CheckCircle2 size={12} className="text-emerald-500" />
                   <span>Saved{savedTime ? ` · ${savedTime}` : ""}</span>
                 </>
               ) : (
                 <>
-                  <AlertCircle size={13} className="text-red-400" />
+                  <AlertCircle size={12} className="text-red-400" />
                   <span>Save failed</span>
                 </>
               )}
             </span>
           </div>
 
-          {/* Center: Compact Navigation Pill */}
-          <nav aria-label="Main navigation" className="mx-auto hidden items-center gap-1 rounded-lg border bg-aw-bg/70 p-1 xl:flex">
-            <Link href="/awra" className="inline-flex h-8 items-center gap-1.5 rounded px-2.5 text-[14px] text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
-              <Plus size={16} />
-              <span>New Research</span>
+          {/* Center: Clean plain-text navigation */}
+          <nav aria-label="Main navigation" className="mx-auto hidden items-center gap-6 text-[13.5px] xl:flex">
+            <Link href="/awra" className="text-aw-muted transition-colors hover:text-aw-fg">
+              Research
             </Link>
-            <Link href="/awra/saved" className="inline-flex h-8 items-center gap-1.5 rounded px-2.5 text-[14px] text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
-              <BookmarkCheck size={16} />
-              <span>Saved Reports</span>
+            <Link href="/awra/saved" className="text-aw-muted transition-colors hover:text-aw-fg">
+              Saved Reports
             </Link>
-            <Link href="/awra/history" className="inline-flex h-8 items-center gap-1.5 rounded px-2.5 text-[14px] text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
-              <History size={16} />
-              <span>History</span>
+            <Link href="/awra/history" className="text-aw-muted transition-colors hover:text-aw-fg">
+              History
             </Link>
-            <Link href="/awra/settings" className="inline-flex h-8 items-center gap-1.5 rounded px-2.5 text-[14px] text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
-              <Settings2 size={16} />
-              <span>Settings</span>
+            <Link href="/awra/settings" className="text-aw-muted transition-colors hover:text-aw-fg">
+              Settings
             </Link>
           </nav>
 

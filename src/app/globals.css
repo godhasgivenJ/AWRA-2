@@ -11,45 +11,49 @@
   --color-aw-accent-hover: var(--aw-accent-hover);
   --color-aw-accent-subtle: var(--aw-accent-subtle);
   --font-aw: var(--font-aw-sans);
+  --font-aw-serif: var(--font-aw-serif-stack);
   --font-aw-mono: var(--font-aw-mono-stack);
 }
 
 :root {
-  --font-aw-sans: ui-sans-serif, -apple-system, "Inter", "Segoe UI", sans-serif;
-  --font-aw-mono-stack: ui-monospace, "SF Mono", Menlo, monospace;
+  --font-aw-sans: var(--font-dm-sans), ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-aw-serif-stack: var(--font-instrument-serif), Georgia, "Times New Roman", serif;
+  --font-aw-mono-stack: var(--font-jetbrains-mono), ui-monospace, "SF Mono", Menlo, monospace;
 }
 
 .awra, .awra[data-theme="dark"] {
   --aw-bg: #14120b;
-  --aw-surface: #1b1911;
-  --aw-elevated: #26231a;
-  --aw-border: #38352a;
-  --aw-fg: #efeee9;
-  --aw-muted: #9c998f;
+  --aw-surface: #1a1811;
+  --aw-elevated: #242119;
+  --aw-border: #322f25;
+  --aw-input-focus: #696559;
+  --aw-fg: #f0efe9;
+  --aw-muted: #9b988d;
   --aw-accent: #d96a32;
   --aw-accent-hover: #e27a45;
   --aw-accent-subtle: #a95129;
   --aw-ascii-bg: 20, 18, 11;
-  --aw-ascii-fg: 214, 209, 194;
-  --aw-ascii-mid: 152, 147, 136;
-  --aw-ascii-dense: 232, 227, 214;
+  --aw-ascii-fg: 226, 222, 209;
+  --aw-ascii-mid: 170, 166, 154;
+  --aw-ascii-dense: 242, 238, 226;
   --aw-ascii-accent: 217, 106, 50;
 }
 
 html[data-theme="light"] .awra, .awra[data-theme="light"] {
   --aw-bg: #f7f6f0;
-  --aw-surface: #efeee7;
-  --aw-elevated: #e5e3da;
-  --aw-border: #d5d3c8;
-  --aw-fg: #22211a;
-  --aw-muted: #66645b;
+  --aw-surface: #f0efe8;
+  --aw-elevated: #e6e4db;
+  --aw-border: #d8d5ca;
+  --aw-input-focus: #8f8c80;
+  --aw-fg: #1f1e18;
+  --aw-muted: #65635a;
   --aw-accent: #bc572a;
   --aw-accent-hover: #a94b23;
   --aw-accent-subtle: #96431f;
   --aw-ascii-bg: 247, 246, 240;
-  --aw-ascii-fg: 119, 118, 109;
-  --aw-ascii-mid: 168, 166, 156;
-  --aw-ascii-dense: 85, 84, 77;
+  --aw-ascii-fg: 100, 99, 90;
+  --aw-ascii-mid: 146, 144, 134;
+  --aw-ascii-dense: 64, 63, 57;
   --aw-ascii-accent: 188, 87, 42;
 }
 
@@ -63,6 +67,8 @@ html[data-theme="light"] .awra, .awra[data-theme="light"] {
   background: var(--aw-bg);
   color: var(--aw-fg);
   font-family: var(--font-aw-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   transition: background-color 260ms ease, color 260ms ease;
 }
 
@@ -75,31 +81,120 @@ html[data-theme="light"] .awra, .awra[data-theme="light"] {
   outline-offset: 2px;
 }
 
+/* Understated, Cursor-like neutral focus state for text inputs, URL fields, and textareas (no orange ring/glow or layout shift) */
+.awra input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="submit"]):not([type="button"]):focus,
+.awra input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="submit"]):not([type="button"]):focus-visible,
+.awra textarea:focus,
+.awra textarea:focus-visible {
+  outline: none;
+  box-shadow: none;
+  border-color: var(--aw-input-focus);
+  caret-color: var(--aw-fg);
+}
+
 .aw-mono {
   font-family: var(--font-aw-mono-stack);
 }
 
+html {
+  scroll-behavior: smooth;
+}
 html[data-theme="dark"] body { background: #14120b; }
 html[data-theme="light"] body { background: #f7f6f0; }
 body { margin: 0; }
 
-/* Restrained ASCII-inspired scroll-reveal entrance transitions */
+/* Site-wide Floo-inspired smooth blur-to-sharp editorial scroll-reveal transitions */
 .aw-reveal {
   opacity: 0;
-  transform: translateY(14px);
-  transition: opacity 460ms cubic-bezier(0.22, 1, 0.36, 1), transform 480ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: opacity, transform;
+  transform: translate3d(0, 20px, 0) scale(0.986);
+  filter: blur(5px);
+  transition:
+    opacity 640ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 720ms cubic-bezier(0.16, 1, 0.3, 1),
+    filter 640ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: opacity, transform, filter;
 }
 .aw-reveal.aw-visible {
   opacity: 1;
-  transform: none;
+  transform: translate3d(0, 0, 0) scale(1);
+  filter: blur(0);
   will-change: auto;
 }
+
+/* Clipping-mask line reveal for editorial display headings and oversized footer wordmark */
+.aw-mask-wrap {
+  display: block;
+  overflow: hidden;
+  padding-bottom: 0.08em;
+  margin-bottom: -0.08em;
+}
+.aw-mask-line {
+  display: block;
+  opacity: 0;
+  transform: translate3d(0, 108%, 0);
+  filter: blur(6px);
+  transition:
+    transform 680ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 540ms ease,
+    filter 600ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, opacity, filter;
+}
+.aw-mask-line.aw-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  filter: blur(0);
+  will-change: auto;
+}
+
+/* Immediate above-the-fold CSS entrance animations (never block input interactivity) */
+@keyframes awEnterDown {
+  from { opacity: 0; transform: translateY(-6px); filter: blur(4px); }
+  to { opacity: 1; transform: translateY(0); filter: blur(0); }
+}
+@keyframes awMaskRise {
+  from { opacity: 0; transform: translateY(106%); filter: blur(8px); }
+  to { opacity: 1; transform: translateY(0); filter: blur(0); }
+}
+@keyframes awEnterUp {
+  from { opacity: 0; transform: translateY(14px); filter: blur(6px); }
+  to { opacity: 1; transform: translateY(0); filter: blur(0); }
+}
+
+.aw-enter-nav {
+  animation: awEnterDown 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.aw-enter-mask {
+  animation: awMaskRise 640ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.aw-enter-up {
+  animation: awEnterUp 560ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Horizontally extending editorial hairline divider */
+.aw-divider-line {
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform 700ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.aw-divider-line.aw-visible {
+  transform: scaleX(1);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .aw-reveal {
+  html {
+    scroll-behavior: auto !important;
+  }
+  .aw-reveal,
+  .aw-mask-line,
+  .aw-divider-line,
+  .aw-enter-nav,
+  .aw-enter-mask,
+  .aw-enter-up {
     opacity: 1 !important;
     transform: none !important;
+    filter: none !important;
     transition: none !important;
+    animation: none !important;
     will-change: auto !important;
   }
 }
