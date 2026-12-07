@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Plus, RefreshCw, X } from "lucide-react";
 import { loadPlanForContext, loadResearchDraft, saveSessionPlanDraft } from "@/lib/awra/draft";
-import { buildObjectiveQuery, buildPlan, mapObjectiveToSections, questionsForObjective, questionsFor } from "@/lib/awra/modes";
+import { buildObjectiveQuery, buildPlan, detectAmbiguousObjectives, mapObjectiveToSections, questionsForObjective, questionsFor } from "@/lib/awra/modes";
 import type { ModeId, Plan, RequestInput, ResearchObjective } from "@/lib/awra/schema";
 import { Reveal } from "./reveal";
 
@@ -303,12 +303,53 @@ export function PlanEditor({
       }
     }
 
+    const primaryEnt = plan.targetEntities?.[0];
+    const nextClarifications = primaryEnt
+      ? detectAmbiguousObjectives(updatedObjectives, primaryEnt)
+      : [];
     setPlan({
       ...plan,
       topics: nextTopics,
       objectives: updatedObjectives,
       sections: nextSections.slice(0, 25),
       searchQueries: nextQueries.slice(0, plan.budget.searches),
+      objectiveClarifications: nextClarifications.length ? nextClarifications : undefined,
+    });
+  }
+
+  function applyObjectiveClarification(objectiveText: string, chosenInterpretation: string | null) {
+    const primaryEnt = plan.targetEntities?.[0];
+    const remaining = (plan.objectiveClarifications ?? []).filter((c) => c.objectiveText !== objectiveText);
+    if (!chosenInterpretation) {
+      // User explicitly confirmed keeping the topic as written
+      setPlan({
+        ...plan,
+        objectiveClarifications: remaining.length ? remaining : undefined,
+      });
+      return;
+    }
+    const nextTopics = plan.topics.map((t) =>
+      t.toLowerCase().includes(objectiveText.toLowerCase()) ? `Primary Focus: ${chosenInterpretation}` : t,
+    );
+    const nextObjectives = (plan.objectives ?? []).map((o) =>
+      o.text.toLowerCase().includes(objectiveText.toLowerCase())
+        ? {
+            ...o,
+            text: `Primary Focus: ${chosenInterpretation}`,
+            questions: questionsForObjective(chosenInterpretation, primaryEnt?.name ?? plan.targetSubject ?? "the target"),
+            sectionMapping: mapObjectiveToSections(chosenInterpretation, plan.sections),
+          }
+        : o,
+    );
+    const nextSections = plan.sections.map((s) =>
+      s.toLowerCase() === objectiveText.toLowerCase() ? chosenInterpretation.slice(0, 64) : s,
+    );
+    setPlan({
+      ...plan,
+      topics: nextTopics,
+      objectives: nextObjectives,
+      sections: nextSections,
+      objectiveClarifications: remaining.length ? remaining : undefined,
     });
   }
 
@@ -321,6 +362,46 @@ export function PlanEditor({
             : `Per-report budget: ${b.pages} pages · ${b.searches} searches · ${b.aiAttempts} AI attempts${plan.options.pdf ? ` · up to ${b.pdfs} PDFs` : ""}`}
         </p>
       </Reveal>
+
+      {plan.entityProfileSummary && (
+        <Reveal>
+          <p className="font-aw-mono text-[12px] text-aw-muted">
+            Detected entity type: <span className="text-aw-fg">{plan.entityProfileSummary}</span>
+          </p>
+        </Reveal>
+      )}
+
+      {plan.objectiveClarifications && plan.objectiveClarifications.length > 0 && (
+        <Reveal>
+          <div className="space-y-3 rounded-lg border border-amber-500/45 bg-aw-surface/92 p-4 text-[14px] backdrop-blur-md">
+            {plan.objectiveClarifications.map((clar) => (
+              <div key={clar.objectiveText} className="space-y-2">
+                <p className="font-medium text-aw-fg">Clarify custom objective: “{clar.objectiveText}”</p>
+                <p className="text-[13px] text-aw-muted">{clar.reason}</p>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {clar.suggestedInterpretations.map((opt) => (
+                    <button
+                      key={opt}
+                      type="button"
+                      onClick={() => applyObjectiveClarification(clar.objectiveText, opt)}
+                      className="rounded-md border bg-aw-bg/80 px-3 py-1.5 text-left text-[13px] text-aw-fg transition-colors hover:border-aw-accent hover:bg-aw-elevated"
+                    >
+                      {opt}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => applyObjectiveClarification(clar.objectiveText, null)}
+                    className="rounded-md border border-dashed px-3 py-1.5 text-[13px] text-aw-muted transition-colors hover:text-aw-fg"
+                  >
+                    Keep as written
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Reveal>
+      )}
 
       {plan.suggestedMode && onSwitchMode && (
         <Reveal>

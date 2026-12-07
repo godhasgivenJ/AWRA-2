@@ -9,12 +9,18 @@ import {
 } from "lucide-react";
 import {
   addSection, commit as commitHist, defaultStyle, isEvidenceOnlyReport, newHist, recite,
-  redo, replaceBlocks, retrieve, TEMPLATES, undo, type DocData, type DocStyle, type TemplateId,
+  redo, replaceBlocks, resolveReportAppearance, retrieve, styleWithAppearance, TEMPLATES, undo,
+  type DocData, type DocStyle, type ReportAppearanceFlags, type TemplateId,
 } from "@/lib/awra/doc";
 import { defaultExportOptions, exportMarkdown, type ExportOptions } from "@/lib/awra/export";
 import { BUDGETS, hostOf } from "@/lib/awra/modes";
 import type { ProgressEvent, Report } from "@/lib/awra/schema";
-import { accessTokenHeaders, loadSettings, saveSettings } from "@/lib/awra/settings";
+import {
+  accessTokenHeaders,
+  loadSettings,
+  REPORT_APPEARANCE_CONTROLS,
+  saveSettings,
+} from "@/lib/awra/settings";
 import { saveReportLocal, type SavedReport } from "@/lib/awra/storage";
 import { useAwraShell } from "./awra-root";
 import { ExportDialog } from "./export-dialog";
@@ -48,11 +54,15 @@ export function ReportWorkspace({
       : newHist(report),
   );
   const [style, setStyle] = useState<DocStyle>(() => {
-    if (saved?.style) return saved.style;
     const prefs = loadSettings();
+    if (saved?.style) {
+      // Preserve per-report overrides; for legacy saved reports without appearance fields, inherit user defaults (all OFF)
+      const resolved = resolveReportAppearance(saved.style, prefs.reportAppearance);
+      return styleWithAppearance(saved.style, resolved);
+    }
     const pref = prefs.defaultTemplate;
     return {
-      ...defaultStyle(report.citationStyle),
+      ...defaultStyle(report.citationStyle, prefs.reportAppearance),
       template: pref,
       font: TEMPLATES[pref].font,
       accent: TEMPLATES[pref].accent,
@@ -62,15 +72,28 @@ export function ReportWorkspace({
     };
   });
   const [exportOpts, setExportOpts] = useState<Partial<ExportOptions>>(() => {
-    if (saved?.exportOptions) return saved.exportOptions;
     const prefs = loadSettings();
+    if (saved?.exportOptions) {
+      const resolved = resolveReportAppearance(saved.style, prefs.reportAppearance);
+      return {
+        ...defaultExportOptions(saved.style),
+        ...saved.exportOptions,
+        includeMissingInformation: saved.exportOptions.includeMissingInformation ?? resolved.includeMissingInformation,
+        includeConflictingInformation: saved.exportOptions.includeConflictingInformation ?? resolved.includeConflictingInformation,
+        includeResearchLimitations: saved.exportOptions.includeResearchLimitations ?? resolved.includeResearchLimitations,
+        includeMethodology: saved.exportOptions.includeMethodology ?? resolved.includeMethodology,
+        includeAiDiagnostics: saved.exportOptions.includeAiDiagnostics ?? resolved.includeAiDiagnostics,
+      };
+    }
     return {
       ...defaultExportOptions(),
       ...prefs.exportPrefs,
+      ...prefs.reportAppearance,
       template: prefs.defaultTemplate,
       accent: TEMPLATES[prefs.defaultTemplate].accent,
     };
   });
+  const [defaultSavedNote, setDefaultSavedNote] = useState(false);
 
   const [editing, setEditing] = useState(false);
   const [right, setRight] = useState(true);
@@ -114,7 +137,17 @@ export function ReportWorkspace({
   }, []);
 
   const updateStyle = useCallback((nextStyle: DocStyle) => {
+    const app = resolveReportAppearance(nextStyle);
     setStyle(nextStyle);
+    setExportOpts((prev) => ({
+      ...prev,
+      template: nextStyle.template,
+      accent: nextStyle.accent,
+      includeSummary: nextStyle.showSummary,
+      includeToc: nextStyle.showToc,
+      includeSources: nextStyle.showSources,
+      ...app,
+    }));
     saveSettings({
       defaultTemplate: nextStyle.template,
       exportPrefs: {
@@ -125,6 +158,19 @@ export function ReportWorkspace({
       },
     });
   }, []);
+
+  /** Per-report appearance override (instant preview & export sync, zero API calls, auto-persisted in IndexedDB). */
+  const updateReportAppearance = useCallback((patch: Partial<ReportAppearanceFlags>) => {
+    setStyle((prev) => styleWithAppearance(prev, patch));
+    setExportOpts((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const saveAppearanceAsDefault = useCallback(() => {
+    const app = resolveReportAppearance(style);
+    saveSettings({ reportAppearance: app });
+    setDefaultSavedNote(true);
+    setTimeout(() => setDefaultSavedNote(false), 1800);
+  }, [style]);
 
   const persistNow = useCallback(async (showFeedback = false): Promise<boolean> => {
     setSaveState("saving");
@@ -177,13 +223,14 @@ export function ReportWorkspace({
   }, [persistNow, router]);
 
   const onExportLater = useCallback(async () => {
+    const app = resolveReportAppearance(style);
     saveSettings({
       defaultTemplate: style.template,
       exportPrefs: {
         format: exportOpts.format ?? "pdf",
         includeSummary: style.showSummary,
         includeToc: style.showToc,
-        includeMethodology: exportOpts.includeMethodology ?? true,
+        ...app,
         includeSources: style.showSources,
         includeExcerpts: exportOpts.includeExcerpts ?? false,
         includePageNumbers: exportOpts.includePageNumbers ?? true,
@@ -401,7 +448,17 @@ export function ReportWorkspace({
   };
 
   const copy = () => {
-    navigator.clipboard?.writeText(exportMarkdown(d, style, exportOpts));
+    const app = resolveReportAppearance(style);
+    navigator.clipboard?.writeText(
+      exportMarkdown(d, style, {
+        ...defaultExportOptions(style),
+        ...exportOpts,
+        includeSummary: style.showSummary,
+        includeToc: style.showToc,
+        includeSources: style.showSources,
+        ...app,
+      }),
+    );
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
   };
@@ -654,7 +711,7 @@ export function ReportWorkspace({
         </div>
 
         {menu === "style" && (
-          <div className="absolute right-3 top-14 z-40 w-80 max-w-[calc(100vw-1.5rem)] space-y-3.5 rounded-xl border bg-aw-elevated p-4 text-[14px] shadow-2xl shadow-black/40">
+          <div className="absolute right-3 top-14 z-40 max-h-[82vh] w-84 max-w-[calc(100vw-1.5rem)] space-y-3.5 overflow-y-auto rounded-xl border bg-aw-elevated p-4 text-[14px] shadow-2xl shadow-black/40">
             <div className="grid grid-cols-3 gap-1.5">
               {(Object.keys(TEMPLATES) as TemplateId[]).map((t) => (
                 <button
@@ -743,7 +800,33 @@ export function ReportWorkspace({
                 />
               </label>
             ))}
-            <p className="text-[12px] text-aw-muted">Styling saves locally and consumes zero API requests.</p>
+            <div className="space-y-2 border-t border-aw-border/75 pt-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[12.5px] font-medium text-aw-fg">Report appearance</p>
+                <button
+                  type="button"
+                  onClick={saveAppearanceAsDefault}
+                  className="text-[11.5px] text-aw-muted underline-offset-2 hover:text-aw-fg hover:underline"
+                >
+                  {defaultSavedNote ? "Saved as default" : "Save as default"}
+                </button>
+              </div>
+              {(() => {
+                const app = resolveReportAppearance(style);
+                return REPORT_APPEARANCE_CONTROLS.map((ctrl) => (
+                  <label key={ctrl.key} className="flex items-center justify-between gap-2 text-[13px]">
+                    <span className="text-aw-fg/90">{ctrl.label}</span>
+                    <input
+                      type="checkbox"
+                      checked={app[ctrl.key]}
+                      onChange={(e) => updateReportAppearance({ [ctrl.key]: e.target.checked })}
+                      className="h-4 w-4 shrink-0 accent-aw-accent"
+                    />
+                  </label>
+                ));
+              })()}
+            </div>
+            <p className="text-[12px] text-aw-muted">Updates preview &amp; exports immediately (zero API requests).</p>
           </div>
         )}
       </header>
@@ -842,17 +925,49 @@ export function ReportWorkspace({
                           );
                         });
                       })()}
-                      <li>
-                        <a href="#sec-limitations" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
-                          Research limitations
-                        </a>
-                      </li>
-                      <li>
-                        <a href="#sec-transparency" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
-                          Research transparency
-                        </a>
-                      </li>
-                      {style.showSources && (
+                      {(() => {
+                        const app = resolveReportAppearance(style);
+                        return (
+                          <>
+                            {app.includeConflictingInformation && d.report.conflicts.length > 0 && (
+                              <li>
+                                <a href="#sec-conflicts" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+                                  Conflicting information
+                                </a>
+                              </li>
+                            )}
+                            {app.includeMissingInformation && d.report.missingInformation.length > 0 && (
+                              <li>
+                                <a href="#sec-missing" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+                                  Missing information
+                                </a>
+                              </li>
+                            )}
+                            {app.includeResearchLimitations && d.report.limitations.length > 0 && (
+                              <li>
+                                <a href="#sec-limitations" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+                                  Research limitations
+                                </a>
+                              </li>
+                            )}
+                            {app.includeMethodology && d.report.methodology.length > 0 && (
+                              <li>
+                                <a href="#sec-methodology" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+                                  Research methodology &amp; transparency
+                                </a>
+                              </li>
+                            )}
+                            {app.includeAiDiagnostics && (
+                              <li>
+                                <a href="#sec-diagnostics" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
+                                  AI generation diagnostics
+                                </a>
+                              </li>
+                            )}
+                          </>
+                        );
+                      })()}
+                      {style.showSources && d.report.sources.length > 0 && (
                         <li>
                           <a href="#sec-sources" className="block truncate rounded-md px-2.5 py-1.5 text-aw-muted hover:bg-aw-elevated hover:text-aw-fg">
                             Sources ({d.report.sources.length})
@@ -909,7 +1024,15 @@ export function ReportWorkspace({
         <ExportDialog
           d={d}
           style={style}
-          initialOpts={exportOpts}
+          initialOpts={{
+            ...exportOpts,
+            template: style.template,
+            accent: style.accent,
+            includeSummary: style.showSummary,
+            includeToc: style.showToc,
+            includeSources: style.showSources,
+            ...resolveReportAppearance(style),
+          }}
           onOptsChange={(next) => {
             setExportOpts(next);
             saveSettings({
@@ -918,7 +1041,11 @@ export function ReportWorkspace({
                 format: next.format,
                 includeSummary: next.includeSummary,
                 includeToc: next.includeToc,
+                includeMissingInformation: next.includeMissingInformation,
+                includeConflictingInformation: next.includeConflictingInformation,
+                includeResearchLimitations: next.includeResearchLimitations,
                 includeMethodology: next.includeMethodology,
+                includeAiDiagnostics: next.includeAiDiagnostics,
                 includeSources: next.includeSources,
                 includeExcerpts: next.includeExcerpts,
                 includePageNumbers: next.includePageNumbers,
@@ -926,22 +1053,19 @@ export function ReportWorkspace({
                 orgName: next.orgName,
               },
             });
-            if (
-              next.template !== style.template ||
-              next.accent !== style.accent ||
-              next.includeSummary !== style.showSummary ||
-              next.includeToc !== style.showToc ||
-              next.includeSources !== style.showSources
-            ) {
-              setStyle((prev) => ({
-                ...prev,
-                template: next.template,
-                accent: next.accent,
-                showSummary: next.includeSummary,
-                showToc: next.includeToc,
-                showSources: next.includeSources,
-              }));
-            }
+            setStyle((prev) => ({
+              ...prev,
+              template: next.template,
+              accent: next.accent,
+              showSummary: next.includeSummary,
+              showToc: next.includeToc,
+              showSources: next.includeSources,
+              showMissing: next.includeMissingInformation,
+              showConflicts: next.includeConflictingInformation,
+              showLimitations: next.includeResearchLimitations,
+              showMethodology: next.includeMethodology,
+              showDiagnostics: next.includeAiDiagnostics,
+            }));
           }}
           onClose={() => setMenu(null)}
         />

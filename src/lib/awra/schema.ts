@@ -40,6 +40,13 @@ export type EntityKind = (typeof ENTITY_KINDS)[number];
 
 export const ENTITY_TYPES = [
   "company",
+  "saas_company",
+  "ad_funded_platform",
+  "ecommerce_business",
+  "government_organization",
+  "educational_institution",
+  "media_publisher",
+  "nonprofit",
   "product",
   "individual",
   "organization",
@@ -176,6 +183,15 @@ export const RequestSchema = z.object({
 export type ResearchRequest = z.infer<typeof RequestSchema>;
 export type RequestInput = z.input<typeof RequestSchema>;
 
+export const ObjectiveClarificationSchema = z.object({
+  objectiveId: z.string().optional(),
+  objectiveText: z.string(),
+  reason: z.string(),
+  suggestedInterpretations: z.array(z.string()),
+  confirmed: z.boolean().optional(),
+});
+export type ObjectiveClarification = z.infer<typeof ObjectiveClarificationSchema>;
+
 export const PlanSchema = z.object({
   sessionId: z.string().optional(),
   contextKey: z.string().optional(),
@@ -186,6 +202,8 @@ export const PlanSchema = z.object({
   urlRelationship: z.enum(URL_RELATIONSHIP_IDS).optional(),
   targetSubject: z.string().optional(),
   targetEntities: z.array(TargetEntitySchema).optional(),
+  entityProfileSummary: z.string().optional(),
+  objectiveClarifications: z.array(ObjectiveClarificationSchema).optional(),
   suggestedMode: z.object({ id: z.enum(MODE_IDS), label: z.string(), reason: z.string() }).optional(),
   topics: z.array(z.string()),
   objectives: z.array(ResearchObjectiveSchema).optional(),
@@ -344,10 +362,22 @@ export const ConflictSchema = z.object({
 });
 export type Conflict = z.infer<typeof ConflictSchema>;
 
+export const AI_REQUEST_PURPOSES = [
+  "availability_check",
+  "research_planning",
+  "evidence_analysis",
+  "report_synthesis",
+  "section_continuation",
+  "report_recovery",
+] as const;
+export type AiRequestPurpose = (typeof AI_REQUEST_PURPOSES)[number];
+
 export const AiAttemptSchema = z.object({
   attempt: z.number().int().optional(),
   provider: z.string(),
   model: z.string().optional(),
+  respondingModel: z.string().optional(),
+  purpose: z.enum(AI_REQUEST_PURPOSES).optional(),
   ok: z.boolean(),
   code: z.string().optional(),
   status: z.number().int().optional(),
@@ -355,7 +385,68 @@ export const AiAttemptSchema = z.object({
   invalidField: z.string().optional(),
   message: z.string().optional(),
   latencyMs: z.number().optional(),
+  inputTokens: z.number().int().optional(),
+  outputTokens: z.number().int().optional(),
+  totalTokens: z.number().int().optional(),
+  estimatedInputTokens: z.number().int().optional(),
+  timestamp: z.string().optional(),
 });
+
+export const ModelContributionSchema = z.object({
+  provider: z.string(),
+  requestedModel: z.string(),
+  respondingModel: z.string().optional(),
+  purposes: z.array(z.enum(AI_REQUEST_PURPOSES)),
+  successfulRequests: z.number().int(),
+  failedRequests: z.number().int(),
+  inputTokens: z.number().int().optional(),
+  outputTokens: z.number().int().optional(),
+  totalTokens: z.number().int().optional(),
+  estimatedInputTokens: z.number().int(),
+});
+export type ModelContribution = z.infer<typeof ModelContributionSchema>;
+
+export const ResearchProviderTelemetrySchema = z.object({
+  searchProvidersUsed: z.array(z.string()),
+  extractionProvidersUsed: z.array(z.string()),
+  tavilySearches: z.number().int(),
+  firecrawlSearches: z.number().int(),
+  cachedSearchReuses: z.number().int(),
+  nativeFetchReads: z.number().int(),
+  cheerioExtractions: z.number().int(),
+  jinaReaderExtractions: z.number().int(),
+  firecrawlExtractions: z.number().int(),
+  cachedWebsiteReads: z.number().int(),
+  searchAttempts: z.number().int(),
+  websiteRetrievalAttempts: z.number().int(),
+  successfulPageReads: z.number().int(),
+  failedPageReads: z.number().int(),
+  snippetOnlyEvidence: z.number().int(),
+  externalExtractionFallbacks: z.number().int(),
+});
+export type ResearchProviderTelemetry = z.infer<typeof ResearchProviderTelemetrySchema>;
+
+export const GenerationTelemetrySchema = z.object({
+  generatedAt: z.string(),
+  totalDurationMs: z.number().int().min(0),
+  primaryProvider: z.string().optional(),
+  primaryRequestedModel: z.string().optional(),
+  primaryRespondingModel: z.string().optional(),
+  executionOrder: z.array(z.string()),
+  contributingModels: z.array(ModelContributionSchema),
+  recoveryAttempts: z.number().int().min(0),
+  totalAiRequests: z.number().int().min(0),
+  successfulAiRequests: z.number().int().min(0),
+  failedAiRequests: z.number().int().min(0),
+  actualInputTokens: z.number().int().optional(),
+  actualOutputTokens: z.number().int().optional(),
+  actualTotalTokens: z.number().int().optional(),
+  estimatedInputTokens: z.number().int().min(0),
+  requestsByPurpose: z.record(z.string(), z.number().int()),
+  attempts: z.array(AiAttemptSchema),
+  researchProviders: ResearchProviderTelemetrySchema,
+});
+export type GenerationTelemetry = z.infer<typeof GenerationTelemetrySchema>;
 
 export const StoredPassageSchema = z.object({
   id: z.string(),
@@ -466,6 +557,7 @@ export const ReportSchema = z.object({
     aiAttempts: z.array(AiAttemptSchema),
     accounting: UsageAccountingSchema.optional(),
   }),
+  generationTelemetry: GenerationTelemetrySchema.optional(),
   warnings: z.array(z.string()),
 });
 export type Report = z.infer<typeof ReportSchema>;

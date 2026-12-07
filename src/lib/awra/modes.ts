@@ -5,6 +5,7 @@ import {
   type EntityKind,
   type EntityType,
   type ModeId,
+  type ObjectiveClarification,
   type Plan,
   type PlannedQuery,
   type ReportLengthId,
@@ -138,7 +139,108 @@ export type EntityHints = {
   h1?: string;
   profileName?: string;
   userSubject?: string;
+  description?: string;
+  snippet?: string;
 };
+
+/**
+ * General-purpose entity-type inference from URL, TLD, domain conventions, and scraped page metadata.
+ * Never hardcodes company-specific facts; guides research objectives and search queries so non-SaaS
+ * entities (ad-funded wikis, publishers, government/education/nonprofits, e-commerce, individuals)
+ * receive relevant commercial, editorial, or community questions instead of irrelevant SaaS pricing prompts.
+ */
+export function inferEntityType(input: {
+  domain: string;
+  kind?: EntityKind;
+  knownType?: EntityType;
+  title?: string;
+  description?: string;
+  h1?: string;
+  snippet?: string;
+}): EntityType {
+  if (input.kind && input.kind !== "website" && input.kind !== "company_profile") {
+    return KIND_TO_ENTITY_TYPE[input.kind];
+  }
+  const dom = input.domain.toLowerCase().replace(/^www\./, "");
+  const hay = `${dom} ${input.title ?? ""} ${input.description ?? ""} ${input.h1 ?? ""} ${input.snippet ?? ""}`.toLowerCase();
+
+  // 1. Government & educational TLDs / institutions
+  if (/(?:\.gov(?:\.[a-z]{2})?|\.mil|\.gob\.[a-z]{2})$/.test(dom) || /\b(official government|federal agency|ministry of|department of state|public sector agency)\b/.test(hay)) {
+    return "government_organization";
+  }
+  if (/(?:\.edu(?:\.[a-z]{2})?|\.ac\.[a-z]{2})$/.test(dom) || /\b(university|college|school of|academic institution|faculty)\b/.test(hay)) {
+    return "educational_institution";
+  }
+
+  // 2. Nonprofit / foundation / open-knowledge orgs
+  if (
+    /(?:wikipedia\.org|wikimedia\.org|mozilla\.org|archive\.org|eff\.org|redcross\.org|un\.org|who\.int)$/.test(dom) ||
+    (/\.org$/.test(dom) && /\b(nonprofit|non-profit|501\(c\)|charity|foundation|open-source foundation|donate)\b/.test(hay))
+  ) {
+    return "nonprofit";
+  }
+
+  // 3. Advertising-funded community / wiki / user-generated media platforms
+  if (
+    /(?:^|\.)(?:fandom\.com|wikia\.com|wikihow\.com|youtube\.com|twitch\.tv|reddit\.com|quora\.com|imgur\.com|9gag\.com|pinterest\.com|tumblr\.com)$/.test(dom) ||
+    (/\b(fan wikis?|wiki hosting|fandom|user-generated|community wikis?|ad-supported|advertising-funded|creator platform)\b/.test(hay) &&
+      !/\b(saas|b2b software|cloud infrastructure|api platform)\b/.test(hay))
+  ) {
+    return "ad_funded_platform";
+  }
+  if (/\b(community forum|discussion board|q&a community|wiki network|social network)\b/.test(hay)) {
+    return "community_platform";
+  }
+
+  // 4. Media publisher / news / reference encyclopedia
+  if (
+    /(?:^|\.)(?:britannica\.com|nytimes\.com|reuters\.com|bbc\.co\.uk|bbc\.com|theguardian\.com|theverge\.com|techcrunch\.com|bloomberg\.com|forbes\.com|wired\.com|arstechnica\.com|wsj\.com|ft\.com|economist\.com|cnn\.com|apnews\.com|npr\.org|nature\.com|sciencedirect\.com)$/.test(dom) ||
+    /\b(encyclopedia|newsroom|journalism|editorial standards|daily newspaper|breaking news|magazine|media publisher|reference publication)\b/.test(hay)
+  ) {
+    return "media_publisher";
+  }
+
+  // 5. E-commerce / online retail / storefront
+  if (
+    /(?:^|\.)(?:amazon\.|ebay\.|etsy\.com|walmart\.com|target\.com|bestbuy\.com|shopify\.com|aliexpress\.com|wayfair\.com|zalando\.)/.test(dom) ||
+    (/\b(add to cart|free shipping|online store|shop now|checkout|returns & refunds|ecommerce|retailer|marketplace)\b/.test(hay) &&
+      !/\b(saas|developer platform|cloud hosting|api)\b/.test(hay))
+  ) {
+    return "ecommerce_business";
+  }
+
+  // 6. SaaS / software / AI product companies
+  if (
+    input.knownType === "product" ||
+    /(?:^|\.)(?:github\.com|gitlab\.com|stripe\.com|linear\.app|notion\.so|notion\.com|figma\.com|vercel\.com|gamma\.app|cursor\.com|openai\.com|chatgpt\.com|claude\.ai|perplexity\.ai|atlassian\.com|slack\.com|asana\.com|hubspot\.com|salesforce\.com|datadoghq\.com|supabase\.com)$/.test(dom) ||
+    /\b(saas|per seat|per user\/month|free tier|enterprise plan|sso|saml|soc 2|api keys?|developer platform|workspace|cloud software)\b/.test(hay)
+  ) {
+    return "saas_company";
+  }
+
+  return input.knownType ?? "company";
+}
+
+export function entityTypeLabel(t: EntityType): string {
+  const labels: Record<EntityType, string> = {
+    company: "Company / Commercial Website",
+    saas_company: "SaaS / Software Platform",
+    ad_funded_platform: "Advertising-Funded Community / Media Platform",
+    community_platform: "Community / User-Generated Platform",
+    ecommerce_business: "E-Commerce / Retail Business",
+    government_organization: "Government Organization",
+    educational_institution: "Educational Institution",
+    media_publisher: "Media / Reference Publisher",
+    nonprofit: "Nonprofit / Public-Interest Organization",
+    product: "Software / Digital Product",
+    individual: "Individual / Public Profile",
+    organization: "Organization",
+    software_repository: "Software Repository",
+    publication: "Article / Publication",
+    marketplace_listing: "Marketplace Listing",
+  };
+  return labels[t] ?? "Website / Organization";
+}
 
 /**
  * Deterministic, path-aware target entity identification.
@@ -483,12 +585,21 @@ export function resolveEntityInfo(
         : `"${name}"`;
     const terms = [name, domain, ...(known.aliases ?? []), ...(known.entityType === "product" && known.parent ? [known.parent] : [])]
       .map((x) => x.toLowerCase());
+    const inferredType = inferEntityType({
+      domain,
+      kind: "website",
+      knownType: known.entityType ?? "company",
+      title: discoveredTitle,
+      description: extraHints?.description,
+      h1: extraHints?.h1,
+      snippet: extraHints?.snippet,
+    });
     return {
       url: parsed ? parsed.toString() : normalizedUrl,
       domain,
       name,
       kind: "website",
-      entityType: known.entityType ?? "company",
+      entityType: known.entityType === "product" ? "product" : inferredType,
       isPlatformHosted: false,
       parent: known.parent,
       parentCompany: known.parent,
@@ -517,12 +628,20 @@ export function resolveEntityInfo(
   const parent = org && org.toLowerCase() !== name.toLowerCase() ? org : undefined;
   const queryAnchor = parent ? `"${parent}" "${name}" (${domain})` : `"${name}" (${domain})`;
   const terms = [...new Set([name.toLowerCase(), stem.toLowerCase(), domain, ...(parent ? [parent.toLowerCase()] : [])])];
+  const inferredType = inferEntityType({
+    domain,
+    kind: "website",
+    title: discoveredTitle,
+    description: extraHints?.description,
+    h1: extraHints?.h1,
+    snippet: extraHints?.snippet,
+  });
   return {
     url: parsed ? parsed.toString() : normalizedUrl,
     domain,
     name,
     kind: "website",
-    entityType: "company",
+    entityType: inferredType,
     isPlatformHosted: false,
     parent,
     parentCompany: parent,
@@ -643,17 +762,16 @@ export const MODE_DEFS: ModeDef[] = [
       "{e} latest news announcements strategic developments",
     ],
     sections: [
-      "Company Overview and History",
-      "Products, Services, and Capabilities",
-      "Target Audience and Market Positioning",
-      "Business Model and Pricing",
-      "Competitive Landscape and Differentiation",
-      "Recent Developments and Milestones",
-      "Strengths, Weaknesses, and Risks",
-      "Strategic Conclusions and Outlook",
-      "Founders, Leadership, and Geographic Footprint",
+      "Company Overview",
+      "Founders and History",
+      "Ownership and Leadership",
+      "Products and Services",
+      "Business Model",
+      "Market Presence",
+      "Competitors",
+      "Recent Developments",
+      "Conclusion",
       "Funding, Scale, and Customer Traction",
-      "Technology, Partnerships, and Ecosystem",
       "Governance, Trust, and Compliance Disclosures",
     ],
   },
@@ -733,19 +851,18 @@ export const MODE_DEFS: ModeDef[] = [
       "{e} vs competitors pricing comparison alternatives",
     ],
     sections: [
-      "Product Overview and Core Architecture",
-      "Main Capabilities and Feature Breakdown",
-      "End-to-End Product Workflow",
-      "Pricing Tiers and Packaging Matrix",
-      "Billing Mechanics, Quotas, and Usage Limits",
+      "Product Overview",
+      "Target Users",
+      "Features and Capabilities",
+      "Pricing and Commercial Model",
+      "Use Cases",
+      "Strengths",
+      "Limitations",
+      "Alternatives",
+      "Overall Assessment",
       "Enterprise Controls, Security, and Add-Ons",
       "Integrations, APIs, and Export Fidelity",
-      "Target Customer Fit by Tier",
-      "Documented Strengths",
-      "Product and Commercial Limitations",
       "Recent Feature Releases and Trajectory",
-      "Competitive Alternatives and Price Positioning",
-      "Total Cost and Buyer Considerations",
     ],
   },
   {
@@ -785,18 +902,17 @@ export const MODE_DEFS: ModeDef[] = [
       "{e} market positioning competitive advantage differentiation",
     ],
     sections: [
-      "Target Entity Baseline and Market Category",
-      "Direct and Adjacent Competitors",
-      "Core Capability and Feature Comparison",
-      "Workflow and User Experience Differences",
-      "Pricing and Packaging Comparison",
-      "Target Segment Fit Across Competitors",
+      "Market Context",
+      "Relevant Competitors",
+      "Product Comparisons",
+      "Pricing Comparisons",
+      "Positioning",
+      "Differentiation",
+      "Competitive Advantages",
+      "Competitive Risks",
       "Ecosystem, API, and Integration Breadth",
-      "Enterprise Readiness and Trust Signals",
-      "Competitive Advantages and Defensibility",
-      "Competitive Vulnerabilities and Feature Gaps",
       "Customer Sentiment and Switching Drivers",
-      "Market Positioning and White-Space Opportunities",
+      "Strategic White-Space Opportunities",
     ],
   },
   {
@@ -905,52 +1021,39 @@ export const MODE_DEFS: ModeDef[] = [
     id: "swot",
     label: "SWOT Analysis",
     disc: "general",
-    categories: ["about", "products", "features", "pricing", "news", "case_studies"],
+    categories: ["about", "products", "features", "news", "case_studies"],
     objectives: [
-      "Strengths: Differentiated product capabilities and core technical advantages",
-      "Strengths: Pricing competitiveness, free-tier adoption, or self-serve onboarding",
-      "Strengths: Brand recognition, market traction, and named customer proof",
-      "Strengths: Ecosystem integrations, developer platform, or workflow speed",
-      "Strengths: Team pedigree, backing, or R&D velocity",
-      "Strengths: Security, compliance, or enterprise governance posture",
-      "Weaknesses: Documented feature gaps, workflow constraints, or platform limits",
-      "Weaknesses: Pricing friction, credit/quota restrictions, or opaque enterprise tiers",
-      "Weaknesses: Customer-reported usability, reliability, or export/support complaints",
-      "Weaknesses: Dependency on third-party models, platforms, or narrow use cases",
-      "Weaknesses: Gaps in public transparency, documentation, or regional coverage",
-      "Weaknesses: Brand confusion, complex packaging, or onboarding friction",
-      "Opportunities: Expansion into enterprise, vertical workflows, or adjacent personas",
-      "Opportunities: New API, platform ecosystem, or partnership distribution channels",
-      "Opportunities: Monetization of advanced automation, collaboration, or compliance tiers",
-      "Opportunities: International localization and underserved market segments",
-      "Opportunities: Category tailwinds and enterprise adoption trends",
-      "Opportunities: Addressing top competitor pain points documented in reviews",
-      "Threats: Intense competition from incumbents and well-funded startups",
-      "Threats: Feature bundling by hyperscalers or foundational platform providers",
-      "Threats: Price compression and commoditization of core capabilities",
-      "Threats: Regulatory, privacy, IP, or enterprise security scrutiny",
-      "Threats: Platform/API supply risk and shifting underlying technology costs",
-      "Threats: Low switching costs or buyer consolidation of point tools",
+      "Entity Context: Core identity, business model, and market role",
+      "Strengths: Core capabilities, market reach, brand equity, and structural internal advantages",
+      "Weaknesses: Documented internal limitations, user experience friction, and operational constraints",
+      "Opportunities: External growth levers, market expansion, partnerships, and monetization tailwinds",
+      "Threats: External competitive pressures, platform/search dependence, regulatory, and market risks",
+      "Strategic Implications: Cross-quadrant synthesis and evidence-backed priorities",
+      "Strengths: Ecosystem scale, differentiation, and independent user/customer proof",
+      "Weaknesses: Commercial model constraints, governance or quality trade-offs, and public gaps",
+      "Opportunities: Product/category expansion, underserved segments, and addressing competitor pain points",
+      "Threats: Incumbent bundling, emerging alternatives, and structural cost or policy exposure",
+      "Strengths: Organizational backing, leadership track record, or technical infrastructure",
+      "Weaknesses: Dependency on third-party platforms, traffic channels, or volunteer/external inputs",
+      "Opportunities: International reach, new formats, and strategic alliances",
+      "Threats: Commoditization, shifting consumer behavior, and reputational or IP/privacy scrutiny",
     ],
     queries: [
-      "{e} product strengths advantages capabilities customer traction",
-      "{e} reviews complaints limitations weaknesses gaps",
-      "{e} roadmap expansion new features market growth",
-      "{e} competitors market threats risks regulation",
-      "{e} latest announcements strategic updates",
+      "{e} strengths advantages weaknesses criticisms user experience",
+      "{e} growth opportunities expansion competitors threats market risks",
+      "{e} business model audience reach revenue strategy",
+      "{e} independent analysis pros cons complaints limitations",
+      "{e} latest strategic developments partnerships competitive landscape",
     ],
     sections: [
       "Entity and Market Context",
-      "Core Strengths — Product and Technology",
-      "Core Strengths — Market Traction and Brand",
-      "Internal Weaknesses — Product and UX Constraints",
-      "Internal Weaknesses — Commercial and Packaging Friction",
-      "Market Opportunities — Product and Segment Expansion",
-      "Market Opportunities — Ecosystem and Monetization",
-      "External Threats — Competitive and Bundling Pressure",
-      "External Threats — Regulatory, Cost, and Platform Risks",
-      "Cross-Quadrant SWOT Synthesis Matrix",
-      "Strategic Priorities Implied by Evidence",
+      "Strengths",
+      "Weaknesses",
+      "Opportunities",
+      "Threats",
+      "SWOT Summary Matrix",
+      "Strategic Implications",
+      "Conclusion",
     ],
   },
   {
@@ -1042,19 +1145,17 @@ export const MODE_DEFS: ModeDef[] = [
     ],
     sections: [
       "Brand Overview and Identity Architecture",
-      "Brand History and Evolution",
-      "Visual Identity and Design Language",
-      "Brand Voice, Tone, and Messaging Hierarchy",
-      "Market Positioning and Core Value Proposition",
-      "Target Audiences and Persona Alignment",
-      "Brand Personality and Narrative Themes",
+      "History and Evolution",
+      "Brand Identity",
+      "Visual Identity",
+      "Voice and Messaging",
+      "Market Positioning",
+      "Target Audience",
       "Product Ecosystem and Tier Naming Strategy",
-      "Pricing Positioning and Perceived Value",
+      "Customer Perception",
+      "Strategic Assessment",
       "Trust Signals, Safety, and Institutional Credibility",
-      "Public Reputation and Customer Perception",
-      "Distribution Channels and Brand Touchpoints",
-      "Competitive Brand Comparison and Differentiation",
-      "Brand Consistency, Strengths, Weaknesses, and Risks",
+      "Competitive Brand Differentiation",
     ],
   },
   {
@@ -1145,14 +1246,15 @@ export const MODE_DEFS: ModeDef[] = [
       "{e} news regulatory disputes security incidents",
     ],
     sections: [
-      "Entity Ownership and Business Transparency",
-      "Contact Information and Support Accountability",
-      "Published Legal, Privacy, and Data-Handling Policies",
-      "Billing, Renewal, and Refund Transparency",
-      "Security, Compliance, and Operational Disclosures",
-      "Independent Reputation and Third-Party Reviews",
-      "Publicly Documented Complaints and Risk Signals",
-      "Positive Trust Signals vs Information Gaps",
+      "Website Ownership",
+      "Publisher Credibility",
+      "Content Transparency",
+      "Source Quality",
+      "Commercial Disclosures",
+      "Security Indicators",
+      "Reputation",
+      "Risks and Limitations",
+      "Overall Assessment",
     ],
     disclaimer: "This is not a security or legal audit and does not declare the website safe or unsafe.",
   },
@@ -1238,8 +1340,15 @@ const SECTION_TARGETS: Record<DepthId, number> = {
 };
 
 /** Deterministic template converter: broad research objective -> specific answerable research questions. */
-export function questionsForObjective(topic: string, entityName: string): string[] {
+export function questionsForObjective(topic: string, entityName: string, entityType?: EntityType): string[] {
   const low = topic.toLowerCase();
+  if (/\b(strategic implications?|cross-quadrant|swot synthesis)\b/.test(low)) {
+    return [
+      `How do ${entityName}'s documented strengths and weaknesses interact with external opportunities and threats?`,
+      `What strategic trade-offs (such as monetization versus user/community retention or competitive defense) are evidenced by retrieved sources?`,
+      `Which actionable strategic priorities follow directly from ${entityName}'s evidenced SWOT profile?`,
+    ];
+  }
   if (/\b(founder|founders|co-founder|founding|history|origin|acquisition|ownership|established|launched)\b/.test(low)) {
     return [
       `Who founded ${entityName}?`,
@@ -1273,6 +1382,25 @@ export function questionsForObjective(topic: string, entityName: string): string
     ];
   }
   if (/\b(pricing|plans|tiers|monetization|revenue|billing|quota|free tier|business model)\b/.test(low)) {
+    if (entityType === "ad_funded_platform" || entityType === "community_platform") {
+      return [
+        `How does ${entityName} generate revenue through advertising, sponsorships, or partnerships while keeping core content free?`,
+        `What audience scale, traffic, or advertiser capabilities underpin ${entityName}'s commercial model?`,
+        `What trade-offs between ad load/monetization and reader or community experience are documented?`,
+      ];
+    }
+    if (entityType === "media_publisher" || entityType === "publication") {
+      return [
+        `How does ${entityName} combine advertising, subscriptions, licensing, or syndication to fund publishing?`,
+        `What audience access rules (paywalls, registration, or free access) and commercial disclosures are published?`,
+      ];
+    }
+    if (entityType === "government_organization" || entityType === "nonprofit" || entityType === "educational_institution") {
+      return [
+        `How is ${entityName} funded (public appropriations, grants, donations, or institutional fees)?`,
+        `What public access policies or institutional resource constraints are documented?`,
+      ];
+    }
     return [
       `What free and paid plans does ${entityName} publish, with exact pricing and billing cadence?`,
       `What feature limits, quotas, or enterprise terms differentiate ${entityName}'s tiers?`,
@@ -1292,6 +1420,30 @@ export function questionsForObjective(topic: string, entityName: string): string
       `What public controversies, incidents, or trust concerns are documented by independent sources?`,
     ];
   }
+  if (/\bstrengths?\b/.test(low)) {
+    return [
+      `What internal capabilities, scale metrics, or brand advantages differentiate ${entityName}?`,
+      `What documented evidence from official and independent sources supports these internal strengths?`,
+    ];
+  }
+  if (/\bweaknesses?\b/.test(low)) {
+    return [
+      `What internal operational, product, user-experience, or governance constraints affect ${entityName}?`,
+      `What recurring user or independent criticisms document these weaknesses?`,
+    ];
+  }
+  if (/\bopportunit(?:y|ies)\b/.test(low)) {
+    return [
+      `What external market, partnership, format, or audience developments create growth opportunities for ${entityName}?`,
+      `What documented trends or recent initiatives indicate credible expansion paths?`,
+    ];
+  }
+  if (/\bthreats?\b/.test(low)) {
+    return [
+      `What external competitive, platform/search, regulatory, or market risks threaten ${entityName}?`,
+      `Which named competitors or structural shifts are cited by independent sources?`,
+    ];
+  }
   const cleanTopic = topic.replace(/^[^:]{2,32}:\s*/, "").trim();
   return [
     `What verified facts from official and independent sources address "${cleanTopic}" for ${entityName}?`,
@@ -1302,33 +1454,61 @@ export function questionsForObjective(topic: string, entityName: string): string
 /** Deterministically maps a research objective to existing or newly suggested report sections. */
 export function mapObjectiveToSections(topic: string, availableSections: string[]): string[] {
   const low = topic.toLowerCase();
+  if (/^strengths?:/i.test(topic) || /\b(core strengths?|internal advantages?)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\bstrengths?\b/i.test(s));
+    if (matched.length) return matched.slice(0, 2);
+  }
+  if (/^weaknesses?:/i.test(topic) || /\b(internal weaknesses?|user experience friction)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\bweaknesses?|limitations?\b/i.test(s));
+    if (matched.length) return matched.slice(0, 2);
+  }
+  if (/^opportunit(?:y|ies):/i.test(topic) || /\b(external growth|opportunities)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\bopportunit/i.test(s));
+    if (matched.length) return matched.slice(0, 2);
+  }
+  if (/^threats?:/i.test(topic) || /\b(external competitive|threats)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\bthreats?|risks?\b/i.test(s));
+    if (matched.length) return matched.slice(0, 2);
+  }
+  if (/\b(strategic implications?|swot synthesis|cross-quadrant)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\b(swot|strategic|conclusion)\b/i.test(s));
+    if (matched.length) return matched.slice(0, 2);
+  }
   if (/\b(founder|founders|co-founder|founding|leadership)\b/.test(low)) {
     const matched = availableSections.filter((s) => /\b(founder|history|leadership|overview)\b/i.test(s));
-    return matched.length ? matched.slice(0, 2) : ["Founders and Company History"];
+    return matched.length ? matched.slice(0, 2) : ["Founders and History"];
   }
   if (/\b(visual identity|brand guide|logo|typography|color|design)\b/.test(low)) {
     const matched = availableSections.filter((s) => /\b(visual|design|identity|brand overview)\b/i.test(s));
-    return matched.length ? matched.slice(0, 2) : ["Visual Identity and Brand Guidelines"];
+    return matched.length ? matched.slice(0, 2) : ["Visual Identity"];
   }
   if (/\b(brand voice|tone|messaging|tagline|personality)\b/.test(low)) {
     const matched = availableSections.filter((s) => /\b(voice|tone|messaging|personality)\b/i.test(s));
-    return matched.length ? matched.slice(0, 2) : ["Brand Voice, Tone, and Messaging Hierarchy"];
+    return matched.length ? matched.slice(0, 2) : ["Voice and Messaging"];
   }
   if (/\b(customer perception|reputation|review|sentiment)\b/.test(low)) {
     const matched = availableSections.filter((s) => /\b(reputation|perception|review|sentiment|trust)\b/i.test(s));
-    return matched.length ? matched.slice(0, 2) : ["Public Reputation and Customer Perception"];
+    return matched.length ? matched.slice(0, 2) : ["Customer Perception"];
   }
   if (/\b(product ecosystem|sub-brands?|tier naming|naming conventions|apps, and extensions)\b/.test(low)) {
     const matched = availableSections.filter((s) => /\b(ecosystem|tier naming|sub-brand|product)\b/i.test(s));
     return matched.length ? matched.slice(0, 2) : ["Product Ecosystem and Tier Naming Strategy"];
   }
-  if (/\b(pricing|tier|billing|monetization|business model)\b/.test(low)) {
-    const matched = availableSections.filter((s) => /\b(pricing|business model|monetization|billing|tier)\b/i.test(s));
-    return matched.length ? matched.slice(0, 2) : ["Pricing and Business Model"];
+  if (/\b(pricing|tier|billing|monetization|business model|advertising revenue)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\b(pricing|business model|monetization|billing|tier|commercial)\b/i.test(s));
+    return matched.length ? matched.slice(0, 2) : ["Business Model"];
   }
   if (/\b(competitor|alternative|comparison|differentiation)\b/.test(low)) {
-    const matched = availableSections.filter((s) => /\b(competit|compar|different|positioning)\b/i.test(s));
-    return matched.length ? matched.slice(0, 2) : ["Competitive Landscape and Differentiation"];
+    const matched = availableSections.filter((s) => /\b(competit|compar|different|positioning|alternatives?)\b/i.test(s));
+    return matched.length ? matched.slice(0, 2) : ["Competitors"];
+  }
+  if (/\b(ownership|corporate transparency|legal entity)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\b(ownership|credibility|transparency)\b/i.test(s));
+    if (matched.length) return matched.slice(0, 2);
+  }
+  if (/\b(editorial|source quality|content transparency|publisher credibility)\b/.test(low)) {
+    const matched = availableSections.filter((s) => /\b(credibility|transparency|source quality)\b/i.test(s));
+    if (matched.length) return matched.slice(0, 2);
   }
   const words = low.split(/[^a-z0-9]+/).filter((w) => w.length >= 4);
   const scored = availableSections
@@ -1389,6 +1569,15 @@ export function buildObjectiveQuery(
     };
   }
   if (/\b(pricing|plans|tiers|billing|monetization|business model)\b/.test(low)) {
+    if (entity.entityType === "ad_funded_platform" || entity.entityType === "community_platform") {
+      return {
+        query: `${anchor} advertising business model monetization revenue`,
+        objectiveIds: [obj.id],
+        targetEntity: entity.name,
+        researchQuestion: q1,
+        intendedSourceCategory: "THIRD_PARTY_ANALYSIS",
+      };
+    }
     return {
       query: `${anchor} official pricing plans tiers business model`,
       objectiveIds: [obj.id],
@@ -1415,6 +1604,42 @@ export function buildObjectiveQuery(
       intendedSourceCategory: "THIRD_PARTY_REPORTING",
     };
   }
+  if (/\bstrengths?\b/.test(low)) {
+    return {
+      query: `${anchor} strengths advantages market reach capabilities`,
+      objectiveIds: [obj.id],
+      targetEntity: entity.name,
+      researchQuestion: q1,
+      intendedSourceCategory: "THIRD_PARTY_ANALYSIS",
+    };
+  }
+  if (/\bweaknesses?\b/.test(low)) {
+    return {
+      query: `${anchor} weaknesses criticisms user experience limitations`,
+      objectiveIds: [obj.id],
+      targetEntity: entity.name,
+      researchQuestion: q1,
+      intendedSourceCategory: "THIRD_PARTY_REPORTING",
+    };
+  }
+  if (/\bopportunit(?:y|ies)\b/.test(low)) {
+    return {
+      query: `${anchor} growth opportunities expansion partnerships monetization`,
+      objectiveIds: [obj.id],
+      targetEntity: entity.name,
+      researchQuestion: q1,
+      intendedSourceCategory: "THIRD_PARTY_ANALYSIS",
+    };
+  }
+  if (/\bthreats?\b/.test(low)) {
+    return {
+      query: `${anchor} competitors market threats risks challenges`,
+      objectiveIds: [obj.id],
+      targetEntity: entity.name,
+      researchQuestion: q1,
+      intendedSourceCategory: "THIRD_PARTY_REPORTING",
+    };
+  }
   const queryStop = new Set(["and", "for", "the", "with", "from", "made", "that", "this", "into", "over", "how", "what", "when", "where", "across", "their", "other"]);
   const cleanKeywords = obj.text
     .replace(/^[^:]{2,32}:\s*/, "")
@@ -1423,13 +1648,378 @@ export function buildObjectiveQuery(
     .filter((w) => w.length >= 3 && !queryStop.has(w.toLowerCase()))
     .slice(0, 6)
     .join(" ");
+  // Do not force the word "company" onto non-company entities or standalone custom topics
+  const prefix = entity.entityType === "ad_funded_platform" || entity.entityType === "community_platform" || entity.entityType === "individual"
+    ? anchor
+    : `${anchor}`;
   return {
-    query: `${anchor} company ${cleanKeywords || "overview"}`.trim(),
+    query: `${prefix} ${cleanKeywords || "overview"}`.trim(),
     objectiveIds: [obj.id],
     targetEntity: entity.name,
     researchQuestion: q1,
     intendedSourceCategory: "THIRD_PARTY_ANALYSIS",
   };
+}
+
+const RESEARCH_DIMENSION_RE =
+  /\b(founder|founders|history|origin|ownership|leadership|ceo|revenue|profit|pricing|plans?|tiers?|monetiz|advertising|ads?|users?|daily|monthly|traffic|audience|reach|competitor|alternative|strength|weakness|opportunit|threat|swot|brand|logo|visual|voice|messaging|positioning|product|feature|capability|workflow|review|reputation|trust|security|privacy|moderation|community|editorial|policy|governance|funding|valuation|acquisition|partnership|roadmap|growth|market|strategy|risk|limitation|controvers|tech|stack|api|seo|ai|search|wiki|creator|subscriber|engagement|churn|retention|comparison|compare|analysis|overview|summary)\b/i;
+
+/**
+ * Detects materially ambiguous or seemingly unrelated custom user objectives (e.g., "Michael Jordan"
+ * entered for Fandom) BEFORE spending API credits, returning structured clarification options so AWRA
+ * never silently assumes a corporate relationship or fabricates links.
+ */
+export function detectAmbiguousObjectives(
+  objectives: ResearchObjective[],
+  primaryEntity: TargetEntity,
+): ObjectiveClarification[] {
+  const entityTerms = new Set(
+    [
+      primaryEntity.name.toLowerCase(),
+      primaryEntity.domain.toLowerCase(),
+      primaryEntity.domain.split(".")[0]?.toLowerCase() ?? "",
+      ...(primaryEntity.parent ? [primaryEntity.parent.toLowerCase()] : []),
+      ...primaryEntity.terms.map((t) => t.toLowerCase()),
+    ].filter((t) => t.length >= 2),
+  );
+  const clarifications: ObjectiveClarification[] = [];
+
+  for (const obj of objectives) {
+    if (obj.removed || obj.source !== "user_added") continue;
+    const raw = obj.text
+      .replace(/^(?:Primary Focus|Special Interest|User Objective|Additional Objective|Named Competitors):\s*/i, "")
+      .trim();
+    if (!raw || raw.length < 3 || raw.length > 65) continue;
+    // Skip already clarified objectives (containing explicit relationship phrasing)
+    if (/\b(presence on|coverage on|wiki page|separately|independent topic|relationship with|confirmed)\b/i.test(raw)) continue;
+    // Skip normal research dimension questions (e.g. "Users daily", "Founders and history", "Ad revenue")
+    if (RESEARCH_DIMENSION_RE.test(raw)) continue;
+
+    const words = raw.split(/\s+/).filter(Boolean);
+    if (words.length > 4) continue;
+    const rawLow = raw.toLowerCase();
+    const mentionsEntity = [...entityTerms].some((t) => rawLow.includes(t));
+    if (mentionsEntity) continue;
+
+    // Short standalone topic / proper noun with no stated relationship to the target entity -> ask clarification!
+    const isWikiOrCommunity =
+      primaryEntity.entityType === "ad_funded_platform" || primaryEntity.entityType === "community_platform";
+    const suggestedInterpretations = isWikiOrCommunity
+      ? [
+          `Investigate ${raw}'s presence and community coverage on ${primaryEntity.name}`,
+          `Analyse a specific ${raw} wiki page on ${primaryEntity.name}`,
+          `Research ${raw} separately as an independent topic`,
+          `Investigate any documented relationship between ${raw} and ${primaryEntity.name}`,
+        ]
+      : [
+          `Investigate how ${primaryEntity.name} relates to or covers ${raw}`,
+          `Research ${raw} separately as an independent topic`,
+          `Compare ${primaryEntity.name} with ${raw}`,
+        ];
+    clarifications.push({
+      objectiveId: obj.id,
+      objectiveText: raw,
+      reason: `"${raw}" does not specify its relationship to ${primaryEntity.name}. Clarify intent before running so AWRA does not assume an unintended corporate connection.`,
+      suggestedInterpretations,
+      confirmed: false,
+    });
+  }
+  return clarifications;
+}
+
+/** Entity-type-aware adaptation of mode objectives so non-SaaS entities never get irrelevant SaaS pricing prompts. */
+function entityAdaptedModeObjectives(mode: ModeId, entityType: EntityType, def: ModeDef): string[] {
+  if (mode === "swot") {
+    if (entityType === "ad_funded_platform" || entityType === "community_platform") {
+      return [
+        "Entity Context: Platform identity, scale, advertising-funded media/community model, and market role",
+        "Strengths: Audience reach, organic search visibility, community-contributed content library, and brand recognition",
+        "Weaknesses: Heavy advertising load, reader UX complaints, content moderation challenges, and volunteer editor friction",
+        "Opportunities: Advertiser targeting, owned editorial/entertainment partnerships, international audience growth, and UX improvements",
+        "Threats: Independent wiki forks, search/AI-overview traffic erosion, ad-blocker adoption, and rival community platforms",
+        "Strategic Implications: Cross-quadrant synthesis balancing monetization against community retention",
+        "Strengths: Network effects across entertainment/gaming communities and advertiser scale",
+        "Weaknesses: Dependence on volunteer contributors and variable article quality across wikis",
+        "Opportunities: First-party audience data, video/sponsorship formats, and creator/community tooling",
+        "Threats: Algorithm shifts on major search engines and rising privacy restrictions on ad targeting",
+      ];
+    }
+    if (entityType === "media_publisher" || entityType === "publication") {
+      return [
+        "Entity Context: Editorial mandate, ownership, publishing model, and audience positioning",
+        "Strengths: Editorial authority, archival depth, institutional reputation, and source credibility",
+        "Weaknesses: Monetization pressure, paywall/ad UX trade-offs, and legacy publishing constraints",
+        "Opportunities: Licensing for education/enterprise, multimedia formats, and direct subscriber relationships",
+        "Threats: AI answer engines reducing referral traffic, free reference alternatives, and advertising volatility",
+        "Strategic Implications: Balancing editorial independence with sustainable digital distribution",
+        "Strengths: Fact-checking standards, named contributors, and long-standing brand trust",
+        "Weaknesses: Content update cadence or narrow reach compared to real-time social platforms",
+      ];
+    }
+    if (entityType === "ecommerce_business") {
+      return [
+        "Entity Context: Storefront identity, product categories, and retail positioning",
+        "Strengths: Product assortment, brand trust, pricing competitiveness, and fulfillment capabilities",
+        "Weaknesses: Shipping/return friction, customer support complaints, or narrow catalog depth",
+        "Opportunities: Category expansion, loyalty/repeat purchase loops, and omnichannel reach",
+        "Threats: Marketplace giants, price competition, customer acquisition costs, and supply-chain pressure",
+        "Strategic Implications: Strengthening differentiation and conversion economics",
+      ];
+    }
+    if (entityType === "government_organization" || entityType === "educational_institution" || entityType === "nonprofit") {
+      return [
+        "Entity Context: Public mission, institutional mandate, governance, and constituency served",
+        "Strengths: Institutional authority, public trust, open programs/resources, and stakeholder reach",
+        "Weaknesses: Funding constraints, accessibility or usability barriers, and slow operational updates",
+        "Opportunities: Digital service modernization, institutional partnerships, and broader public access",
+        "Threats: Budget/funding volatility, misinformation, technological disruption, and shifting policy priorities",
+        "Strategic Implications: Sustaining public impact and operational resilience",
+      ];
+    }
+  }
+
+  if (mode === "business_model" || mode === "company_profile" || mode === "website_summary") {
+    if (entityType === "ad_funded_platform" || entityType === "community_platform") {
+      return def.objectives.map((o) =>
+        /pricing structure|subscription plans|free plan|seat|credit|quota/i.test(o)
+          ? "Monetization & Community Model: Advertising revenue, sponsorships, audience reach, and volunteer/community contributions"
+          : o,
+      );
+    }
+    if (entityType === "media_publisher" || entityType === "publication") {
+      return def.objectives.map((o) =>
+        /pricing structure|subscription plans|free plan|saas|workflow|credit|quota/i.test(o)
+          ? "Editorial & Publishing Model: Editorial standards, content verification, subscriptions/advertising mix, and readership"
+          : o,
+      );
+    }
+    if (entityType === "government_organization" || entityType === "educational_institution" || entityType === "nonprofit") {
+      return def.objectives.filter((o) => !/pricing|subscription|monetization|enterprise terms|unit economics/i.test(o));
+    }
+  }
+
+  if (mode === "trust" && (entityType === "media_publisher" || entityType === "publication" || entityType === "ad_funded_platform")) {
+    return [
+      "Website Ownership: Legal owner, parent organization, corporate structure, and accountable editors/operators",
+      "Publisher Credibility: Editorial standards, fact-checking policies, institutional standing, and historical track record",
+      "Content Transparency: Author attribution, revision/update dates, editorial vs user-generated labeling, and corrections policy",
+      "Source Quality: Citation practices, primary-source verification, and reliability across subject areas",
+      "Commercial Disclosures: Advertising, sponsorships, affiliate links, and paid-subscription transparency",
+      "Security Indicators: HTTPS delivery, published privacy/data policies, and verifiable trust disclosures",
+      "Reputation: Independent third-party assessments, press coverage, and public criticisms",
+      "Risks and Limitations: Documented content-quality risks, bias/moderation gaps, and verification boundaries",
+    ];
+  }
+
+  return def.objectives;
+}
+
+/** Entity-adapted search queries ensuring full mode coverage even on Quick depth (2 searches). */
+function entityAdaptedQueries(
+  mode: ModeId,
+  entityType: EntityType,
+  def: ModeDef,
+  anchor: string,
+  otherAnchor: string,
+  domainOrName: string,
+  shortInstruction: string,
+): string[] {
+  if (mode === "swot") {
+    if (entityType === "ad_funded_platform" || entityType === "community_platform") {
+      return [
+        `${anchor} platform strengths audience reach weaknesses ad load community criticisms`,
+        `${anchor} growth opportunities advertising strategy competitors wiki alternatives threats`,
+        `${anchor} business model revenue moderation reader experience`,
+        `${anchor} independent analysis wiki forks search traffic AI threats`,
+        `${anchor} company ownership acquisitions recent strategic developments`,
+      ];
+    }
+    if (entityType === "media_publisher" || entityType === "publication") {
+      return [
+        `${anchor} editorial strengths credibility weaknesses criticisms monetization`,
+        `${anchor} growth opportunities digital strategy competitors AI search threats`,
+        `${anchor} ownership business model readership analysis`,
+        `${anchor} independent reviews reputation challenges`,
+        `${anchor} recent developments partnerships strategy`,
+      ];
+    }
+    if (entityType === "ecommerce_business") {
+      return [
+        `${anchor} strengths product catalog weaknesses customer complaints shipping`,
+        `${anchor} growth opportunities expansion competitors marketplace threats`,
+        `${anchor} business model pricing customer reviews`,
+        `${anchor} market risks supply chain competitive pressure`,
+      ];
+    }
+    if (entityType === "government_organization" || entityType === "educational_institution" || entityType === "nonprofit") {
+      return [
+        `${anchor} mission programs strengths challenges limitations`,
+        `${anchor} strategic opportunities partnerships funding risks threats`,
+        `${anchor} governance transparency impact public reception`,
+      ];
+    }
+  }
+
+  if (mode === "trust" && (entityType === "media_publisher" || entityType === "publication" || entityType === "ad_funded_platform")) {
+    return [
+      `${anchor} ownership publisher credibility editorial standards fact checking`,
+      `${anchor} reliability accuracy independent reviews criticisms reputation`,
+      `${anchor} privacy policy commercial disclosures advertising transparency`,
+      `${anchor} controversies source quality limitations analysis`,
+      `${anchor} security disclosures governance leadership`,
+    ];
+  }
+
+  if ((mode === "company_profile" || mode === "website_summary" || mode === "business_model") && (entityType === "ad_funded_platform" || entityType === "community_platform")) {
+    return [
+      `${anchor} overview ownership history audience reach platform`,
+      `${anchor} advertising business model monetization community moderation`,
+      `${anchor} user experience criticisms competitors alternatives`,
+      `${anchor} recent news acquisitions strategic developments`,
+      `${anchor} independent analysis reputation limitations`,
+    ];
+  }
+
+  return def.queries
+    .map((q) =>
+      q
+        .replace(/\{e\}/g, anchor)
+        .replace(/\{s\}/g, anchor)
+        .replace(/\{d\}/g, domainOrName)
+        .replace(/\{o\}/g, otherAnchor)
+        .replace(/\{q\}/g, shortInstruction || "overview capabilities")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+    .filter((q) => !q.includes("{o}") && (!otherAnchor ? !/\s+vs\s+$/i.test(q) : true));
+}
+
+/** Derives question-driven custom report sections from the user's actual prompt instead of forcing a generic template. */
+function deriveCustomResearchSections(instruction: string, entity: TargetEntity, depth: DepthId): string[] {
+  const clean = instruction.trim();
+  if (!clean) {
+    return depth === "quick"
+      ? ["Entity and Offering Context", "Key Public Findings", "Independent Perspectives", "Limitations and Conclusion"]
+      : ["Entity and Offering Context", "Core Offerings and Capabilities", "Independent Perspectives", "Comparative Context", "Limitations and Conclusion"];
+  }
+  // Split multi-part custom questions cleanly on newlines, semicolons, or question marks
+  const clauses = clean
+    .split(/[;\n?]+|\band\b(?=\s+(?:how|what|who|why|when|compare|analyze|analyse|identify|evaluate))/i)
+    .map((c) => c.trim().replace(/^[•\-*\d.)\s]+/, "").replace(/[.?!]+$/, "").trim())
+    .filter((c) => c.length >= 4 && c.length <= 90);
+
+  const customHeadings: string[] = [];
+  for (const clause of clauses.slice(0, depth === "quick" ? 2 : depth === "standard" ? 4 : 5)) {
+    const titled = clause[0].toUpperCase() + clause.slice(1);
+    if (!customHeadings.some((h) => h.toLowerCase() === titled.toLowerCase())) {
+      customHeadings.push(titled);
+    }
+  }
+  const base = [
+    `${entity.name} Context and Overview`,
+    ...(customHeadings.length ? customHeadings : ["Direct Findings on Research Objective"]),
+    ...(depth !== "quick" ? ["Supporting Metrics and Documented Evidence"] : []),
+    "Independent Evidence and Perspectives",
+    ...(depth !== "quick" ? ["Comparative Context and Implications"] : []),
+    ...(depth === "deep" ? ["Operational Constraints, Risks, and Trade-Offs"] : []),
+    "Conclusion and Evidence Limitations",
+  ];
+  return base;
+}
+
+/**
+ * Selects mode-specific sections cleanly by depth WITHOUT ever silently slicing off mandatory categories
+ * (e.g. SWOT ALWAYS retains all 4 quadrants + Matrix + Strategic Implications + Conclusion on Quick/Standard/Deep).
+ */
+function selectModeSections(mode: ModeId, entity: TargetEntity, def: ModeDef, depth: DepthId, instruction: string): string[] {
+  const entityType = entity.entityType ?? "company";
+
+  if (mode === "swot") {
+    // All 4 SWOT categories + Matrix + Strategic Implications + Conclusion are mandatory at every depth!
+    return [...def.sections];
+  }
+  if (mode === "custom") {
+    return deriveCustomResearchSections(instruction, entity, depth);
+  }
+  if (mode === "brand") {
+    if (depth === "quick") {
+      return [
+        "Brand Overview and Identity Architecture",
+        "History and Evolution",
+        "Visual Identity",
+        "Voice and Messaging",
+        "Market Positioning",
+        "Customer Perception",
+        "Strategic Assessment",
+      ];
+    }
+    return depth === "standard" ? def.sections.slice(0, 10) : [...def.sections];
+  }
+  if (mode === "company_profile") {
+    if (entityType === "individual") {
+      return ["Public Profile Overview", "Background and Experience", "Public Work and Projects", "Independent References", "Conclusion"];
+    }
+    if (depth === "quick") {
+      return [
+        "Company Overview",
+        "Founders and History",
+        "Products and Services",
+        "Business Model",
+        "Competitors",
+        "Conclusion",
+      ];
+    }
+    return depth === "standard" ? def.sections.slice(0, 9) : [...def.sections];
+  }
+  if (mode === "product_pricing") {
+    const base =
+      entityType === "ad_funded_platform" || entityType === "nonprofit" || entityType === "government_organization"
+        ? def.sections.map((s) => (s === "Pricing and Commercial Model" ? "Access and Monetization Model" : s))
+        : def.sections;
+    if (depth === "quick") {
+      return [
+        base[0], // Product Overview
+        base[2], // Features and Capabilities
+        base[3], // Pricing / Commercial Model
+        base[5], // Strengths
+        base[6], // Limitations
+        base[7], // Alternatives
+        base[8], // Overall Assessment
+      ];
+    }
+    return depth === "standard" ? base.slice(0, 9) : [...base];
+  }
+  if (mode === "competitor") {
+    const omitPricing = ["ad_funded_platform", "community_platform", "government_organization", "nonprofit"].includes(entityType);
+    const filtered = omitPricing ? def.sections.filter((s) => s !== "Pricing Comparisons") : def.sections;
+    if (depth === "quick") {
+      return filtered.slice(0, Math.min(7, filtered.length));
+    }
+    return depth === "standard" ? filtered.slice(0, 8) : [...filtered];
+  }
+  if (mode === "trust") {
+    if (depth === "quick") {
+      return [
+        "Website Ownership",
+        "Publisher Credibility",
+        "Content Transparency",
+        "Reputation",
+        "Risks and Limitations",
+        "Overall Assessment",
+      ];
+    }
+    return [...def.sections];
+  }
+
+  // Remaining modes (website_summary, comparison, business_model, positioning, tech_stack, personal_profile)
+  let picked = def.sections.slice(0, SECTION_TARGETS[depth]);
+  if (
+    mode === "website_summary" &&
+    ["ad_funded_platform", "community_platform", "government_organization", "educational_institution", "nonprofit"].includes(entityType)
+  ) {
+    picked = picked.map((s) => (s === "Pricing and Access Model" ? "Monetization and Access Model" : s));
+  }
+  return picked;
 }
 
 function classifyQuerySourceCategory(query: string): SourceOwnershipCategory {
@@ -1495,8 +2085,8 @@ export function resolveReportLengthSpec(length?: ReportLengthId, customLength?: 
 /** Deterministic plan builder. Zero AI calls are spent generating objectives, queries, or sections. */
 export function buildPlan(
   req: RequestInput,
-  entityHint?: { org?: string; title?: string; h1?: string; profileName?: string },
-  extraEntityHints?: Record<string, { org?: string; title?: string; h1?: string; profileName?: string }>,
+  entityHint?: { org?: string; title?: string; h1?: string; profileName?: string; description?: string; snippet?: string },
+  extraEntityHints?: Record<string, { org?: string; title?: string; h1?: string; profileName?: string; description?: string; snippet?: string }>,
 ): Plan {
   const def = modeDef(req.mode);
   const a = req.answers ?? {};
@@ -1511,16 +2101,20 @@ export function buildPlan(
     return resolveEntityInfo(siteUrl, hint?.org, hint?.title, {
       h1: hint?.h1,
       profileName: hint?.profileName,
+      description: hint?.description,
+      snippet: hint?.snippet,
       userSubject: idx === 0 && userSubject ? userSubject : undefined,
     });
   });
 
   const primaryEntity = targetEntities[0];
   const secondEntity = targetEntities[1] ?? null;
+  const primaryEntityType: EntityType = primaryEntity.entityType ?? "company";
   const suggestedMode = detectProfileSuggestion(sites, req.mode);
 
   const instruction = (req.question || a.objective || "").trim();
-  const baseObjectives = def.objectives.slice(0, OBJECTIVE_TARGETS[depth]);
+  const modeObjectivesPool = entityAdaptedModeObjectives(req.mode, primaryEntityType, def);
+  const baseObjectives = modeObjectivesPool.slice(0, OBJECTIVE_TARGETS[depth]);
   const topics: string[] = [];
   if (instruction) topics.push(`Primary Focus: ${instruction}`);
   topics.push(...baseObjectives);
@@ -1598,18 +2192,15 @@ export function buildPlan(
       ),
     ];
   } else {
-    queries = def.queries
-      .map((q) =>
-        q
-          .replace(/\{e\}/g, anchor)
-          .replace(/\{s\}/g, anchor)
-          .replace(/\{d\}/g, primaryEntity.isPlatformHosted ? primaryEntity.name : primaryEntity.domain)
-          .replace(/\{o\}/g, otherAnchor)
-          .replace(/\{q\}/g, shortInstruction || "overview features pricing")
-          .replace(/\s+/g, " ")
-          .trim(),
-      )
-      .filter((q) => !q.includes("{o}") && (!secondEntity ? !/\s+vs\s+$/i.test(q) : true));
+    queries = entityAdaptedQueries(
+      req.mode,
+      primaryEntityType,
+      def,
+      anchor,
+      otherAnchor,
+      primaryEntity.isPlatformHosted ? primaryEntity.name : primaryEntity.domain,
+      shortInstruction,
+    );
   }
 
   // If a business/commercial mode was chosen for a personal profile, NEVER query the hosting platform's business model!
@@ -1646,7 +2237,7 @@ export function buildPlan(
   const chosenLength: ReportLengthId | undefined = req.reportLength
     ?? (a.detail ? (a.detail.toLowerCase() as ReportLengthId) : undefined);
   const lengthSpec = resolveReportLengthSpec(chosenLength, req.customLength);
-  let plannedSections = def.sections.slice(0, SECTION_TARGETS[depth]);
+  let plannedSections = selectModeSections(req.mode, primaryEntity, def, depth, instruction);
   if (sites.length > 1 && relationship === "compare" && !plannedSections.some((s) => /compar/i.test(s))) {
     plannedSections = [...plannedSections.slice(0, Math.max(3, plannedSections.length - 1)), "Side-by-Side Comparison Matrix"];
   }
@@ -1661,7 +2252,7 @@ export function buildPlan(
       source: isUserPromptTopic ? "user_added" : "mode_default",
       priority: isUserPromptTopic || idx < 3 ? "high" : idx < 7 ? "medium" : "low",
       removed: false,
-      questions: questionsForObjective(text, primaryEntity.name),
+      questions: questionsForObjective(text, primaryEntity.name, primaryEntityType),
       sectionMapping: mapObjectiveToSections(text, plannedSections),
     };
   });
@@ -1678,7 +2269,7 @@ export function buildPlan(
         source: o.source ?? ("user_added" as const),
         priority: o.priority ?? ("high" as const),
         removed: o.removed ?? false,
-        questions: o.questions?.length ? o.questions : questionsForObjective(o.text, primaryEntity.name),
+        questions: o.questions?.length ? o.questions : questionsForObjective(o.text, primaryEntity.name, primaryEntityType),
         sectionMapping: o.sectionMapping?.length ? o.sectionMapping : mapObjectiveToSections(o.text, plannedSections),
       })) ??
       (e.topics ?? []).map((t, i) => ({
@@ -1687,7 +2278,7 @@ export function buildPlan(
         source: "user_added" as const,
         priority: "high" as const,
         removed: false,
-        questions: questionsForObjective(t, primaryEntity.name),
+        questions: questionsForObjective(t, primaryEntity.name, primaryEntityType),
         sectionMapping: mapObjectiveToSections(t, plannedSections),
       }))
     ).filter((o) => !o.removed && !removedSet.has(o.id));
@@ -1714,7 +2305,7 @@ export function buildPlan(
             source: incoming.text !== prev.text ? "user_edited" : (incoming.source ?? prev.source),
             priority: incoming.priority ?? prev.priority,
             removed: Boolean(incoming.removed) || removedSet.has(existingId),
-            questions: incoming.questions?.length ? incoming.questions : questionsForObjective(incoming.text, primaryEntity.name),
+            questions: incoming.questions?.length ? incoming.questions : questionsForObjective(incoming.text, primaryEntity.name, primaryEntityType),
             sectionMapping: incoming.sectionMapping?.length ? incoming.sectionMapping : mapObjectiveToSections(incoming.text, plannedSections),
           });
         } else if (!incoming.removed && !removedSet.has(incoming.id)) {
@@ -1725,7 +2316,7 @@ export function buildPlan(
             source: incoming.source && incoming.source !== "mode_default" ? incoming.source : "user_added",
             priority: incoming.priority ?? "high",
             removed: false,
-            questions: incoming.questions?.length ? incoming.questions : questionsForObjective(incoming.text, primaryEntity.name),
+            questions: incoming.questions?.length ? incoming.questions : questionsForObjective(incoming.text, primaryEntity.name, primaryEntityType),
             sectionMapping: incoming.sectionMapping?.length ? incoming.sectionMapping : mapObjectiveToSections(incoming.text, plannedSections),
           });
           byNorm.set(normalizeTopicKey(incoming.text), id);
@@ -1758,7 +2349,7 @@ export function buildPlan(
           source: "user_added",
           priority: "high",
           removed: false,
-          questions: questionsForObjective(t, primaryEntity.name),
+          questions: questionsForObjective(t, primaryEntity.name, primaryEntityType),
           sectionMapping: mapObjectiveToSections(t, plannedSections),
         });
         byNorm.set(nk, id);
@@ -1778,7 +2369,7 @@ export function buildPlan(
           source: "user_added",
           priority: "high",
           removed: false,
-          questions: questionsForObjective(added, primaryEntity.name),
+          questions: questionsForObjective(added, primaryEntity.name, primaryEntityType),
           sectionMapping: mapObjectiveToSections(added, plannedSections),
         });
         byNorm.set(nk, id);
@@ -1803,7 +2394,7 @@ export function buildPlan(
           source: "user_added",
           priority: "high",
           removed: false,
-          questions: questionsForObjective(text, primaryEntity.name),
+          questions: questionsForObjective(text, primaryEntity.name, primaryEntityType),
           sectionMapping: mapObjectiveToSections(text, plannedSections),
         });
       } else if (
@@ -1820,7 +2411,7 @@ export function buildPlan(
           source: "user_added",
           priority: "high",
           removed: false,
-          questions: questionsForObjective(text, primaryEntity.name),
+          questions: questionsForObjective(text, primaryEntity.name, primaryEntityType),
           sectionMapping: mapObjectiveToSections(text, plannedSections),
         });
       }
@@ -1895,8 +2486,11 @@ export function buildPlan(
     plannedQueries.push(pq);
   };
 
-  // 1. User-added high-priority objectives get explicit targeted queries first
+  // 1. User-added high-priority objectives get explicit targeted queries first (only when non-ambiguous OR when budget > 2 so core SWOT/mode queries aren't crowded out on Quick depth!)
+  const objectiveClarifications = detectAmbiguousObjectives(activeObjectives, primaryEntity);
+  const ambiguousIds = new Set(objectiveClarifications.map((c) => c.objectiveId).filter(Boolean));
   for (const obj of activeObjectives.filter((o) => o.source === "user_added")) {
+    if (ambiguousIds.has(obj.id) && b.searches <= 2) continue;
     pushPlanned(buildObjectiveQuery(obj, primaryEntity));
   }
 
@@ -1971,6 +2565,8 @@ export function buildPlan(
     urlRelationship: sites.length > 1 ? relationship : undefined,
     targetSubject: userSubject || primaryEntity.name,
     targetEntities,
+    entityProfileSummary: `${entityTypeLabel(primaryEntityType)} (${primaryEntity.domain})`,
+    ...(objectiveClarifications.length ? { objectiveClarifications } : {}),
     suggestedMode,
     topics: activeTopics,
     objectives: mergedObjectives.slice(0, 40),

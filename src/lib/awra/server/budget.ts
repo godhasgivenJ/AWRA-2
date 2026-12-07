@@ -38,8 +38,19 @@ export class Budget {
   cachedSearchReuses = 0;
   cachedPageReuses = 0;
   availabilityChecks = 0;
+  providerFailuresUsed: Record<string, number> = {};
   estInputTokens = 0;
   reportedUsage = { input: 0, output: 0, total: 0 };
+  researchProviders = {
+    tavilySearches: 0,
+    firecrawlSearches: 0,
+    nativeFetchReads: 0,
+    cheerioExtractions: 0,
+    jinaReaderExtractions: 0,
+    firecrawlExtractions: 0,
+    failedPageReads: 0,
+    externalExtractionFallbacks: 0,
+  };
   warnings: string[] = [];
   private ctl = new AbortController();
   private startedAt = Date.now();
@@ -99,6 +110,9 @@ export class Budget {
   recordCachedSearch() { this.cachedSearchReuses++; }
   recordCachedPage() { this.cachedPageReuses++; }
   recordAvailabilityCheck() { this.availabilityChecks++; }
+  recordProviderFailure(provider: string) {
+    this.providerFailuresUsed[provider] = (this.providerFailuresUsed[provider] ?? 0) + 1;
+  }
   addEstimatedTokens(chars: number) { this.estInputTokens += Math.ceil(chars / 4); }
   addUsage(u?: { input?: number; output?: number; total?: number }) {
     if (!u) return;

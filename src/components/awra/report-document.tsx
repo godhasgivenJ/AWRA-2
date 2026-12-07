@@ -1,8 +1,35 @@
 "use client";
 import { ArrowDown, ArrowUp, Eye, EyeOff, Loader2, RotateCw, Sparkles, Trash2 } from "lucide-react";
 import { Fragment, useState } from "react";
-import { bulletsFromText, addBlock, citesOf, flagsFor, FONTS, isEvidenceOnlyReport, removeBlock, removeSection, moveSection, renameSection, safeHref, setBlock, setCell, setFinding, setSummary, setTitle, STATUS_LABEL, STATUS_MARK, TEMPLATES, toggleHidden, worstStatus, type DocData, type DocStyle } from "@/lib/awra/doc";
-import { formatSourceTitle } from "@/lib/awra/export";
+import {
+  bulletsFromText,
+  addBlock,
+  citesOf,
+  flagsFor,
+  FONTS,
+  inlineCaveatsForClaims,
+  isEvidenceOnlyReport,
+  materialUncertaintyNotes,
+  removeBlock,
+  removeSection,
+  moveSection,
+  renameSection,
+  resolveReportAppearance,
+  safeHref,
+  setBlock,
+  setCell,
+  setFinding,
+  setSummary,
+  setTitle,
+  STATUS_LABEL,
+  STATUS_MARK,
+  TEMPLATES,
+  toggleHidden,
+  worstStatus,
+  type DocData,
+  type DocStyle,
+} from "@/lib/awra/doc";
+import { buildTocEntries, defaultExportOptions, formatAiDiagnosticsLines, formatSourceTitle } from "@/lib/awra/export";
 import { BUDGETS } from "@/lib/awra/modes";
 import type { Block, Report } from "@/lib/awra/schema";
 
@@ -35,15 +62,20 @@ function Cites({ ns, p }: { ns: number[]; p: Pick<Props, "onCite" | "activeN" | 
 }
 
 function Marks({ r, d, ids, edited }: { r: Report; d: DocData; ids: string[]; edited?: boolean }) {
-  const f = flagsFor(r, d.excluded, ids, edited); const st = worstStatus(r, ids); const userEdited = ids.some((id) => r.claims.find((c) => c.id === id)?.userEdited);
+  const f = flagsFor(r, d.excluded, ids, edited);
+  const st = worstStatus(r, ids);
+  const userEdited = ids.some((id) => r.claims.find((c) => c.id === id)?.userEdited);
+  const caveats = inlineCaveatsForClaims(r, ids, d.excluded);
   if (!ids.length) return null;
   return (
-    <span className="ml-1.5 select-none whitespace-nowrap text-[0.72em] opacity-65">
+    <span className="ml-1.5 select-none text-[0.74em] opacity-70">
       {st && <span title={STATUS_LABEL[st]}>{STATUS_MARK[st]}</span>}
       {userEdited && <span title={STATUS_LABEL.USER_EDITED} className="ml-0.5">{STATUS_MARK.USER_EDITED}</span>}
+      {caveats.length > 0 && (
+        <span className="ml-1 italic text-[#7c3d0c]">({caveats.join("; ")})</span>
+      )}
       {f.edited && <span title="Edited: cited sources may no longer support this text" className="ml-0.5">· edited, recheck citations</span>}
-      {f.excludedAll && <span className="ml-0.5 text-red-600">· all sources excluded: unsupported</span>}
-      {f.excludedSome && <span className="ml-0.5">· some sources excluded</span>}
+      {f.excludedSome && !f.excludedAll && <span className="ml-0.5">· some sources excluded</span>}
     </span>
   );
 }
@@ -177,6 +209,10 @@ export function ReportDocument(p: Props) {
   const retrieved = r.sources.filter((s) => s.completeness !== "search_snippet_only").length;
   const evidenceOnly = isEvidenceOnlyReport(r);
   const aiBudget = BUDGETS[r.depth]?.aiAttempts ?? 3;
+  const appearance = resolveReportAppearance(style);
+  const tocEntries = buildTocEntries(d, defaultExportOptions(style));
+  const unattributedCaveats = materialUncertaintyNotes(r, appearance);
+  const diagLines = appearance.includeAiDiagnostics ? formatAiDiagnosticsLines(r) : [];
   let visibleCounter = 0;
   return (
     <article id="report-doc" style={vars} className="mx-auto max-w-[50rem] rounded-md px-6 py-10 shadow-xl shadow-black/20 ring-1 ring-black/10 sm:px-11 sm:py-12">
@@ -263,9 +299,9 @@ export function ReportDocument(p: Props) {
           )}
         </div>
       )}
-      {style.showToc && visible.length > 0 && (
+      {style.showToc && visible.length > 1 && (
         <nav aria-label="Table of contents" className="mt-6 rounded-md bg-black/[0.025] p-3.5 text-[0.88em]"><p className="font-semibold">Contents</p>
-          <ol className="mt-1.5 grid gap-x-6 gap-y-1 pl-5 list-decimal sm:grid-cols-2">{visible.map((s, idx) => <li key={s.id}><a href={`#section-${idx + 1}`} className="hover:underline" style={{ color: "var(--doc-accent)" }}>{s.heading}</a></li>)}</ol></nav>)}
+          <ol className="mt-1.5 grid gap-x-6 gap-y-1 pl-5 list-decimal sm:grid-cols-2">{tocEntries.map((entry) => <li key={entry.id}><a href={`#${entry.id}`} className="hover:underline" style={{ color: "var(--doc-accent)" }}>{entry.label}</a></li>)}</ol></nav>)}
       {style.showSummary && (r.executiveSummary.text || editing) && (
         <section id="sec-summary" className="mt-8 scroll-mt-6"><h2 className="text-[1.3em] font-semibold">Executive summary</h2>
           {editing ? <Auto label="Executive summary" value={r.executiveSummary.text} onChange={(v) => p.commit(setSummary(d, v), "summary")} />
@@ -279,25 +315,48 @@ export function ReportDocument(p: Props) {
         const anchorNum = !isHid ? ++visibleCounter : i + 1;
         return <Section key={s.id} s={s} i={i} anchorNum={anchorNum} p={p} />;
       })}
-      {r.conflicts.length > 0 && (
-        <section className="mt-9"><h2 className="text-[1.3em] font-semibold">Conflicting information</h2>
+      {unattributedCaveats.length > 0 && (
+        <div className="mt-8 space-y-1.5 rounded-md border-l-4 border-amber-600 bg-amber-50/85 px-4 py-3 text-[0.88em] text-[#3b2506]">
+          {unattributedCaveats.map((note, idx) => (
+            <p key={idx} className="leading-relaxed">
+              <strong>Evidence note: </strong>
+              {note}
+            </p>
+          ))}
+        </div>
+      )}
+      {appearance.includeConflictingInformation && r.conflicts.length > 0 && (
+        <section id="sec-conflicts" className="mt-9 scroll-mt-6"><h2 className="text-[1.3em] font-semibold">Conflicting information</h2>
           {r.conflicts.map((c) => <div key={c.id} className="mt-2.5"><p className="font-medium">{c.topic}</p>
             <ul className="mt-1 list-disc space-y-1 pl-6">{c.values.map((v, k) => <li key={k}>{v.value}<Cites ns={[r.sources.find((s) => s.id === v.sourceId)?.n ?? 0].filter(Boolean)} p={{ ...cp, key: true }} /> <span className="opacity-60">({v.date ? `published ${v.date.slice(0, 10)}` : `accessed ${v.accessDate.slice(0, 10)}`})</span></li>)}</ul>
             <p className="mt-1 text-[0.84em] opacity-70">{c.note}</p></div>)}</section>)}
-      {r.missingInformation.length > 0 && <section className="mt-9"><h2 className="text-[1.3em] font-semibold">Missing information</h2><ul className="mt-1.5 list-disc space-y-1 pl-6">{r.missingInformation.map((m, i) => <li key={i}>{m}</li>)}</ul></section>}
-      <section id="sec-limitations" className="mt-9 scroll-mt-6"><h2 className="text-[1.3em] font-semibold">Research limitations</h2><ul className="mt-1.5 list-disc space-y-1 pl-6">{r.limitations.map((m, i) => <li key={i}>{m}</li>)}</ul></section>
-      <section id="sec-transparency" className="mt-9 scroll-mt-6"><h2 className="text-[1.3em] font-semibold">Research transparency</h2>
-        <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-5 gap-y-1 text-[0.88em]">
-          <dt className="opacity-60">Websites</dt><dd>{r.websites.join(", ")}</dd>
-          <dt className="opacity-60">Research date</dt><dd>{r.researchDate.slice(0, 10)}</dd>
-          <dt className="opacity-60">Analysis status</dt><dd>{evidenceOnly ? "Evidence-only partial (AI synthesis pending)" : r.status === "partial" ? "Partial analysis" : "Complete"}</dd>
-          <dt className="opacity-60">Sources collected</dt><dd>{r.sources.length} ({retrieved} read in full or part, {r.sources.length - retrieved} search snippets only)</dd>
-          <dt className="opacity-60">Pages retrieved</dt><dd>{r.usage.pagesRetrieved} of {r.usage.used.page ?? 0} attempted</dd>
-          <dt className="opacity-60">Provider usage</dt><dd>{r.usage.used.search ?? 0} searches · {r.usage.used.ai ?? 0} AI attempts{r.usage.aiAttempts.length ? ` (${r.usage.aiAttempts.map((a) => `${a.provider}${a.model ? `/${a.model}` : ""}${a.ok ? "" : ` failed${a.code ? `:${a.code}` : ""}`}`).join(", ")})` : ""} · tokens: {r.usage.reportedTokens || "not reported"}</dd>
-          <dt className="opacity-60">Evidence labels</dt><dd>{(["SUPPORTED", "CORROBORATED", "SOURCE_REPORTED", "CONFLICTING", "INFERENCE", "UNVERIFIED"] as const).map((k) => `${STATUS_LABEL[k]} ${r.claims.filter((c) => c.status === k).length}`).join(" · ")}{r.claims.some((c) => c.userEdited) ? ` · User edited ${r.claims.filter((c) => c.userEdited).length}` : ""}</dd>
-        </dl>
-        <p className="mt-1.5 text-[0.78em] opacity-65">Labels describe how evidence was found; they are not confidence scores. Incomplete research is not presented as comprehensive.</p></section>
-      {style.showSources && (
+      {appearance.includeMissingInformation && r.missingInformation.length > 0 && (
+        <section id="sec-missing" className="mt-9 scroll-mt-6"><h2 className="text-[1.3em] font-semibold">Missing information</h2><ul className="mt-1.5 list-disc space-y-1 pl-6">{r.missingInformation.map((m, i) => <li key={i}>{m}</li>)}</ul></section>)}
+      {appearance.includeResearchLimitations && r.limitations.length > 0 && (
+        <section id="sec-limitations" className="mt-9 scroll-mt-6"><h2 className="text-[1.3em] font-semibold">Research limitations</h2><ul className="mt-1.5 list-disc space-y-1 pl-6">{r.limitations.map((m, i) => <li key={i}>{m}</li>)}</ul></section>)}
+      {appearance.includeMethodology && r.methodology.length > 0 && (
+        <section id="sec-methodology" className="mt-9 scroll-mt-6"><h2 className="text-[1.3em] font-semibold">Research methodology &amp; transparency</h2>
+          <ul className="mt-2 list-disc space-y-1 pl-6 text-[0.9em]">{r.methodology.map((m, i) => <li key={i}>{m}</li>)}</ul>
+          <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-5 gap-y-1 text-[0.86em]">
+            <dt className="opacity-60">Websites</dt><dd>{r.websites.join(", ")}</dd>
+            <dt className="opacity-60">Research date</dt><dd>{r.researchDate.slice(0, 10)}</dd>
+            <dt className="opacity-60">Analysis status</dt><dd>{evidenceOnly ? "Evidence-only partial (AI synthesis pending)" : r.status === "partial" ? "Partial analysis" : "Complete"}</dd>
+            <dt className="opacity-60">Sources collected</dt><dd>{r.sources.length} ({retrieved} read in full or part, {r.sources.length - retrieved} search snippets only)</dd>
+            <dt className="opacity-60">Evidence labels</dt><dd>{(["SUPPORTED", "CORROBORATED", "SOURCE_REPORTED", "CONFLICTING", "INFERENCE", "UNVERIFIED"] as const).map((k) => `${STATUS_LABEL[k]} ${r.claims.filter((c) => c.status === k).length}`).join(" · ")}{r.claims.some((c) => c.userEdited) ? ` · User edited ${r.claims.filter((c) => c.userEdited).length}` : ""}</dd>
+          </dl>
+          <p className="mt-1.5 text-[0.78em] opacity-65">Labels describe how evidence was found; they are not confidence scores. Incomplete research is not presented as comprehensive.</p></section>)}
+      {appearance.includeAiDiagnostics && diagLines.length > 0 && (
+        <section id="sec-diagnostics" className="mt-9 scroll-mt-6"><h2 className="text-[1.3em] font-semibold">AI generation diagnostics</h2>
+          <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-5 gap-y-1 text-[0.86em]">
+            {diagLines.map((row) => (
+              <Fragment key={row.label}>
+                <dt className="opacity-60">{row.label}</dt>
+                <dd className="font-mono text-[0.92em]">{row.value}</dd>
+              </Fragment>
+            ))}
+          </dl>
+        </section>)}
+      {style.showSources && r.sources.length > 0 && (
         <section id="sec-sources" className="mt-9 scroll-mt-6"><h2 className="text-[1.3em] font-semibold">Sources</h2>
           <ol className="mt-2 space-y-1.5 text-[0.88em]">{r.sources.map((s) => {
             const href = safeHref(s.url);

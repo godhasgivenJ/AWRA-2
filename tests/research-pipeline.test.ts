@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import path from "node:path";
+import { extractText as extractPdfText } from "unpdf";
+import { generatePdfBlob } from "../src/lib/awra/pdf-document.tsx";
 import {
   buildResearchContextKey,
   buildTargetKey,
@@ -10,20 +13,54 @@ import {
   saveResearchDraft,
   saveSessionPlanDraft,
 } from "../src/lib/awra/draft.ts";
-import { BUDGETS, buildPlan, resolveEntityInfo, validatePlanEntityConsistency } from "../src/lib/awra/modes.ts";
-import { RequestSchema, type Report } from "../src/lib/awra/schema.ts";
+import {
+  defaultStyle,
+  inlineCaveatsForClaims,
+  materialUncertaintyNotes,
+  resolveReportAppearance,
+  styleWithAppearance,
+  toMarkdown,
+} from "../src/lib/awra/doc.ts";
+import {
+  buildTocEntries,
+  defaultExportOptions,
+  exportHtml,
+  exportJson,
+  exportMarkdown,
+  parseImportedJson,
+} from "../src/lib/awra/export.ts";
+import {
+  BUDGETS,
+  buildPlan,
+  detectAmbiguousObjectives,
+  inferEntityType,
+  questionsForObjective,
+  resolveEntityInfo,
+  validatePlanEntityConsistency,
+} from "../src/lib/awra/modes.ts";
+import { ReportSchema, RequestSchema, type Report } from "../src/lib/awra/schema.ts";
+import { DEFAULT_REPORT_APPEARANCE, DEFAULT_SETTINGS, loadSettings, saveSettings } from "../src/lib/awra/settings.ts";
 import { ensureAiAvailability, evaluateProviderAvailability, generate, recoverJsonFromModelText } from "../src/lib/awra/server/ai.ts";
 import { Budget } from "../src/lib/awra/server/budget.ts";
 import { caches, providerHealth, tokenWindow } from "../src/lib/awra/server/cache.ts";
 import { discoverPages } from "../src/lib/awra/server/discover.ts";
 import { preferredAiProvider, providerStatuses } from "../src/lib/awra/server/env.ts";
 import { buildEvidence, buildEvidenceMatrix, filterRelevantSources } from "../src/lib/awra/server/evidence.ts";
-import type { ExtractedPage } from "../src/lib/awra/server/extract.ts";
+import { extractHtml, type ExtractedPage } from "../src/lib/awra/server/extract.ts";
 import { retryReportAnalysis, runResearch } from "../src/lib/awra/server/orchestrator.ts";
 import { evaluateReportQualityGate } from "../src/lib/awra/server/quality-gate.ts";
 import { buildUserMessage } from "../src/lib/awra/server/report.ts";
 import { scoreSearchResultRelevance, webSearch, type SearchResult } from "../src/lib/awra/server/search.ts";
-import { assessSourceAuthority, classifySourceOwnership, detectInvalidContent, SourceStore, type ResearchSource } from "../src/lib/awra/server/source.ts";
+import {
+  assessSourceAuthority,
+  canonicalPageEquivalenceKey,
+  classifySourceOwnership,
+  detectInvalidContent,
+  isNonTargetLocaleUrl,
+  normalizeUrl,
+  SourceStore,
+  type ResearchSource,
+} from "../src/lib/awra/server/source.ts";
 import { detectConflicts } from "../src/lib/awra/server/verify.ts";
 
 let passedTests = 0;
@@ -2783,6 +2820,1567 @@ async function main() {
     assert.equal(sawGrokInPrompt, true);
     assert.equal(sawYouTubeInPrompt, false, "Retry must NEVER leak another session's YouTube draft into Grok's analysis");
     return `Grok retry reused strictly Grok's original evidence (0 YouTube leakage, 0 new fetches/searches)`;
+  });
+
+  // =========================================================================
+  // AWRA V3.2.8 — Accurate Provider Tracking Regression Suite (0 Live Calls)
+  // =========================================================================
+  const mkTelemetryDraft = (heading1 = "Website and Entity Overview", heading2 = "Core Products and Services") => ({
+    title: "Acme Cloud Research Report",
+    executiveSummary: {
+      text: "Acme Cloud provides managed developer hosting and enterprise database clusters founded in 2021 with transparent Pro and Enterprise pricing tiers.",
+      claimRefs: ["c1"],
+    },
+    keyFindings: [
+      { text: "Acme Cloud launched in 2021 offering managed developer hosting and automated database backups.", claimRefs: ["c1"] },
+    ],
+    sections: [
+      { heading: heading1, blocks: [{ type: "paragraph", text: "Acme Cloud is a managed cloud hosting platform launched in 2021 for engineering teams.", claimRefs: ["c1"] }] },
+      { heading: heading2, blocks: [{ type: "paragraph", text: "Core offerings include managed containers, automated PostgreSQL backups, and 24/7 enterprise support.", claimRefs: ["c1"] }] },
+      { heading: "Pricing and Access Model", blocks: [{ type: "paragraph", text: "Pricing starts at $20 per month for Pro workspaces with custom Enterprise contracts.", claimRefs: ["c1"] }] },
+      { heading: "Target Audience and Value Proposition", blocks: [{ type: "paragraph", text: "Built for startups and mid-market engineering teams seeking predictable deployment workflows.", claimRefs: ["c1"] }] },
+    ],
+    claims: [
+      {
+        ref: "c1",
+        text: "Acme Cloud is a managed cloud hosting platform launched in 2021 offering containers, automated PostgreSQL backups, and Pro workspaces starting at $20 per month.",
+        evidenceIds: ["e1"],
+        kind: "fact",
+        conflict: false,
+      },
+    ],
+    missingInformation: [],
+    conflicts: [],
+  });
+
+  const acmePage = () =>
+    mkPage(
+      "https://acmecloud.example/",
+      "Acme Cloud — Managed Developer Hosting",
+      "Acme Cloud is a managed cloud hosting platform launched in 2021 offering managed containers, automated PostgreSQL backups, and Pro workspaces starting at $20 per month with custom Enterprise contracts for engineering teams.",
+    );
+
+  await test("V3.2.8-1: Gemini generation records actual respondingModel, actual tokens, and separate research provider telemetry", async () => {
+    const out = await withMockEnv(
+      { GEMINI_API_KEY: "gem-v328", GROQ_API_KEY: "gsk-v328", OPENROUTER_API_KEY: "or-v328" },
+      () =>
+        runResearch(
+          { url: "https://acmecloud.example/", mode: "website_summary", depth: "quick", reportLength: "concise", external: true },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "skip",
+            fetchPage: async () => acmePage(),
+            discover: async () => ({ candidates: [], robotsChecked: false, sitemapsChecked: 0, warnings: [] }),
+            search: async () => ({
+              results: [
+                mkSearch(
+                  "https://news.example/acme-cloud-review",
+                  "Independent Review of Acme Cloud",
+                  "Acme Cloud launched in 2021 with $20/month Pro hosting and managed PostgreSQL clusters.",
+                ),
+              ],
+            }),
+            fetchImpl: async () =>
+              new Response(
+                JSON.stringify({
+                  modelVersion: "gemini-3.8-flash-001",
+                  candidates: [{ content: { parts: [{ text: JSON.stringify(mkTelemetryDraft()) }] }, finishReason: "STOP" }],
+                  usageMetadata: { promptTokenCount: 612, candidatesTokenCount: 418, totalTokenCount: 1030 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+          },
+        ),
+    );
+    const t = out.report?.generationTelemetry;
+    assert.ok(t, "generationTelemetry must be persisted on generated report");
+    assert.equal(t.primaryProvider, "gemini");
+    assert.equal(t.primaryRequestedModel, "gemini-3.8-flash");
+    assert.equal(t.primaryRespondingModel, "gemini-3.8-flash-001");
+    assert.equal(t.actualInputTokens, 612);
+    assert.equal(t.actualOutputTokens, 418);
+    assert.equal(t.actualTotalTokens, 1030);
+    assert.ok(t.estimatedInputTokens > 0, "estimatedInputTokens must be tracked separately");
+    assert.equal(t.requestsByPurpose.report_synthesis, 1);
+    assert.deepEqual(t.researchProviders.searchProvidersUsed, ["Tavily"]);
+    assert.ok(t.researchProviders.extractionProvidersUsed.includes("Native Fetch"));
+    assert.ok(t.researchProviders.extractionProvidersUsed.includes("Cheerio"));
+    assert.equal(t.researchProviders.tavilySearches >= 1, true);
+    assert.equal(t.researchProviders.nativeFetchReads >= 1, true);
+    return `Gemini (${t.primaryRespondingModel}), 1030 actual tok, Tavily + Native Fetch/Cheerio tracked separately`;
+  });
+
+  await test("V3.2.8-2: Groq fallback after Gemini failure records both failed and successful attempts (never inferred as Gemini)", async () => {
+    const out = await withMockEnv(
+      { GEMINI_API_KEY: "gem-v328", GROQ_API_KEY: "gsk-v328", OPENROUTER_API_KEY: "or-v328" },
+      () =>
+        runResearch(
+          { url: "https://acmecloud.example/", mode: "website_summary", depth: "quick", reportLength: "concise", external: false },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "skip",
+            fetchPage: async () => acmePage(),
+            discover: async () => ({ candidates: [], robotsChecked: false, sitemapsChecked: 0, warnings: [] }),
+            fetchImpl: async (url) => {
+              const u = String(url);
+              if (u.includes("generativelanguage.googleapis.com")) {
+                return new Response(JSON.stringify({ error: { message: "Rate limit exceeded", status: "RESOURCE_EXHAUSTED" } }), {
+                  status: 429,
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              return new Response(
+                JSON.stringify({
+                  model: "openai/gpt-oss-120b",
+                  choices: [{ message: { content: JSON.stringify(mkTelemetryDraft()) }, finish_reason: "stop" }],
+                  usage: { prompt_tokens: 720, completion_tokens: 390, total_tokens: 1110 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            },
+          },
+        ),
+    );
+    const t = out.report?.generationTelemetry;
+    assert.ok(t);
+    assert.equal(t.primaryProvider, "groq", "Must record actual responding provider Groq, never infer Gemini from priority");
+    assert.equal(t.primaryRequestedModel, "openai/gpt-oss-120b");
+    assert.equal(t.failedAiRequests, 1);
+    assert.equal(t.successfulAiRequests, 1);
+    assert.equal(t.attempts.length, 2);
+    assert.equal(t.attempts[0].provider, "gemini");
+    assert.equal(t.attempts[0].ok, false);
+    assert.equal(t.attempts[0].status, 429);
+    assert.equal(t.attempts[1].provider, "groq");
+    assert.equal(t.attempts[1].ok, true);
+    assert.equal(t.executionOrder[0], "gemini/gemini-3.8-flash");
+    assert.equal(t.executionOrder[1], "groq/openai/gpt-oss-120b");
+    assert.equal(t.contributingModels.length, 1);
+    assert.equal(t.contributingModels[0].provider, "groq");
+    return `Gemini 429 failed -> Groq succeeded; executionOrder=${t.executionOrder.join(" -> ")}`;
+  });
+
+  await test("V3.2.8-3: OpenRouter last-resort captures distinct underlying respondingModel", async () => {
+    const out = await withMockEnv(
+      { GEMINI_API_KEY: "", GROQ_API_KEY: "", OPENROUTER_API_KEY: "or-v328" },
+      () =>
+        runResearch(
+          { url: "https://acmecloud.example/", mode: "website_summary", depth: "quick", reportLength: "concise", external: false },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "skip",
+            fetchPage: async () => acmePage(),
+            discover: async () => ({ candidates: [], robotsChecked: false, sitemapsChecked: 0, warnings: [] }),
+            fetchImpl: async () =>
+              new Response(
+                JSON.stringify({
+                  model: "meta-llama/llama-3.3-70b-instruct:free",
+                  choices: [{ message: { content: JSON.stringify(mkTelemetryDraft()) }, finish_reason: "stop" }],
+                  usage: { prompt_tokens: 680, completion_tokens: 340, total_tokens: 1020 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+          },
+        ),
+    );
+    const t = out.report?.generationTelemetry;
+    assert.ok(t);
+    assert.equal(t.primaryProvider, "openrouter");
+    assert.equal(t.primaryRequestedModel, "openrouter/free");
+    assert.equal(t.primaryRespondingModel, "meta-llama/llama-3.3-70b-instruct:free");
+    assert.equal(t.contributingModels[0].requestedModel, "openrouter/free");
+    assert.equal(t.contributingModels[0].respondingModel, "meta-llama/llama-3.3-70b-instruct:free");
+    return `OpenRouter requested=${t.primaryRequestedModel}, responded=${t.primaryRespondingModel}`;
+  });
+
+  await test("V3.2.8-4: Multiple models contributing to one report are all recorded with their purposes", async () => {
+    let callCount = 0;
+    const out = await withMockEnv(
+      { GEMINI_API_KEY: "gem-v328", GROQ_API_KEY: "gsk-v328", OPENROUTER_API_KEY: "" },
+      () =>
+        runResearch(
+          { url: "https://acmecloud.example/", mode: "website_summary", depth: "standard", reportLength: "standard", external: false },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "skip",
+            fetchPage: async (u) =>
+              mkPage(
+                u,
+                "Acme Cloud — Platform & Pricing",
+                "Acme Cloud is a managed cloud hosting platform launched in 2021 offering managed containers, automated PostgreSQL backups, and Pro workspaces starting at $20 per month. Enterprise plans include SOC 2 Type II compliance, SSO, and 99.99% uptime SLAs. Customers span SaaS startups and fintech engineering teams across North America and Europe.",
+              ),
+            discover: async () => ({
+              candidates: [{ url: "https://acmecloud.example/pricing", score: 10, categories: ["pricing"], source: "homepage" }],
+              robotsChecked: false,
+              sitemapsChecked: 0,
+              warnings: [],
+            }),
+            fetchImpl: async (url) => {
+              callCount++;
+              const u = String(url);
+              if (callCount === 1 && u.includes("generativelanguage.googleapis.com")) {
+                // First synthesis call returns truncated output with only 1 section -> triggers section_continuation!
+                const partial = mkTelemetryDraft();
+                partial.sections = [partial.sections[0]];
+                return new Response(
+                  JSON.stringify({
+                    modelVersion: "gemini-3.8-flash",
+                    candidates: [{ content: { parts: [{ text: JSON.stringify(partial) }] }, finishReason: "MAX_TOKENS" }],
+                    usageMetadata: { promptTokenCount: 800, candidatesTokenCount: 250, totalTokenCount: 1050 },
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                );
+              }
+              if (u.includes("generativelanguage.googleapis.com")) {
+                // Second batch fails on Gemini -> falls back to Groq for section_continuation
+                return new Response(JSON.stringify({ error: { message: "Overloaded" } }), { status: 429 });
+              }
+              const cont = mkTelemetryDraft();
+              cont.sections = cont.sections.slice(1);
+              cont.claims = cont.claims.map((c) => ({ ...c, ref: "b_c1" }));
+              cont.sections.forEach((s) =>
+                s.blocks.forEach((b) => {
+                  if ("claimRefs" in b) b.claimRefs = ["b_c1"];
+                }),
+              );
+              return new Response(
+                JSON.stringify({
+                  model: "openai/gpt-oss-120b",
+                  choices: [{ message: { content: JSON.stringify(cont) }, finish_reason: "stop" }],
+                  usage: { prompt_tokens: 510, completion_tokens: 310, total_tokens: 820 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            },
+          },
+        ),
+    );
+    const t = out.report?.generationTelemetry;
+    assert.ok(t);
+    assert.equal(t.contributingModels.length, 2, "Both Gemini and Groq must be recorded in contributingModels");
+    assert.equal(t.contributingModels[0].provider, "gemini");
+    assert.ok(t.contributingModels[0].purposes.includes("report_synthesis"));
+    assert.equal(t.contributingModels[1].provider, "groq");
+    assert.ok(t.contributingModels[1].purposes.includes("section_continuation"));
+    assert.equal(t.requestsByPurpose.report_synthesis, 1);
+    assert.ok((t.requestsByPurpose.section_continuation ?? 0) >= 2);
+    assert.equal(t.actualTotalTokens, 1050 + 820);
+    return `Multi-model report tracked: ${t.contributingModels.map((m) => `${m.provider}/${m.requestedModel} [${m.purposes.join(",")}]`).join(" + ")}`;
+  });
+
+  await test("V3.2.8-5: Availability check attempts are distinguished from synthesis attempts and never set as report generator", async () => {
+    let geminiCalls = 0;
+    const out = await withMockEnv(
+      { GEMINI_API_KEY: "gem-v328", GROQ_API_KEY: "gsk-v328", OPENROUTER_API_KEY: "" },
+      () =>
+        runResearch(
+          { url: "https://acmecloud.example/", mode: "website_summary", depth: "standard", reportLength: "concise", external: false },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "always",
+            fetchPage: async () => acmePage(),
+            discover: async () => ({ candidates: [], robotsChecked: false, sitemapsChecked: 0, warnings: [] }),
+            fetchImpl: async (url) => {
+              const u = String(url);
+              if (u.includes("generativelanguage.googleapis.com")) {
+                geminiCalls++;
+                if (geminiCalls === 1) {
+                  // Minimal availability probe succeeds
+                  return new Response(
+                    JSON.stringify({
+                      modelVersion: "gemini-3.8-flash",
+                      candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+                      usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6 },
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } },
+                  );
+                }
+                // Synthesis fails on Gemini -> Groq handles actual synthesis
+                return new Response(JSON.stringify({ error: { message: "Quota hit" } }), { status: 429 });
+              }
+              return new Response(
+                JSON.stringify({
+                  model: "openai/gpt-oss-120b",
+                  choices: [{ message: { content: JSON.stringify(mkTelemetryDraft()) }, finish_reason: "stop" }],
+                  usage: { prompt_tokens: 550, completion_tokens: 280, total_tokens: 830 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            },
+          },
+        ),
+    );
+    const t = out.report?.generationTelemetry;
+    assert.ok(t);
+    assert.equal(t.requestsByPurpose.availability_check, 1);
+    assert.equal(t.requestsByPurpose.report_synthesis, 2);
+    assert.equal(t.primaryProvider, "groq", "Probe success on Gemini must NOT override actual synthesis model Groq");
+    assert.equal(t.contributingModels.length, 1);
+    assert.equal(t.contributingModels[0].provider, "groq");
+    return `availability_check=1 (gemini), report_synthesis=2 (gemini fail -> groq ok), generator=groq`;
+  });
+
+  await test("V3.2.8-6: Serverless runtime (VERCEL=1) reports 'Unknown server-instance status' after health reset", async () => {
+    await withMockEnv(
+      { VERCEL: "1", GEMINI_API_KEY: "gem-v328", GROQ_API_KEY: "gsk-v328", OPENROUTER_API_KEY: "or-v328" },
+      async () => {
+        providerHealth.clear();
+        const statuses = providerStatuses();
+        const gem = statuses.find((p) => p.id === "gemini")!;
+        const groq = statuses.find((p) => p.id === "groq")!;
+        assert.equal(gem.availability, "unknown_instance");
+        assert.equal(gem.statusLabel, "Unknown server-instance status");
+        assert.equal(groq.availability, "unknown_instance");
+        assert.equal(groq.statusLabel, "Unknown server-instance status");
+        // Routing priority remains Gemini -> Groq -> OpenRouter
+        assert.equal(preferredAiProvider()?.id, "gemini");
+      },
+    );
+    return `VERCEL=1 fresh container shows 'Unknown server-instance status' while preserving strict priority`;
+  });
+
+  await test("V3.2.8-7: Telemetry persists across JSON export/import, appears in Markdown/HTML exports, and keeps legacy reports compatible", async () => {
+    const out = await withMockEnv(
+      { GEMINI_API_KEY: "gem-v328", GROQ_API_KEY: "", OPENROUTER_API_KEY: "" },
+      () =>
+        runResearch(
+          { url: "https://acmecloud.example/", mode: "website_summary", depth: "quick", reportLength: "concise", external: false },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "skip",
+            fetchPage: async () => acmePage(),
+            discover: async () => ({ candidates: [], robotsChecked: false, sitemapsChecked: 0, warnings: [] }),
+            fetchImpl: async () => geminiJsonRes(mkTelemetryDraft()),
+          },
+        ),
+    );
+    assert.ok(out.report?.generationTelemetry);
+    const doc = { report: out.report!, hidden: [], excluded: [] };
+    const style = defaultStyle(out.report!.citationStyle);
+
+    // JSON round-trip persistence
+    const jsonText = exportJson(doc, style);
+    assert.ok(!jsonText.includes("gem-v328"), "Export must never leak API keys");
+    const imported = parseImportedJson(jsonText);
+    assert.deepEqual(imported.doc.report.generationTelemetry, out.report!.generationTelemetry);
+
+    // Markdown & HTML include generation details when includeAiDiagnostics is enabled (separate from methodology)
+    const md = exportMarkdown(doc, style, { includeMethodology: true, includeAiDiagnostics: true });
+    assert.ok(md.includes("Report generated by:") && md.includes("gemini-3.8-flash"));
+    const html = exportHtml(doc, style, { includeMethodology: true, includeAiDiagnostics: true });
+    assert.ok(html.includes("Report generated by") && html.includes("gemini-3.8-flash"));
+
+    // Legacy report without generationTelemetry parses cleanly without fabricating data
+    const legacyRaw = { ...out.report! };
+    delete (legacyRaw as Partial<Report>).generationTelemetry;
+    const legacyParsed = ReportSchema.parse(legacyRaw);
+    assert.equal(legacyParsed.generationTelemetry, undefined);
+    return `JSON/MD/HTML persistence verified; legacy report without generationTelemetry remains valid`;
+  });
+
+  await test("V3.2.8-8: Actual vs estimated tokens stay strictly separate when provider omits usage metadata", async () => {
+    const out = await withMockEnv(
+      { GEMINI_API_KEY: "", GROQ_API_KEY: "gsk-v328", OPENROUTER_API_KEY: "" },
+      () =>
+        runResearch(
+          { url: "https://acmecloud.example/", mode: "website_summary", depth: "quick", reportLength: "concise", external: false },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "skip",
+            fetchPage: async () => acmePage(),
+            discover: async () => ({ candidates: [], robotsChecked: false, sitemapsChecked: 0, warnings: [] }),
+            fetchImpl: async () =>
+              new Response(
+                JSON.stringify({
+                  model: "openai/gpt-oss-120b",
+                  choices: [{ message: { content: JSON.stringify(mkTelemetryDraft()) }, finish_reason: "stop" }],
+                  // Intentionally omit `usage`
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+          },
+        ),
+    );
+    const t = out.report?.generationTelemetry;
+    assert.ok(t);
+    assert.equal(t.actualInputTokens, undefined, "Never fabricate actual input tokens when provider omits usage");
+    assert.equal(t.actualOutputTokens, undefined);
+    assert.equal(t.actualTotalTokens, undefined);
+    assert.ok(t.estimatedInputTokens > 0, "Estimated input tokens must still be recorded separately");
+    return `Provider omitted usage -> actualTotalTokens=undefined, estimatedInputTokens=${t.estimatedInputTokens}`;
+  });
+
+  await test("V3.2.8-9: Retry AI Analysis preserves original research provider telemetry, increments recoveryAttempts, and merges attempt history", async () => {
+    // 1. Initial run collects sources via Tavily + Native Fetch/Cheerio, then AI fails on Gemini
+    const first = await withMockEnv(
+      { GEMINI_API_KEY: "gem-v328", GROQ_API_KEY: "", OPENROUTER_API_KEY: "" },
+      () =>
+        runResearch(
+          { url: "https://acmecloud.example/", mode: "website_summary", depth: "quick", reportLength: "concise", external: true },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "skip",
+            fetchPage: async () => acmePage(),
+            discover: async () => ({ candidates: [], robotsChecked: false, sitemapsChecked: 0, warnings: [] }),
+            search: async () => ({
+              results: [
+                mkSearch("https://tech.example/acme", "Acme Cloud Overview", "Acme Cloud launched in 2021 for managed containers."),
+              ],
+            }),
+            fetchImpl: async () => new Response(JSON.stringify({ error: { message: "Rate limited" } }), { status: 429 }),
+          },
+        ),
+    );
+    assert.equal(first.status, "partial");
+    assert.ok(first.report?.generationTelemetry);
+    assert.equal(first.report!.generationTelemetry!.primaryProvider, undefined, "Failed synthesis must not claim a generator");
+    assert.equal(first.report!.generationTelemetry!.researchProviders.tavilySearches >= 1, true);
+    const origResearch = first.report!.generationTelemetry!.researchProviders;
+
+    // 2. Retry AI Analysis succeeds on Groq with 0 new web/search calls
+    const retried = await withMockEnv(
+      { GEMINI_API_KEY: "", GROQ_API_KEY: "gsk-v328", OPENROUTER_API_KEY: "" },
+      () =>
+        retryReportAnalysis({ report: first.report! }, () => {}, undefined, {
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                model: "openai/gpt-oss-120b",
+                choices: [{ message: { content: JSON.stringify(mkTelemetryDraft()) }, finish_reason: "stop" }],
+                usage: { prompt_tokens: 640, completion_tokens: 320, total_tokens: 960 },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        }),
+    );
+    assert.equal(retried.status, "completed");
+    const t2 = retried.report?.generationTelemetry;
+    assert.ok(t2);
+    assert.equal(t2.recoveryAttempts, 1);
+    assert.equal(t2.primaryProvider, "groq");
+    assert.equal(t2.primaryRequestedModel, "openai/gpt-oss-120b");
+    assert.equal(t2.requestsByPurpose.report_recovery, 1);
+    assert.equal(t2.failedAiRequests >= 1, true, "Original failed attempt(s) must be preserved in merged history");
+    assert.equal(t2.successfulAiRequests, 1);
+    assert.deepEqual(t2.researchProviders, origResearch, "Original research provider telemetry must be preserved verbatim on retry");
+    return `Retry preserved researchProviders (Tavily=${t2.researchProviders.tavilySearches}), recoveryAttempts=1, primary=groq`;
+  });
+
+  // =========================================================================
+  // AWRA V3.2.9 — Customizable Report Presentation & Clean Documentation
+  // =========================================================================
+  const mkRichPresentationReport = (overrides: Partial<Report> = {}): Report =>
+    ReportSchema.parse({
+      id: "rpt_v329_demo",
+      title: "Acme Cloud Analysis",
+      researchDate: "2026-12-07T12:00:00.000Z",
+      websites: ["https://acmecloud.example/"],
+      mode: "company_profile",
+      modeLabel: "Company Profile",
+      depth: "standard",
+      reportLength: "standard",
+      citationStyle: "full",
+      status: "complete",
+      analysisStatus: "complete",
+      executiveSummary: {
+        text: "Acme Cloud is a managed developer hosting platform serving startups and enterprise teams.",
+        claimIds: ["clm_1"],
+        cites: [1],
+      },
+      keyFindings: [
+        { id: "kf_1", text: "Acme Cloud offers managed PostgreSQL and Pro plans from $20/month.", claimIds: ["clm_1"], cites: [1] },
+        { id: "kf_2", text: "Sources report different founding years for Acme Cloud.", claimIds: ["clm_2"], cites: [1, 2] },
+      ],
+      sections: [
+        {
+          id: "sec_1",
+          heading: "Company Overview",
+          blocks: [
+            { type: "paragraph", text: "Acme Cloud delivers managed container hosting for engineering teams.", claimIds: ["clm_1"], cites: [1] },
+            { type: "paragraph", text: "Public filings and press accounts cite 2020 or 2021 as the founding year.", claimIds: ["clm_2"], cites: [1, 2] },
+          ],
+        },
+        {
+          id: "sec_2",
+          heading: "Financials & Market Reception",
+          blocks: [
+            { type: "paragraph", text: "Estimated annual revenue of $12M was mentioned without audited disclosure.", claimIds: ["clm_3"], cites: [] },
+            { type: "paragraph", text: "Search snippets note strong uptime among small SaaS teams.", claimIds: ["clm_4"], cites: [3] },
+          ],
+        },
+      ],
+      claims: [
+        {
+          id: "clm_1",
+          text: "Acme Cloud offers managed PostgreSQL and Pro plans from $20/month.",
+          sourceIds: ["s1"],
+          excerpts: [{ sourceId: "s1", text: "Pro plans start at $20/month with managed PostgreSQL." }],
+          status: "SUPPORTED",
+          kind: "fact",
+          limitations: [],
+        },
+        {
+          id: "clm_2",
+          text: "Sources cite 2020 or 2021 as the founding year.",
+          sourceIds: ["s1", "s2"],
+          excerpts: [
+            { sourceId: "s1", text: "Founded in 2021." },
+            { sourceId: "s2", text: "Founded in 2020." },
+          ],
+          status: "CONFLICTING",
+          kind: "fact",
+          limitations: ["Conflicting dates reported"],
+        },
+        {
+          id: "clm_3",
+          text: "Estimated annual revenue of $12M without audited disclosure.",
+          sourceIds: [],
+          excerpts: [],
+          status: "UNVERIFIED",
+          kind: "inference",
+          limitations: ["No primary financial filing"],
+        },
+        {
+          id: "clm_4",
+          text: "Search snippets note strong uptime.",
+          sourceIds: ["s3"],
+          excerpts: [{ sourceId: "s3", text: "Strong uptime for SaaS teams." }],
+          status: "SOURCE_REPORTED",
+          kind: "fact",
+          limitations: [],
+        },
+      ],
+      citations: [
+        { n: 1, sourceId: "s1" },
+        { n: 2, sourceId: "s2" },
+        { n: 3, sourceId: "s3" },
+      ],
+      sources: [
+        {
+          id: "s1",
+          n: 1,
+          cited: true,
+          title: "Acme Cloud Official Pricing",
+          url: "https://acmecloud.example/pricing",
+          canonicalUrl: "https://acmecloud.example/pricing",
+          domain: "acmecloud.example",
+          type: "official_website",
+          statementClass: "official",
+          origin: "user_provided",
+          accessDate: "2026-12-07T12:00:00.000Z",
+          completeness: "full_page",
+          extractionMethod: "fetch_cheerio",
+          excerpts: ["Pro plans start at $20/month."],
+        },
+        {
+          id: "s2",
+          n: 2,
+          cited: true,
+          title: "TechPress Profile of Acme Cloud",
+          url: "https://techpress.example/acme",
+          canonicalUrl: "https://techpress.example/acme",
+          domain: "techpress.example",
+          type: "news_article",
+          statementClass: "independent",
+          origin: "web_search",
+          accessDate: "2026-12-07T12:00:00.000Z",
+          completeness: "full_page",
+          extractionMethod: "fetch_cheerio",
+          excerpts: ["Acme Cloud was founded in 2020."],
+        },
+        {
+          id: "s3",
+          n: 3,
+          cited: true,
+          title: "SaaS Review Snippet",
+          url: "https://reviews.example/acme",
+          canonicalUrl: "https://reviews.example/acme",
+          domain: "reviews.example",
+          type: "independent_review",
+          statementClass: "independent",
+          origin: "web_search",
+          accessDate: "2026-12-07T12:00:00.000Z",
+          completeness: "search_snippet_only",
+          extractionMethod: "search_snippet",
+          excerpts: ["Strong uptime for SaaS teams."],
+        },
+      ],
+      conflicts: [
+        {
+          id: "x1",
+          kind: "date",
+          topic: "Founding date",
+          note: "Sources disagree on founding year.",
+          values: [
+            { value: "2021", sourceId: "s1", accessDate: "2026-12-07T12:00:00.000Z", excerpt: "Founded in 2021." },
+            { value: "2020", sourceId: "s2", accessDate: "2026-12-07T12:00:00.000Z", excerpt: "Founded in 2020." },
+          ],
+        },
+      ],
+      missingInformation: ["Audited annual revenue and profitability figures are not publicly disclosed."],
+      limitations: ["One review source was available as a search snippet only."],
+      methodology: ["Mode: Company Profile; depth: standard. 2 full pages and 1 snippet analysed."],
+      usage: {
+        limits: { page: 12, search: 5, ai: 4 },
+        used: { page: 3, search: 2, ai: 1 },
+        pagesRetrieved: 2,
+        estInputTokens: 1450,
+        reportedTokens: 980,
+        aiAttempts: [{ attempt: 1, provider: "gemini", model: "gemini-3.8-flash", ok: true, latencyMs: 820 }],
+      },
+      generationTelemetry: {
+        generatedAt: "2026-12-07T12:00:00.000Z",
+        totalDurationMs: 4200,
+        primaryProvider: "gemini",
+        primaryRequestedModel: "gemini-3.8-flash",
+        primaryRespondingModel: "gemini-3.8-flash-001",
+        executionOrder: ["gemini/gemini-3.8-flash"],
+        contributingModels: [
+          {
+            provider: "gemini",
+            requestedModel: "gemini-3.8-flash",
+            respondingModel: "gemini-3.8-flash-001",
+            purposes: ["report_synthesis"],
+            successfulRequests: 1,
+            failedRequests: 0,
+            inputTokens: 600,
+            outputTokens: 380,
+            totalTokens: 980,
+            estimatedInputTokens: 1450,
+          },
+        ],
+        recoveryAttempts: 0,
+        totalAiRequests: 1,
+        successfulAiRequests: 1,
+        failedAiRequests: 0,
+        actualInputTokens: 600,
+        actualOutputTokens: 380,
+        actualTotalTokens: 980,
+        estimatedInputTokens: 1450,
+        requestsByPurpose: { report_synthesis: 1 },
+        attempts: [
+          {
+            attempt: 1,
+            provider: "gemini",
+            model: "gemini-3.8-flash",
+            respondingModel: "gemini-3.8-flash-001",
+            purpose: "report_synthesis",
+            ok: true,
+            latencyMs: 820,
+            inputTokens: 600,
+            outputTokens: 380,
+            totalTokens: 980,
+            estimatedInputTokens: 1450,
+          },
+        ],
+        researchProviders: {
+          searchProvidersUsed: ["Tavily"],
+          extractionProvidersUsed: ["Native Fetch", "Cheerio"],
+          tavilySearches: 2,
+          firecrawlSearches: 0,
+          cachedSearchReuses: 0,
+          nativeFetchReads: 2,
+          cheerioExtractions: 2,
+          jinaReaderExtractions: 0,
+          firecrawlExtractions: 0,
+          cachedWebsiteReads: 0,
+          searchAttempts: 2,
+          websiteRetrievalAttempts: 3,
+          successfulPageReads: 2,
+          failedPageReads: 1,
+          snippetOnlyEvidence: 1,
+          externalExtractionFallbacks: 0,
+        },
+      },
+      warnings: [],
+      ...overrides,
+    });
+
+  await test("V3.2.9-1: All five supplementary sections default to OFF and produce a clean default report structure", async () => {
+    assert.deepEqual(DEFAULT_REPORT_APPEARANCE, {
+      includeMissingInformation: false,
+      includeConflictingInformation: false,
+      includeResearchLimitations: false,
+      includeMethodology: false,
+      includeAiDiagnostics: false,
+    });
+    assert.deepEqual(DEFAULT_SETTINGS.reportAppearance, DEFAULT_REPORT_APPEARANCE);
+
+    const rep = mkRichPresentationReport();
+    const doc = { report: rep, hidden: [], excluded: [] };
+    const style = defaultStyle("full");
+    const opts = defaultExportOptions(style);
+
+    assert.equal(opts.includeMissingInformation, false);
+    assert.equal(opts.includeConflictingInformation, false);
+    assert.equal(opts.includeResearchLimitations, false);
+    assert.equal(opts.includeMethodology, false);
+    assert.equal(opts.includeAiDiagnostics, false);
+    assert.equal(opts.includeSources, true, "Sources must remain ON by default");
+
+    const md = exportMarkdown(doc, style);
+    const mdQuick = toMarkdown(doc, style);
+    const html = exportHtml(doc, style);
+
+    for (const out of [md, mdQuick, html]) {
+      assert.ok(out.includes("Acme Cloud Analysis"));
+      assert.ok(out.includes("Executive summary"));
+      assert.ok(out.includes("Key findings"));
+      assert.ok(out.includes("Company Overview"));
+      assert.ok(out.includes("Sources"));
+      assert.ok(!out.includes("Conflicting information"), "Conflicting information appendix must be hidden by default");
+      assert.ok(!out.includes("Missing information"), "Missing information appendix must be hidden by default");
+      assert.ok(!out.includes("Research limitations"), "Research limitations appendix must be hidden by default");
+      assert.ok(!out.includes("Research methodology"), "Methodology appendix must be hidden by default");
+      assert.ok(!out.includes("AI generation diagnostics"), "AI diagnostics appendix must be hidden by default");
+    }
+
+    // Dynamic TOC contains only main sections + Sources (no hidden supplementary headings)
+    const toc = buildTocEntries(doc, opts);
+    assert.deepEqual(
+      toc.map((e) => e.id),
+      ["section-1", "section-2", "sec-sources"],
+    );
+    return `Default report clean (all 5 appendices OFF, TOC=${toc.map((e) => e.id).join(",")}, Sources preserved)`;
+  });
+
+  await test("V3.2.9-2: All five toggles work independently & in combination across Markdown, HTML & TOC with zero empty headings", async () => {
+    const rep = mkRichPresentationReport();
+    const doc = { report: rep, hidden: [], excluded: [] };
+    const baseStyle = defaultStyle("full");
+
+    const cases: {
+      flag: keyof typeof DEFAULT_REPORT_APPEARANCE;
+      heading: string;
+      anchor: string;
+      excludedHeadings: string[];
+    }[] = [
+      {
+        flag: "includeMissingInformation",
+        heading: "Missing information",
+        anchor: "sec-missing",
+        excludedHeadings: ["Conflicting information", "Research limitations", "Research methodology", "AI generation diagnostics"],
+      },
+      {
+        flag: "includeConflictingInformation",
+        heading: "Conflicting information",
+        anchor: "sec-conflicts",
+        excludedHeadings: ["Missing information", "Research limitations", "Research methodology", "AI generation diagnostics"],
+      },
+      {
+        flag: "includeResearchLimitations",
+        heading: "Research limitations",
+        anchor: "sec-limitations",
+        excludedHeadings: ["Missing information", "Conflicting information", "Research methodology", "AI generation diagnostics"],
+      },
+      {
+        flag: "includeMethodology",
+        heading: "Research methodology",
+        anchor: "sec-methodology",
+        excludedHeadings: ["Missing information", "Conflicting information", "Research limitations", "AI generation diagnostics"],
+      },
+      {
+        flag: "includeAiDiagnostics",
+        heading: "AI generation diagnostics",
+        anchor: "sec-diagnostics",
+        excludedHeadings: ["Missing information", "Conflicting information", "Research limitations", "Research methodology"],
+      },
+    ];
+
+    for (const c of cases) {
+      const st = styleWithAppearance(baseStyle, { [c.flag]: true });
+      const opts = defaultExportOptions(st);
+      const md = exportMarkdown(doc, st, opts);
+      const html = exportHtml(doc, st, opts);
+      const toc = buildTocEntries(doc, opts);
+
+      assert.ok(md.includes(c.heading), `Markdown must include '${c.heading}' when ${c.flag}=true`);
+      assert.ok(html.includes(c.heading), `HTML must include '${c.heading}' when ${c.flag}=true`);
+      assert.ok(toc.some((e) => e.id === c.anchor), `TOC must include #${c.anchor} when ${c.flag}=true`);
+      for (const other of c.excludedHeadings) {
+        assert.ok(!md.includes(`## ${other}`), `Markdown must NOT include '${other}' when only ${c.flag}=true`);
+        assert.ok(!html.includes(`<h2>${other}`), `HTML must NOT include '${other}' when only ${c.flag}=true`);
+      }
+    }
+
+    // Combination: all 5 ON together
+    const allOn = styleWithAppearance(baseStyle, {
+      includeMissingInformation: true,
+      includeConflictingInformation: true,
+      includeResearchLimitations: true,
+      includeMethodology: true,
+      includeAiDiagnostics: true,
+    });
+    const allOpts = defaultExportOptions(allOn);
+    const allToc = buildTocEntries(doc, allOpts);
+    assert.deepEqual(
+      allToc.map((e) => e.id),
+      ["section-1", "section-2", "sec-conflicts", "sec-missing", "sec-limitations", "sec-methodology", "sec-diagnostics", "sec-sources"],
+    );
+    const allMd = exportMarkdown(doc, allOn, allOpts);
+    assert.ok(allMd.includes("gemini-3.8-flash-001"), "AI diagnostics must display actual responding model");
+
+    // Empty data with toggles ON -> ZERO blank headings in Markdown, HTML, or TOC
+    const emptyRep = mkRichPresentationReport({
+      conflicts: [],
+      missingInformation: [],
+      limitations: [],
+      methodology: [],
+    });
+    const emptyDoc = { report: emptyRep, hidden: [], excluded: [] };
+    const emptyMd = exportMarkdown(emptyDoc, allOn, allOpts);
+    const emptyToc = buildTocEntries(emptyDoc, allOpts);
+    assert.ok(!emptyMd.includes("## Conflicting information"));
+    assert.ok(!emptyMd.includes("## Missing information"));
+    assert.ok(!emptyMd.includes("## Research limitations"));
+    assert.ok(!emptyMd.includes("## Research methodology"));
+    assert.ok(!emptyToc.some((e) => ["sec-conflicts", "sec-missing", "sec-limitations", "sec-methodology"].includes(e.id)));
+    return `All 5 toggles verified independently, combined (8 TOC entries), and with zero blank headings on empty arrays`;
+  });
+
+  await test("V3.2.9-3: Material caveats & partial warnings remain visible inline when all 5 appendices are OFF, without deleting metadata", async () => {
+    const rep = mkRichPresentationReport({
+      status: "partial",
+      analysisStatus: "partial_analysis",
+      partialReason: "One tail section could not complete",
+      coverageStatus: "limited",
+      evidenceMatrix: [
+        {
+          objectiveId: "obj_fin",
+          objective: "Audited financial revenue breakdown",
+          priority: "high",
+          questions: ["What is audited revenue?"],
+          sectionMapping: ["Financials & Market Reception"],
+          sourceIds: [],
+          passageIds: [],
+          extractedDates: [],
+          extractedNumbers: [],
+          quotations: [],
+          conflictingEvidence: [],
+          coverage: "uncovered",
+          unansweredQuestions: ["What is audited revenue?"],
+        },
+      ],
+    });
+    const doc = { report: rep, hidden: [], excluded: [] };
+    const cleanStyle = defaultStyle("full"); // all 5 OFF
+
+    assert.deepEqual(inlineCaveatsForClaims(rep, ["clm_2"]), ["Conflicting sources on Founding date"]);
+    assert.deepEqual(inlineCaveatsForClaims(rep, ["clm_3"]), ["Unverified"]);
+    assert.deepEqual(inlineCaveatsForClaims(rep, ["clm_4"]), ["Based on search snippet only"]);
+    assert.deepEqual(inlineCaveatsForClaims(rep, ["clm_1"]), []); // Verified full-page claim stays uncluttered!
+
+    const notes = materialUncertaintyNotes(rep, resolveReportAppearance(cleanStyle));
+    assert.ok(notes.some((n) => /Limited public evidence/i.test(n)));
+    assert.ok(notes.some((n) => /Unsupported research objective/i.test(n) && n.includes("Audited financial revenue breakdown")));
+
+    const md = exportMarkdown(doc, cleanStyle);
+    const html = exportHtml(doc, cleanStyle);
+    for (const out of [md, html]) {
+      assert.ok(out.includes("Partial report"), "Partial report warning must never disappear");
+      assert.ok(out.includes("Conflicting sources on Founding date"), "Conflicting date caveat must stay beside finding");
+      assert.ok(out.includes("Unverified"), "Unverified financial caveat must stay beside finding");
+      assert.ok(out.includes("Based on search snippet only"), "Snippet-only caveat must stay beside finding");
+      assert.ok(out.includes("Audited financial revenue breakdown"), "Uncovered high-priority objective caveat must stay visible");
+      assert.ok(!out.includes("## AI generation diagnostics"), "Operational diagnostics appendix stays hidden");
+    }
+
+    // Underlying transparency data and report status remain 100% untouched
+    assert.equal(rep.status, "partial");
+    assert.equal(rep.conflicts.length, 1);
+    assert.equal(rep.missingInformation.length, 1);
+    assert.equal(rep.limitations.length, 1);
+    assert.equal(rep.methodology.length, 1);
+    assert.equal(rep.generationTelemetry?.primaryRespondingModel, "gemini-3.8-flash-001");
+    return `Inline caveats (conflict, unverified, snippet-only, uncovered objective, partial warning) preserved with 0 metadata loss`;
+  });
+
+  await test("V3.2.9-4: Preferences persist across reloads, migrate pre-V3.2.9 settings without reset, and support per-report overrides", async () => {
+    await withMockLocalStorage(async () => {
+      // 1. Pre-V3.2.9 stored user preferences (no reportAppearance field, old includeMethodology: true)
+      globalThis.window.localStorage.setItem(
+        "awra:settings:v1",
+        JSON.stringify({
+          defaultMode: "brand",
+          defaultDepth: "deep",
+          defaultTemplate: "academic",
+          exportPrefs: {
+            format: "markdown",
+            includeSummary: true,
+            includeToc: false,
+            includeMethodology: true,
+            includeSources: false,
+            orgName: "Acme Research Group",
+          },
+        }),
+      );
+      const migrated = loadSettings();
+      assert.equal(migrated.defaultMode, "brand", "Must not reset existing user defaultMode");
+      assert.equal(migrated.defaultDepth, "deep", "Must not reset existing user defaultDepth");
+      assert.equal(migrated.defaultTemplate, "academic", "Must not reset existing user defaultTemplate");
+      assert.equal(migrated.exportPrefs.orgName, "Acme Research Group", "Must not reset existing orgName");
+      assert.equal(migrated.exportPrefs.includeSources, false, "Must not reset existing includeSources");
+      assert.deepEqual(migrated.reportAppearance, DEFAULT_REPORT_APPEARANCE, "New reportAppearance defaults all 5 OFF on migration");
+
+      // 2. Save user appearance preference and verify persistence across reload
+      saveSettings({ reportAppearance: { ...DEFAULT_REPORT_APPEARANCE, includeResearchLimitations: true } });
+      const reloaded = loadSettings();
+      assert.equal(reloaded.reportAppearance.includeResearchLimitations, true);
+      assert.equal(reloaded.reportAppearance.includeAiDiagnostics, false);
+      assert.equal(reloaded.defaultTemplate, "academic");
+
+      // 3. Per-report override round-trips through JSON export/import independently from global settings
+      const rep = mkRichPresentationReport();
+      const doc = { report: rep, hidden: [], excluded: [] };
+      const overrideStyle = styleWithAppearance(defaultStyle("full", reloaded.reportAppearance), {
+        includeResearchLimitations: false,
+        includeConflictingInformation: true,
+      });
+      const jsonText = exportJson(doc, overrideStyle, defaultExportOptions(overrideStyle));
+      const imported = parseImportedJson(jsonText);
+      assert.equal(imported.style?.showConflicts, true, "Per-report showConflicts override must persist");
+      assert.equal(imported.style?.showLimitations, false, "Per-report showLimitations override must persist");
+      assert.equal(loadSettings().reportAppearance.includeResearchLimitations, true, "Global default remains unchanged");
+
+      // 4. Legacy report bundle without showMissing/showConflicts/etc. parses cleanly and inherits user defaults
+      const legacyBundle = JSON.parse(jsonText);
+      delete legacyBundle.style.showMissing;
+      delete legacyBundle.style.showConflicts;
+      delete legacyBundle.style.showLimitations;
+      delete legacyBundle.style.showMethodology;
+      delete legacyBundle.style.showDiagnostics;
+      const parsedLegacy = parseImportedJson(JSON.stringify(legacyBundle));
+      const resolvedLegacy = resolveReportAppearance(parsedLegacy.style, reloaded.reportAppearance);
+      assert.equal(resolvedLegacy.includeResearchLimitations, true);
+      assert.equal(resolvedLegacy.includeConflictingInformation, false);
+    });
+    return `Migration preserved existing prefs, global persistence verified, per-report overrides & legacy bundles compatible`;
+  });
+
+  await test("V3.2.9-5: End-to-end PDF export strictly respects all 5 toggles, dynamic TOC & inline caveats (0 external calls)", async () => {
+    const rep = mkRichPresentationReport();
+    const doc = { report: rep, hidden: [], excluded: [] };
+    const fontDir = path.resolve(process.cwd(), "public/fonts");
+
+    // 1. Default clean PDF (all 5 supplementary toggles OFF)
+    const defaultSt = defaultStyle("full");
+    const defaultPdfBlob = await generatePdfBlob(doc, defaultSt, defaultExportOptions(defaultSt), fontDir);
+    const defaultBuf = new Uint8Array(await defaultPdfBlob.arrayBuffer());
+    const defaultPdfExtracted = await extractPdfText(defaultBuf, { mergePages: true });
+    const defaultText = String(defaultPdfExtracted.text ?? "");
+    assert.ok(defaultText.includes("Acme Cloud Analysis"));
+    assert.ok(defaultText.includes("Executive summary"));
+    assert.ok(defaultText.includes("Key findings"));
+    assert.ok(defaultText.includes("Company Overview"));
+    assert.ok(defaultText.includes("Source appendix"));
+    assert.ok(defaultText.includes("Conflicting sources on Founding date"), "Inline conflict caveat must remain in clean PDF");
+    assert.ok(defaultText.includes("Unverified"), "Inline unverified caveat must remain in clean PDF");
+    assert.ok(defaultText.includes("Based on search snippet only"), "Inline snippet-only caveat must remain in clean PDF");
+    assert.ok(!defaultText.includes("Conflicting information"), "Hidden Conflicting information appendix must not appear in PDF");
+    assert.ok(!defaultText.includes("Missing information"), "Hidden Missing information appendix must not appear in PDF");
+    assert.ok(!defaultText.includes("Research limitations"), "Hidden Research limitations appendix must not appear in PDF");
+    assert.ok(!defaultText.includes("Research methodology"), "Hidden Methodology appendix must not appear in PDF");
+    assert.ok(!defaultText.includes("AI generation diagnostics"), "Hidden AI diagnostics appendix must not appear in PDF");
+
+    // 2. Full PDF (all 5 supplementary toggles ON)
+    const allOnSt = styleWithAppearance(defaultSt, {
+      includeMissingInformation: true,
+      includeConflictingInformation: true,
+      includeResearchLimitations: true,
+      includeMethodology: true,
+      includeAiDiagnostics: true,
+    });
+    const allPdfBlob = await generatePdfBlob(doc, allOnSt, defaultExportOptions(allOnSt), fontDir);
+    const allBuf = new Uint8Array(await allPdfBlob.arrayBuffer());
+    const allPdfExtracted = await extractPdfText(allBuf, { mergePages: true });
+    const allText = String(allPdfExtracted.text ?? "");
+    assert.ok(allText.includes("Conflicting information"));
+    assert.ok(allText.includes("Missing information"));
+    assert.ok(allText.includes("Research limitations"));
+    assert.ok(allText.includes("Research methodology"));
+    assert.ok(allText.includes("AI generation diagnostics"));
+    assert.ok(allText.includes("gemini-3.8-flash-001"));
+    assert.ok(allText.length > defaultText.length, "Full PDF with appendices should contain more extracted text");
+    return `Real PDF verified (clean=${defaultText.length} chars, full=${allText.length} chars, inline caveats & toggles matched)`;
+  });
+
+  // =========================================================================
+  // AWRA V3.3.0 — Research Intelligence & Report Quality Overhaul (Offline Benchmarks A–G)
+  // =========================================================================
+  await test("V3.3.0 Extraction & Locale Dedup: Strips locale params, collapses localized variants, and separates community wikis from corporate pages", () => {
+    assert.equal(normalizeUrl("https://www.fandom.com/about?uselang=de&utm_source=x"), "https://fandom.com/about");
+    assert.equal(isNonTargetLocaleUrl("https://es.fandom.com/wiki/Home"), true);
+    assert.equal(isNonTargetLocaleUrl("https://fandom.com/de/about"), true);
+    assert.equal(isNonTargetLocaleUrl("https://fandom.com/about?hl=fr"), true);
+    assert.equal(isNonTargetLocaleUrl("https://fandom.com/about"), false);
+    assert.equal(
+      canonicalPageEquivalenceKey("https://es.fandom.com/about"),
+      canonicalPageEquivalenceKey("https://www.fandom.com/de/about?lang=de"),
+    );
+    const fandomEntity = [resolveEntityInfo("https://fandom.com/")];
+    const fanWiki = classifySourceOwnership("https://basketball.fandom.com/wiki/Michael_Jordan", fandomEntity, {
+      title: "Michael Jordan | Basketball Wiki",
+    });
+    assert.equal(fanWiki.ownership, "COMMUNITY_CONTENT", "User-created fan wiki subdomain must NOT be classified as TARGET_OFFICIAL");
+    const corpAbout = classifySourceOwnership("https://about.fandom.com/", fandomEntity, { title: "About Fandom" });
+    assert.equal(corpAbout.ownership, "TARGET_OFFICIAL");
+    return `Locale normalization, equivalence collapsing, and fan-wiki vs corporate ownership verified`;
+  });
+
+  await test("V3.3.0 Custom Objective Relevance: Ambiguous proper noun ('Michael Jordan' on Fandom) requests clarification without assuming corporate relation", () => {
+    const planAmbig = buildPlan({
+      url: "https://fandom.com/",
+      mode: "swot",
+      depth: "quick",
+      reportLength: "concise",
+      question: "Michael Jordan",
+    });
+    assert.ok(planAmbig.objectiveClarifications && planAmbig.objectiveClarifications.length === 1, "Must detect ambiguous unrelated proper noun");
+    const clar = planAmbig.objectiveClarifications[0];
+    assert.equal(clar.objectiveText, "Michael Jordan");
+    assert.ok(clar.suggestedInterpretations.some((s) => /presence.*Fandom/i.test(s)));
+    assert.ok(clar.suggestedInterpretations.some((s) => /wiki page/i.test(s)));
+    assert.ok(clar.suggestedInterpretations.some((s) => /separately/i.test(s)));
+    assert.ok(
+      planAmbig.searchQueries.every((q) => !/company\s+Michael Jordan/i.test(q)),
+      "Must NEVER assume a corporate relationship like 'Fandom company Michael Jordan'",
+    );
+    assert.ok(
+      planAmbig.searchQueries.some((q) => /opportunities|threats/i.test(q)),
+      "Core SWOT external query must not be crowded out by an unclarified ambiguous objective on Quick depth",
+    );
+
+    // Normal research objectives MUST NOT trigger false clarification prompts
+    const normalPlan = buildPlan({
+      url: "https://youtube.com/",
+      mode: "custom",
+      depth: "quick",
+      question: "Daily active users and advertising revenue",
+    });
+    assert.equal(normalPlan.objectiveClarifications, undefined, "Normal research dimensions must not trigger false ambiguity warnings");
+    const directCheck = detectAmbiguousObjectives(normalPlan.objectives ?? [], normalPlan.targetEntities![0]);
+    assert.equal(directCheck.length, 0);
+    return `Ambiguous objective flagged with 4 wiki-aware interpretations; normal objectives untouched`;
+  });
+
+  await test("V3.3.0 Benchmark A: Fandom SWOT Analysis (Quick/Concise, ad-funded entity, blocked primary pivot, all 4 SWOT quadrants + matrix)", async () => {
+    // 1. Entity-aware planning check (no hardcoded Fandom facts — general ad-funded platform inference)
+    assert.equal(inferEntityType({ domain: "fandom.com" }), "ad_funded_platform");
+    const plan = buildPlan({ url: "https://fandom.com/", mode: "swot", depth: "quick", reportLength: "concise", external: true });
+    for (const reqSec of ["Entity and Market Context", "Strengths", "Weaknesses", "Opportunities", "Threats", "SWOT Summary Matrix", "Strategic Implications", "Conclusion"]) {
+      assert.ok(plan.sections.includes(reqSec), `Quick SWOT must preserve mandatory section '${reqSec}'`);
+    }
+    assert.ok(plan.topics.some((t) => /advertising|ad load|community/i.test(t)), "Ad-funded platform SWOT must investigate ad/community dynamics");
+    assert.ok(!plan.topics.some((t) => /credit\/quota|free-tier adoption|enterprise tiers/i.test(t)), "Must NOT inject irrelevant SaaS pricing objectives");
+    assert.equal(plan.searchQueries.length, 2, "Quick budget allows 2 searches");
+    assert.ok(plan.searchQueries.some((q) => /strengths|weaknesses/i.test(q)), "Query 1 covers internal SWOT");
+    assert.ok(plan.searchQueries.some((q) => /opportunities|threats/i.test(q)), "Query 2 covers external SWOT");
+
+    // 2. End-to-end mocked replay: fandom.com blocked (403) + locale duplicates -> pivots to accessible independent sources!
+    const attemptedUrls: string[] = [];
+    const out = await withMockEnv({ GEMINI_API_KEY: "gem-v330" }, () =>
+      runResearch(
+        { url: "https://fandom.com/", mode: "swot", depth: "quick", reportLength: "concise", external: true, pdf: false, citation: "full" },
+        () => {},
+        undefined,
+        {
+          availabilityProbe: "skip",
+          fetchPage: async (u) => {
+            attemptedUrls.push(u);
+            if (new URL(u).hostname.replace(/^www\./, "") === "fandom.com") {
+              const err = new Error("Website returned HTTP 403");
+              throw Object.assign(err, { code: "WEBSITE_INACCESSIBLE", opts: { status: 403 } });
+            }
+            if (u.includes("reuters.com")) {
+              return mkPage(
+                u,
+                "Media & Wiki Platform Monetization Analysis — Reuters",
+                "Fandom operates an advertising-funded entertainment and gaming wiki network owned by TPG since 2018, reaching hundreds of millions of monthly visitors via search discovery. Independent coverage highlights strong organic traffic scale alongside advertiser targeting and brand partnership expansion opportunities.",
+              );
+            }
+            return mkPage(
+              u,
+              "Community Wiki UX & Rival Alternatives — The Verge",
+              "Readers and volunteer wiki editors have criticized intrusive ad load and layout clutter on Fandom, prompting several major gaming communities to migrate to independent wiki hosts such as Wiki.gg and Miraheze. Rising AI search summaries also threaten ad-supported referral traffic.",
+            );
+          },
+          discover: async () => ({ candidates: [], robotsChecked: false, sitemapsChecked: 0, warnings: [] }),
+          search: async (q) => ({
+            results: /opportunities|threats/i.test(q)
+              ? [
+                  mkSearch("https://es.fandom.com/about", "Acerca de Fandom", "Localized Spanish duplicate."),
+                  mkSearch("https://fandom.com/de/about?uselang=de", "Uber Fandom", "Localized German duplicate."),
+                  mkSearch("https://theverge.com/fandom-wiki-alternatives-ad-load", "Community Wiki UX & Rival Alternatives — The Verge", "Volunteer editors cite heavy ad load and migrate to independent alternatives like Wiki.gg while AI search threatens referral traffic."),
+                ]
+              : [
+                  mkSearch("https://fandom.com/about", "About Fandom", "Blocked apex page."),
+                  mkSearch("https://reuters.com/media/fandom-tpg-advertising-reach", "Media & Wiki Platform Monetization Analysis — Reuters", "TPG-backed ad-funded wiki platform with broad search reach and advertiser partnership opportunities."),
+                ],
+          }),
+          fetchImpl: async () =>
+            geminiJsonRes({
+              title: "Fandom SWOT Analysis",
+              executiveSummary: {
+                text: "Based on independent reporting (direct access to fandom.com returned HTTP 403), Fandom combines large search-driven audience scale with advertising monetization, but faces internal ad-load and volunteer-retention weaknesses alongside external threats from independent wiki alternatives and AI search summaries.",
+                claimRefs: ["c1", "c2"],
+              },
+              keyFindings: [
+                { text: "Fandom operates an ad-funded wiki network backed by TPG (2018), relying on high-volume search discovery for audience reach.", claimRefs: ["c1"] },
+                { text: "Heavy ad load and clutter have triggered volunteer editor migrations to rivals like Wiki.gg and Miraheze, while AI search summaries threaten referral traffic.", claimRefs: ["c2"] },
+              ],
+              sections: [
+                { heading: "Entity and Market Context", blocks: [{ type: "paragraph", text: "Fandom is an advertising-funded entertainment and gaming wiki network backed by TPG since 2018 that relies on search discovery and volunteer-contributed wikis.", claimRefs: ["c1"] }] },
+                { heading: "Strengths", blocks: [{ type: "paragraph", text: "Internal advantages include large search-driven monthly audience reach across entertainment and gaming communities, which underpins its advertising inventory.", claimRefs: ["c1"] }] },
+                { heading: "Weaknesses", blocks: [{ type: "paragraph", text: "Internal constraints documented by The Verge include heavy advertising load, layout clutter, and friction with volunteer wiki editors.", claimRefs: ["c2"] }] },
+                { heading: "Opportunities", blocks: [{ type: "paragraph", text: "External growth levers noted in independent coverage include targeted entertainment advertising and brand partnerships leveraging audience reach.", claimRefs: ["c1"] }] },
+                { heading: "Threats", blocks: [{ type: "paragraph", text: "External competitive threats include gaming communities migrating to independent hosts such as Wiki.gg and Miraheze, plus referral traffic erosion from AI search summaries.", claimRefs: ["c2"] }] },
+                {
+                  heading: "SWOT Summary Matrix",
+                  blocks: [
+                    {
+                      type: "table",
+                      caption: "Fandom SWOT Overview",
+                      columns: ["Category", "Key Documented Factor", "Business Relevance"],
+                      rows: [
+                        { cells: ["Strengths", "Large search-driven audience reach across gaming/entertainment wikis", "Drives ad inventory scale"], claimRefs: ["c1"] },
+                        { cells: ["Weaknesses", "Intrusive ad load and volunteer editor dissatisfaction", "Risks content quality and contributor churn"], claimRefs: ["c2"] },
+                        { cells: ["Opportunities", "Advertiser targeting and entertainment brand partnerships", "Higher-margin ad monetization"], claimRefs: ["c1"] },
+                        { cells: ["Threats", "Independent wiki forks (Wiki.gg, Miraheze) and AI search summaries", "Erodes traffic and community lock-in"], claimRefs: ["c2"] },
+                      ],
+                      claimRefs: ["c1", "c2"],
+                    },
+                  ],
+                },
+                { heading: "Strategic Implications", blocks: [{ type: "paragraph", text: "Analytical interpretation: balancing ad density against reader and volunteer-editor retention appears critical to defending traffic against independent wiki alternatives.", claimRefs: ["c1", "c2"] }] },
+                { heading: "Conclusion", blocks: [{ type: "paragraph", text: "While direct homepage retrieval was unavailable, independent coverage establishes clear ad-scale strengths offset by UX/editor friction and rival wiki threats.", claimRefs: ["c1", "c2"] }] },
+              ],
+              claims: [
+                { ref: "c1", text: "Fandom operates a TPG-backed (2018) advertising-funded wiki network with large search-driven reach and advertiser partnership opportunities.", evidenceIds: ["e1"], kind: "fact", conflict: false },
+                { ref: "c2", text: "Volunteer editors have criticized heavy ad load and migrated to Wiki.gg and Miraheze, while AI search summaries threaten referral traffic.", evidenceIds: ["e2"], kind: "fact", conflict: false },
+              ],
+              missingInformation: ["Official fandom.com homepage returned HTTP 403 and could not be read directly."],
+              conflicts: [],
+            }),
+        },
+      ),
+    );
+    assert.equal(out.status, "completed", `Benchmark A failed: ${JSON.stringify(out.report?.qualityGate?.mandatoryFailures)}`);
+    assert.ok(!attemptedUrls.some((u) => /es\.fandom\.com|\/de\/|uselang=de/.test(u)), "Must never waste retrieval slots on localized duplicates");
+    assert.ok(attemptedUrls.some((u) => u.includes("reuters.com")) && attemptedUrls.some((u) => u.includes("theverge.com")), "Must pivot to accessible independent full pages");
+    assert.equal(out.report!.usage.pagesRetrieved >= 2, true, "Must successfully read independent full pages instead of 0/5");
+    assert.equal(out.report!.qualityGate?.passed, true);
+    return `Fandom SWOT completed with all 4 quadrants + matrix, ${out.report!.usage.pagesRetrieved} full pages read, 0 locale waste, score ${out.report!.qualityGate!.score}/100`;
+  });
+
+  await test("V3.3.0 Benchmark B, C, D, E: Mode-specific structures & entity-aware planning across Brand (GitHub), Product (Gamma), Custom (YouTube), Trust (Britannica)", async () => {
+    // Benchmark B: GitHub Brand Analysis with founders
+    const ghPlan = buildPlan({
+      url: "https://github.com/",
+      mode: "brand",
+      depth: "standard",
+      question: "Identify founders, founding history, and ownership changes",
+    });
+    assert.equal(ghPlan.targetEntities?.[0].entityType, "saas_company");
+    assert.ok(ghPlan.sections.some((s) => /Visual Identity/i.test(s)));
+    assert.ok(ghPlan.sections.some((s) => /Product Ecosystem/i.test(s)));
+    assert.ok(ghPlan.sections.some((s) => /Customer Perception/i.test(s)));
+    assert.ok(ghPlan.topics.some((t) => /founders/i.test(t)) && ghPlan.topics.some((t) => /Brand Identity/i.test(t)));
+
+    // Benchmark C: Gamma Product & Pricing Analysis
+    const gammaPlan = buildPlan({ url: "https://gamma.app/", mode: "product_pricing", depth: "quick" });
+    assert.equal(gammaPlan.targetEntities?.[0].entityType, "saas_company");
+    for (const sec of ["Product Overview", "Features and Capabilities", "Pricing and Commercial Model", "Strengths", "Limitations", "Alternatives", "Overall Assessment"]) {
+      assert.ok(gammaPlan.sections.includes(sec), `Gamma Quick Product Analysis must include '${sec}'`);
+    }
+
+    // Benchmark D: YouTube Custom Research (question-driven structure)
+    const ytPlan = buildPlan({
+      url: "https://youtube.com/",
+      mode: "custom",
+      depth: "standard",
+      question: "Daily active users and creator revenue split; competitive response to TikTok Shorts",
+    });
+    assert.equal(ytPlan.targetEntities?.[0].entityType, "ad_funded_platform");
+    assert.ok(ytPlan.sections.some((s) => /Daily active users/i.test(s)), "Custom Research must build sections directly from user questions");
+    assert.ok(ytPlan.sections.some((s) => /TikTok Shorts/i.test(s)), "Custom Research must split multi-part user questions into distinct sections");
+
+    // Benchmark E: Britannica Website Trust Analysis (media_publisher entity + Trust structure)
+    const britPlan = buildPlan({ url: "https://www.britannica.com/", mode: "trust", depth: "standard" });
+    assert.equal(britPlan.targetEntities?.[0].entityType, "media_publisher");
+    for (const sec of ["Website Ownership", "Publisher Credibility", "Content Transparency", "Source Quality", "Commercial Disclosures", "Security Indicators", "Reputation", "Risks and Limitations", "Overall Assessment"]) {
+      assert.ok(britPlan.sections.includes(sec), `Trust Analysis must include '${sec}'`);
+    }
+    assert.ok(britPlan.topics.some((t) => /editorial standards|fact-checking/i.test(t)), "Media publisher Trust Analysis must investigate editorial standards");
+    return `Verified entity types & mandatory structures for GitHub Brand, Gamma Product, YouTube Custom, and Britannica Trust`;
+  });
+
+  await test("V3.3.0 Benchmark F: 100% snippet-only research cannot be marked comprehensive PASS and surfaces explicit coverage limitations", async () => {
+    const out = await withMockEnv({ GEMINI_API_KEY: "gem-v330" }, () =>
+      runResearch(
+        { url: "https://opaque-site.example/", mode: "company_profile", depth: "quick", reportLength: "concise", external: true, pdf: false },
+        () => {},
+        undefined,
+        {
+          availabilityProbe: "skip",
+          fetchPage: async () => {
+            const err = new Error("HTTP 403 Forbidden");
+            throw Object.assign(err, { code: "WEBSITE_INACCESSIBLE", opts: { status: 403 } });
+          },
+          discover: async () => ({ candidates: [], robotsChecked: false, sitemapsChecked: 0, warnings: [] }),
+          search: async () => ({
+            results: [
+              mkSearch("https://directory.example/opaque-site", "Opaque Site Listing", "Opaque Site provides regional logistics tools in Ohio according to a brief directory snippet."),
+            ],
+          }),
+          fetchImpl: async () =>
+            geminiJsonRes({
+              title: "Opaque Site Profile (Snippet-Only Coverage)",
+              executiveSummary: { text: "Direct pages could not be retrieved; a single directory snippet describes Opaque Site as a regional logistics tool provider in Ohio.", claimRefs: ["c1"] },
+              keyFindings: [{ text: "Only one search snippet was retrievable, describing regional logistics tools in Ohio.", claimRefs: ["c1"] }],
+              sections: [
+                { heading: "Company Overview", blocks: [{ type: "paragraph", text: "A single search snippet identifies Opaque Site as a regional logistics tool provider in Ohio; full pages could not be read.", claimRefs: ["c1"] }] },
+              ],
+              claims: [{ ref: "c1", text: "A directory snippet describes Opaque Site as a regional logistics tool provider in Ohio.", evidenceIds: ["e1"], kind: "fact", conflict: false }],
+              missingInformation: ["No full webpages could be retrieved; founders, pricing, and competitors are unavailable."],
+              conflicts: [],
+            }),
+        },
+      ),
+    );
+    assert.ok(out.report);
+    assert.equal(out.report!.coverageStatus, "limited", "All-snippet report must have coverageStatus='limited'");
+    assert.ok(out.report!.limitations.some((l) => /No full webpages could be retrieved/i.test(l)));
+    assert.equal(out.report!.qualityGate?.passed, false, "All-snippet report must NOT receive comprehensive PASS");
+    assert.equal(out.report!.qualityGate?.verdict, "PARTIAL");
+    assert.ok((out.report!.qualityGate?.score ?? 100) <= 74, "All-snippet score must be capped below 80");
+    return `All-snippet report honestly flagged limited & PARTIAL (score=${out.report!.qualityGate!.score}/100)`;
+  });
+
+  await test("V3.3.0 Benchmark G: Deliberately incomplete SWOT triggers bounded targeted recovery; unrecovered incomplete SWOT fails mandatory quality gate", async () => {
+    // Part 1: Initial SWOT omits Opportunities & Threats -> automatic targeted continuation recovers them!
+    let aiCall = 0;
+    const recovered = await withMockEnv({ GEMINI_API_KEY: "gem-v330" }, () =>
+      runResearch(
+        { url: "https://acmecloud.example/", mode: "swot", depth: "quick", reportLength: "concise", external: false, pdf: false },
+        () => {},
+        undefined,
+        {
+          availabilityProbe: "skip",
+          fetchPage: async () => acmePage(),
+          discover: async () => ({ candidates: [], robotsChecked: false, sitemapsChecked: 0, warnings: [] }),
+          fetchImpl: async () => {
+            aiCall++;
+            if (aiCall === 1) {
+              // Deliberately incomplete SWOT (missing Opportunities & Threats!)
+              return geminiJsonRes({
+                title: "Acme Cloud SWOT Analysis",
+                executiveSummary: { text: "Acme Cloud offers managed PostgreSQL and Pro hosting from $20/month.", claimRefs: ["c1"] },
+                keyFindings: [{ text: "Transparent $20/month Pro pricing and managed PostgreSQL.", claimRefs: ["c1"] }],
+                sections: [
+                  { heading: "Entity and Market Context", blocks: [{ type: "paragraph", text: "Acme Cloud is a managed cloud hosting platform launched in 2021.", claimRefs: ["c1"] }] },
+                  { heading: "Strengths", blocks: [{ type: "paragraph", text: "Managed containers and automated PostgreSQL backups starting at $20/month.", claimRefs: ["c1"] }] },
+                  { heading: "Weaknesses", blocks: [{ type: "paragraph", text: "Enterprise contract pricing is not publicly listed on the homepage.", claimRefs: ["c1"] }] },
+                ],
+                claims: [{ ref: "c1", text: "Acme Cloud launched in 2021 offering managed containers, PostgreSQL backups, and $20/month Pro workspaces.", evidenceIds: ["e1"], kind: "fact", conflict: false }],
+                missingInformation: [],
+                conflicts: [],
+              });
+            }
+            // Continuation batch supplies the missing SWOT quadrants + matrix!
+            return geminiJsonRes({
+              title: "Acme Cloud SWOT Analysis",
+              executiveSummary: { text: "", claimRefs: [] },
+              keyFindings: [],
+              sections: [
+                { heading: "Opportunities", blocks: [{ type: "paragraph", text: "Expansion across mid-market engineering teams seeking custom Enterprise contracts (limited external market data in single-page run).", claimRefs: ["b_c1"] }] },
+                { heading: "Threats", blocks: [{ type: "paragraph", text: "No external competitor sources were collected in this official-only run; competitive market threats remain a documented evidence gap.", claimRefs: ["b_c1"] }] },
+                {
+                  heading: "SWOT Summary Matrix",
+                  blocks: [
+                    {
+                      type: "table",
+                      caption: "Acme Cloud SWOT Matrix",
+                      columns: ["Quadrant", "Summary"],
+                      rows: [
+                        { cells: ["Strengths", "Managed PostgreSQL & $20/mo Pro tier"], claimRefs: ["b_c1"] },
+                        { cells: ["Weaknesses", "Undisclosed Enterprise contract pricing"], claimRefs: ["b_c1"] },
+                        { cells: ["Opportunities", "Enterprise team expansion"], claimRefs: ["b_c1"] },
+                        { cells: ["Threats", "External competitive landscape not retrieved"], claimRefs: ["b_c1"] },
+                      ],
+                      claimRefs: ["b_c1"],
+                    },
+                  ],
+                },
+                { heading: "Strategic Implications", blocks: [{ type: "paragraph", text: "Analytical interpretation: publishing clearer Enterprise tier benchmarks could support upmarket conversion.", claimRefs: ["b_c1"] }] },
+                { heading: "Conclusion", blocks: [{ type: "paragraph", text: "Acme Cloud demonstrates clear managed hosting strengths with documented external-evidence limits.", claimRefs: ["b_c1"] }] },
+              ],
+              claims: [{ ref: "b_c1", text: "Acme Cloud offers custom Enterprise contracts alongside $20/month Pro workspaces.", evidenceIds: ["e1"], kind: "fact", conflict: false }],
+              missingInformation: ["External competitor and market threat sources were not enabled."],
+              conflicts: [],
+            });
+          },
+        },
+      ),
+    );
+    assert.equal(aiCall, 2, "Must trigger bounded targeted continuation when Opportunities/Threats are missing");
+    assert.ok(recovered.report!.sections.some((s) => /Opportunities/i.test(s.heading)));
+    assert.ok(recovered.report!.sections.some((s) => /Threats/i.test(s.heading)));
+    assert.equal(recovered.report!.qualityGate?.passed, true);
+
+    // Part 2: Direct quality gate check on an unrecovered incomplete SWOT (missing Opportunities & Threats) -> MUST FAIL/PARTIAL!
+    const incompleteSwot = mkRichPresentationReport({
+      mode: "swot",
+      modeLabel: "SWOT Analysis",
+      sections: [
+        { id: "s1", heading: "Strengths", blocks: [{ type: "paragraph", text: "Strong product offering.", claimIds: ["clm_1"], cites: [1] }] },
+        { id: "s2", heading: "Weaknesses", blocks: [{ type: "paragraph", text: "Limited disclosures.", claimIds: ["clm_1"], cites: [1] }] },
+      ],
+    });
+    const swotPlan = buildPlan({ url: "https://acmecloud.example/", mode: "swot", depth: "quick" });
+    const gate = evaluateReportQualityGate({
+      report: incompleteSwot,
+      plan: swotPlan,
+      sources: [],
+      passages: [],
+      evidenceMatrix: [],
+    });
+    assert.equal(gate.passed, false, "SWOT missing Opportunities & Threats MUST NEVER pass quality gate");
+    assert.ok(
+      gate.mandatoryFailures.some((f) => f.includes("MANDATORY_MODE_SECTION_MISSING") && f.includes("Opportunities") && f.includes("Threats")),
+      `Expected MANDATORY_MODE_SECTION_MISSING for Opportunities & Threats, got: ${JSON.stringify(gate.mandatoryFailures)}`,
+    );
+    return `Bounded recovery completed missing SWOT quadrants (2 AI calls); unrecovered incomplete SWOT rejected (${gate.verdict}, ${gate.score}/100)`;
+  });
+
+  await test("V3.3.0.1 Fix 1: Quick depth Gemini 503 on availability probe pivots to Groq on attempt 2/2 (no budget starvation)", async () => {
+    const called: string[] = [];
+    const out = await withMockEnv(
+      { GEMINI_API_KEY: "gem-k", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "sk-or-v1-mock" },
+      () =>
+        runResearch(
+          { url: "https://fandom.com/", mode: "swot", depth: "quick", reportLength: "concise", external: false, pdf: false },
+          () => {},
+          undefined,
+          {
+            availabilityProbe: "always",
+            fetchPage: async (u) =>
+              mkPage(
+                u,
+                "Fandom | Entertainment & Gaming Wiki Platform",
+                "Fandom operates an ad-funded entertainment and gaming wiki network serving 350 million monthly users across 250,000 community-edited wikis. Readers and volunteer editors frequently criticize heavy display ad density while independent wiki forks such as wiki.gg and AI search overviews threaten referral traffic.",
+              ),
+            discover: async () => ({ candidates: [], robotsChecked: true, sitemapsChecked: 0, warnings: [] }),
+            fetchImpl: async (url) => {
+              const s = String(url);
+              called.push(s);
+              if (s.includes("generativelanguage.googleapis.com")) {
+                return new Response(
+                  JSON.stringify({ error: { status: "UNAVAILABLE", message: "This model is currently experiencing high demand." } }),
+                  { status: 503, headers: { "content-type": "application/json" } },
+                );
+              }
+              assert.ok(s.includes("api.groq.com"), `Expected Groq on attempt 2/2, got ${s}`);
+              return new Response(
+                JSON.stringify({
+                  model: "openai/gpt-oss-120b",
+                  choices: [
+                    {
+                      message: {
+                        content: JSON.stringify({
+                          title: "Fandom SWOT Analysis",
+                          executiveSummary: { text: "Fandom combines 350M monthly user reach with ad-load and wiki-fork challenges.", claimRefs: ["c1"] },
+                          keyFindings: [{ text: "Ad-funded wiki network serving 350 million monthly users across 250,000 wikis.", claimRefs: ["c1"] }],
+                          sections: [
+                            { heading: "Executive Summary", blocks: [{ type: "paragraph", text: "Fandom serves 350 million monthly users across 250,000 community-edited wikis.", claimRefs: ["c1"] }] },
+                            { heading: "Company / Entity Overview", blocks: [{ type: "paragraph", text: "Ad-funded entertainment and gaming wiki platform.", claimRefs: ["c1"] }] },
+                            { heading: "Strengths", blocks: [{ type: "paragraph", text: "Massive audience scale of 350 million monthly users across 250,000 wikis.", claimRefs: ["c1"] }] },
+                            { heading: "Weaknesses", blocks: [{ type: "paragraph", text: "Heavy display ad density drives reader and volunteer editor friction.", claimRefs: ["c1"] }] },
+                            { heading: "Opportunities", blocks: [{ type: "paragraph", text: "Entertainment brand partnerships leveraging 350 million monthly users.", claimRefs: ["c1"] }] },
+                            { heading: "Threats", blocks: [{ type: "paragraph", text: "Independent wiki forks such as wiki.gg and AI search overviews threaten referral traffic.", claimRefs: ["c1"] }] },
+                            {
+                              heading: "SWOT Summary Matrix",
+                              blocks: [
+                                {
+                                  type: "table",
+                                  columns: ["Quadrant", "Key Evidenced Factors"],
+                                  rows: [
+                                    { cells: ["Strengths", "350M monthly users across 250,000 wikis"], claimRefs: ["c1"] },
+                                    { cells: ["Weaknesses", "Heavy display ad density & editor friction"], claimRefs: ["c1"] },
+                                    { cells: ["Opportunities", "Entertainment partnerships & audience monetization"], claimRefs: ["c1"] },
+                                    { cells: ["Threats", "Independent wiki forks (wiki.gg) & AI search overviews"], claimRefs: ["c1"] },
+                                  ],
+                                  claimRefs: ["c1"],
+                                },
+                              ],
+                            },
+                            { heading: "Strategic Implications", blocks: [{ type: "paragraph", text: "Balancing display ad monetization against volunteer editor retention is critical.", claimRefs: ["c1"] }] },
+                            { heading: "Conclusion", blocks: [{ type: "paragraph", text: "Fandom retains strong reach while facing competitive wiki migration pressures.", claimRefs: ["c1"] }] },
+                          ],
+                          claims: [
+                            { ref: "c1", text: "Fandom operates an ad-funded wiki network with 350 million monthly users across 250,000 wikis while facing ad-density criticisms, wiki.gg forks, and AI search overview threats.", evidenceIds: ["e1"], kind: "fact", conflict: false },
+                          ],
+                          missingInformation: [],
+                          conflicts: [],
+                        }),
+                      },
+                      finish_reason: "stop",
+                    },
+                  ],
+                  usage: { prompt_tokens: 410, completion_tokens: 320, total_tokens: 730 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            },
+          },
+        ),
+    );
+    assert.equal(out.status, "completed", `Expected completed report via Groq fallback, got status=${out.status}`);
+    assert.equal(out.report?.analysisStatus, "complete");
+    assert.equal(called.length, 2, `Must complete within Quick 2/2 AI budget, got ${called.length} calls: ${JSON.stringify(called)}`);
+    assert.ok(called[0].includes("gemini-3.8-flash"), "Attempt 1 should probe Gemini 3.8 Flash");
+    assert.ok(called[1].includes("api.groq.com"), "Attempt 2 must pivot to Groq rather than spending final attempt on sibling Gemini 3.5");
+    assert.equal(called.filter((u) => u.includes("openrouter")).length, 0, "Must not touch OpenRouter when Groq succeeds");
+    assert.equal(out.report?.generationTelemetry?.primaryProvider, "groq");
+    assert.equal(out.report?.generationTelemetry?.primaryRequestedModel, "openai/gpt-oss-120b");
+    return `Gemini 3.8 503 probe -> pivoted cleanly to Groq (openai/gpt-oss-120b) within 2/2 Quick AI budget`;
+  });
+
+  await test("V3.3.0.1 Fix 2: Strategic Implications & ad-funded monetization questions never emit SaaS pricing tiers", async () => {
+    const plan = buildPlan({ url: "https://fandom.com/", mode: "swot", depth: "quick" });
+    const stratObj = plan.objectives?.find((o) => /Strategic Implications/i.test(o.text));
+    assert.ok(stratObj, "SWOT plan must include Strategic Implications objective");
+    const allQuestions = (plan.objectives ?? []).flatMap((o) => o.questions).join(" ");
+    assert.ok(!/free and paid plans|billing cadence|enterprise terms|differentiate .* tiers/i.test(allQuestions), `Ad-funded SWOT questions must not ask for SaaS pricing tiers: ${allQuestions}`);
+    assert.ok(stratObj!.questions.some((q) => /strengths|weaknesses|trade-offs|priorities/i.test(q)), `Expected strategic cross-quadrant questions, got: ${JSON.stringify(stratObj!.questions)}`);
+
+    const adMonetizationQs = questionsForObjective("Monetization & Community Model: Advertising revenue and sponsorships", "Fandom", "ad_funded_platform");
+    assert.ok(adMonetizationQs.some((q) => /advertising|sponsorships|ad load/i.test(q)));
+    assert.ok(!adMonetizationQs.some((q) => /billing cadence|free and paid plans/i.test(q)));
+
+    const saasPricingQs = questionsForObjective("Pricing & Plans: Commercial tiers and enterprise billing", "Stripe", "saas_company");
+    assert.ok(saasPricingQs.some((q) => /free and paid plans|billing cadence/i.test(q)), "SaaS entities must retain pricing tier questions");
+    return `Strategic Implications & ad_funded_platform questions verified free of SaaS pricing mismatch; SaaS pricing questions preserved`;
+  });
+
+  await test("V3.3.0.1 Fix 3: Forum threads on community.* classified as COMMUNITY_CONTENT and thin SEO essay farms penalized/capped", async () => {
+    const fandomEntity = resolveEntityInfo("https://fandom.com/");
+    const forumCls = classifySourceOwnership("https://community.fandom.com/f/p/4400000000003821550", [fandomEntity], {
+      title: "Why are ads so intrusive on Fandom?",
+    });
+    assert.equal(forumCls.ownership, "COMMUNITY_CONTENT", "community.fandom.com/f/p/... must be COMMUNITY_CONTENT, not TARGET_OFFICIAL");
+    assert.equal(forumCls.type, "community_discussion");
+
+    const staffBlogCls = classifySourceOwnership("https://community.fandom.com/wiki/Community_Central:Staff_Blog", [fandomEntity], {
+      title: "Fandom Staff Blog",
+    });
+    assert.equal(staffBlogCls.ownership, "TARGET_OFFICIAL", "Official staff blog must remain TARGET_OFFICIAL");
+
+    const seoFarms = [
+      "https://canvasbusinessmodel.com/blogs/swot-analysis/fandom-swot-analysis",
+      "https://www.fernfortuniversity.com/term-papers/swot/1433/fandom.php",
+      "https://oboe.com/fandom-swot",
+      "https://polaris7.io/fandom-swot-analysis",
+    ];
+    for (const u of seoFarms) {
+      const auth = assessSourceAuthority({ url: u, title: "Fandom SWOT Analysis", ownership: "THIRD_PARTY_ANALYSIS", targetEntities: [fandomEntity] });
+      assert.equal(auth.tier, "low", `${u} must be classified as low-authority thin SEO aggregator`);
+    }
+
+    const reputableScore = scoreSearchResultRelevance(
+      { title: "Fandom wiki migration and ad criticisms", url: "https://www.theverge.com/2024/fandom-wikis", domain: "theverge.com", snippet: "Fandom faces community migrations to wiki.gg over heavy advertising." },
+      ["fandom.com"],
+      fandomEntity.terms,
+      [fandomEntity],
+    );
+    const seoFarmScore = scoreSearchResultRelevance(
+      { title: "Fandom SWOT Analysis", url: seoFarms[0], domain: "canvasbusinessmodel.com", snippet: "Fandom SWOT analysis strengths weaknesses opportunities threats." },
+      ["fandom.com"],
+      fandomEntity.terms,
+      [fandomEntity],
+    );
+    assert.ok(reputableScore > seoFarmScore + 4, `Reputable reporting (${reputableScore}) must strongly outrank thin SEO SWOT farm (${seoFarmScore})`);
+
+    // Filter cap: when >= 3 stronger sources exist, thin SEO snippet farms are capped at <= 2
+    const plan = buildPlan({ url: "https://fandom.com/", mode: "swot", depth: "quick" });
+    const mixedSources: ResearchSource[] = [
+      mkResearchSource(
+        "s_off",
+        "https://about.fandom.com/about",
+        "About Fandom",
+        "Fandom operates an ad-funded entertainment and gaming wiki network serving more than 350 million monthly unique visitors across over 250,000 community-edited wikis worldwide, partnering with major studios and advertisers.",
+        [fandomEntity],
+        { origin: "user_provided" },
+      ),
+      mkResearchSource(
+        "s_verge",
+        "https://www.theverge.com/fandom",
+        "The Verge on Fandom",
+        "Fandom faces ongoing criticisms from volunteer wiki editors and readers over intrusive display advertising, prompting several major gaming communities to fork and migrate to independent hosts such as wiki.gg.",
+        [fandomEntity],
+        { origin: "web_search" },
+      ),
+      mkResearchSource(
+        "s_wiki",
+        "https://en.wikipedia.org/wiki/Fandom_(website)",
+        "Fandom - Wikipedia",
+        "Fandom (formerly known as Wikia) was founded in 2004 by Jimmy Wales and Angela Beesley Starling and operates an ad-supported wiki hosting service covering movies, television, comics, and video games.",
+        [fandomEntity],
+        { origin: "web_search" },
+      ),
+      ...seoFarms.map((u, idx) =>
+        mkResearchSource(`s_seo_${idx}`, u, `Fandom SWOT Analysis #${idx + 1}`, "Fandom strengths weaknesses opportunities threats advertising reach competition and community wiki scale.", [fandomEntity], {
+          origin: "web_search",
+          completeness: "search_snippet_only",
+        }),
+      ),
+    ];
+    const filtered = filterRelevantSources(mixedSources, [fandomEntity], plan);
+    const keptLowSnippets = filtered.relevant.filter((s) => s.authorityTier === "low" && s.completeness === "search_snippet_only").length;
+    assert.ok(keptLowSnippets <= 2, `Thin SEO snippet farms must be capped at <= 2 when strong sources exist, got ${keptLowSnippets}`);
+    return `Forum threads tagged COMMUNITY_CONTENT; thin SEO SWOT farms penalized (${seoFarmScore} vs ${reputableScore}) & capped to ${keptLowSnippets}/4`;
+  });
+
+  await test("V3.3.0.1 Fix 4: Account-drawer UI boilerplate stripped & evidence_only reports set coverageStatus='limited'", async () => {
+    const html = `<html><head><title>Fandom</title></head><body><main>
+      <p>New to Fandom? Unlock more settings:</p>
+      <p>Create your free account or log in to save your choices across sessions.</p>
+      <p>Disable on-wiki scripts and stylesheets.</p>
+      <p>Fandom is the world's largest fan platform, connecting over 350 million monthly visitors across 250,000 entertainment and gaming communities.</p>
+    </main></body></html>`;
+    const extracted = extractHtml(html, "https://fandom.com/");
+    assert.ok(!/New to Fandom\?|Create your free account or log in|Disable on-wiki scripts/i.test(extracted.text), `Account boilerplate leaked into extracted text: ${extracted.text}`);
+    assert.ok(extracted.text.includes("350 million monthly visitors"), "Substantive content must be preserved");
+
+    const evOnly = await withMockEnv({ GEMINI_API_KEY: "", GROQ_API_KEY: "gsk_mock", OPENROUTER_API_KEY: "" }, () =>
+      runResearch(
+        { url: "https://fandom.com/", mode: "swot", depth: "quick", reportLength: "concise", external: false, pdf: false },
+        () => {},
+        undefined,
+        {
+          availabilityProbe: "skip",
+          fetchPage: async (u) =>
+            mkPage(
+              u,
+              "Fandom",
+              "Fandom operates more than 250,000 community-edited entertainment and gaming wikis reaching over 350 million monthly visitors worldwide, supported primarily by digital advertising and studio sponsorships.",
+            ),
+          discover: async () => ({ candidates: [], robotsChecked: true, sitemapsChecked: 0, warnings: [] }),
+          fetchImpl: async () => new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429 }),
+        },
+      ),
+    );
+    assert.equal(evOnly.status, "partial");
+    assert.equal(evOnly.report?.analysisStatus, "evidence_only");
+    assert.equal(evOnly.report?.coverageStatus, "limited", "evidence_only partial report must report coverageStatus='limited', never 'complete'");
+    return `UI account-drawer chrome stripped cleanly; evidence_only report coverageStatus='limited' verified`;
   });
 
   console.log(`\n=== AUDIT SUITE SUMMARY: ${passedTests} passed, ${failedTests} failed (0 live API calls) ===`);

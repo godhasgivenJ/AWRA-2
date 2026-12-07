@@ -1,8 +1,31 @@
 // Client-side A4 PDF document renderer (@react-pdf/renderer) with 6 shared design templates & local bundled fonts.
 import React from "react";
 import { Circle, Document, Font, Image, Line, Link, Page, Path, Polyline, Rect, Svg, Text, View, pdf } from "@react-pdf/renderer";
-import { citesOf, isEvidenceOnlyReport, safeHref, sanitizeExternalLabel, STATUS_LABEL, type DocData, type DocStyle, type TemplateId } from "./doc";
-import { completenessLabel, defaultExportOptions, formatSourceTitle, safeLogoDataUrl, showCite, sourceTypeLabel, splitWideTable, visibleSections, type ExportOptions } from "./export";
+import {
+  citesOf,
+  inlineCaveatsForClaims,
+  isEvidenceOnlyReport,
+  materialUncertaintyNotes,
+  safeHref,
+  sanitizeExternalLabel,
+  STATUS_LABEL,
+  type DocData,
+  type DocStyle,
+  type TemplateId,
+} from "./doc";
+import {
+  buildTocEntries,
+  completenessLabel,
+  defaultExportOptions,
+  formatAiDiagnosticsLines,
+  formatSourceTitle,
+  safeLogoDataUrl,
+  showCite,
+  sourceTypeLabel,
+  splitWideTable,
+  visibleSections,
+  type ExportOptions,
+} from "./export";
 import type { Block } from "./schema";
 
 let registeredBase = "";
@@ -114,6 +137,19 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
   const logo = safeLogoDataUrl(o.logoDataUrl);
   const retrieved = r.sources.filter((s) => s.completeness !== "search_snippet_only").length;
   const cleanSites = r.websites.map(sanitizeExternalLabel).filter(Boolean).join(", ");
+  const tocEntries = buildTocEntries(d, o);
+  const unattributedCaveats = materialUncertaintyNotes(r, o);
+  const diagLines = o.includeAiDiagnostics ? formatAiDiagnosticsLines(r) : [];
+
+  const InlineCaveat = ({ ids }: { ids: string[] }) => {
+    const list = inlineCaveatsForClaims(r, ids, d.excluded);
+    if (!list.length) return null;
+    return (
+      <Text style={{ fontSize: 8.2, color: "#71717a", fontStyle: "italic" }}>
+        {` (${safePdfText(list.join("; "))})`}
+      </Text>
+    );
+  };
 
   const InlineCites = ({ ns, isKey }: { ns: number[]; isKey: boolean }) => {
     if (!showCite(style.citation, isKey) || !ns.length) return null;
@@ -208,14 +244,14 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
       case "paragraph":
         return (
           <Text style={{ marginBottom: T.paraGap, lineHeight: T.lineHeight }}>
-            {safePdfText(b.text)}<InlineCites ns={b.cites} isKey={false} />
+            {safePdfText(b.text)}<InlineCites ns={b.cites} isKey={false} /><InlineCaveat ids={b.claimIds} />
           </Text>
         );
       case "quote":
         return (
           <View style={{ borderLeftWidth: 2.5, borderLeftColor: accent, paddingLeft: 9, marginVertical: 5 }}>
             <Text style={{ fontStyle: "italic", color: "#3f3f46", lineHeight: T.lineHeight }}>
-              {safePdfText(b.text)}<InlineCites ns={b.cites} isKey={true} />
+              {safePdfText(b.text)}<InlineCites ns={b.cites} isKey={true} /><InlineCaveat ids={b.claimIds} />
             </Text>
           </View>
         );
@@ -231,7 +267,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
           }}>
             <Text style={{ lineHeight: T.lineHeight }}>
               <Text style={{ fontWeight: 600 }}>{b.tone === "warning" ? "Important: " : "Note: "}</Text>
-              {safePdfText(b.text)}<InlineCites ns={b.cites} isKey={true} />
+              {safePdfText(b.text)}<InlineCites ns={b.cites} isKey={true} /><InlineCaveat ids={b.claimIds} />
             </Text>
           </View>
         );
@@ -243,7 +279,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
               <View key={idx} style={{ flexDirection: "row", marginBottom: 3, paddingLeft: 4 }}>
                 <Text style={{ width: 16, color: "#52525b" }}>{b.type === "bullets" ? "• " : `${idx + 1}. `}</Text>
                 <Text style={{ flex: 1, lineHeight: T.lineHeight }}>
-                  {safePdfText(item.text)}<InlineCites ns={item.cites} isKey={false} />
+                  {safePdfText(item.text)}<InlineCites ns={item.cites} isKey={false} /><InlineCaveat ids={item.claimIds} />
                 </Text>
               </View>
             ))}
@@ -370,16 +406,16 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
           ) : null}
         </View>
 
-        {/* Compact 2-column Table of contents (wraps naturally when sections > 10 to prevent blank page jumps) */}
+        {/* Compact 2-column Table of contents (dynamic: reflects ONLY visible sections & enabled appendices) */}
         {o.includeToc && secs.length > 1 ? (
-          <View wrap={secs.length > 10} style={{ marginBottom: 8, paddingVertical: 6, paddingHorizontal: 9, backgroundColor: "#fafafa", borderWidth: 0.5, borderColor: "#e4e4e7" }}>
+          <View wrap={tocEntries.length > 10} style={{ marginBottom: 8, paddingVertical: 6, paddingHorizontal: 9, backgroundColor: "#fafafa", borderWidth: 0.5, borderColor: "#e4e4e7" }}>
             <Text style={{ fontSize: 9, fontWeight: 600, marginBottom: 3, color: "#18181b" }}>Contents</Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-              {secs.map((s, i) => (
-                <View key={s.id} style={{ flexDirection: "row", width: "50%", marginBottom: 2, paddingRight: 6 }}>
+              {tocEntries.map((entry, i) => (
+                <View key={entry.id} style={{ flexDirection: "row", width: "50%", marginBottom: 2, paddingRight: 6 }}>
                   <Text style={{ width: 18, fontSize: 8.5, color: "#71717a", fontFamily: "AwraMono" }}>{`${i + 1}. `}</Text>
-                  <Link src={`#section-${i + 1}`} style={{ fontSize: 8.6, color: accent, textDecoration: "none", flex: 1 }}>
-                    {safePdfText(s.heading)}
+                  <Link src={`#${entry.id}`} style={{ fontSize: 8.6, color: accent, textDecoration: "none", flex: 1 }}>
+                    {safePdfText(entry.label)}
                   </Link>
                 </View>
               ))}
@@ -393,7 +429,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
             <View wrap={false}>
               <SectionHeading text="Executive summary" />
               <Text style={{ lineHeight: T.lineHeight }}>
-                {safePdfText(r.executiveSummary.text.trim())}<InlineCites ns={r.executiveSummary.cites} isKey={true} />
+                {safePdfText(r.executiveSummary.text.trim())}<InlineCites ns={r.executiveSummary.cites} isKey={true} /><InlineCaveat ids={r.executiveSummary.claimIds} />
               </Text>
             </View>
           </View>
@@ -407,7 +443,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
               <View style={{ flexDirection: "row", marginBottom: 3, paddingLeft: 4 }}>
                 <Text style={{ width: 14, color: accent, fontWeight: 600 }}>•</Text>
                 <Text style={{ flex: 1, lineHeight: T.lineHeight }}>
-                  {safePdfText(r.keyFindings[0].text)}<InlineCites ns={r.keyFindings[0].cites} isKey={true} />
+                  {safePdfText(r.keyFindings[0].text)}<InlineCites ns={r.keyFindings[0].cites} isKey={true} /><InlineCaveat ids={r.keyFindings[0].claimIds} />
                 </Text>
               </View>
             </View>
@@ -415,7 +451,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
               <View key={k.id} wrap={false} style={{ flexDirection: "row", marginBottom: 3, paddingLeft: 4 }}>
                 <Text style={{ width: 14, color: accent, fontWeight: 600 }}>•</Text>
                 <Text style={{ flex: 1, lineHeight: T.lineHeight }}>
-                  {safePdfText(k.text)}<InlineCites ns={k.cites} isKey={true} />
+                  {safePdfText(k.text)}<InlineCites ns={k.cites} isKey={true} /><InlineCaveat ids={k.claimIds} />
                 </Text>
               </View>
             ))}
@@ -474,9 +510,21 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
           );
         })}
 
-        {/* Conflicting information */}
-        {r.conflicts.length > 0 ? (
-          <View>
+        {/* Material evidence caveats when optional appendices are hidden */}
+        {unattributedCaveats.length > 0 ? (
+          <View wrap={false} style={{ marginTop: 8, borderLeftWidth: 2.5, borderLeftColor: "#b45309", backgroundColor: "#fffbeb", paddingVertical: 5, paddingHorizontal: 8 }}>
+            {unattributedCaveats.map((note, idx) => (
+              <Text key={idx} style={{ fontSize: 8.8, color: "#78350f", marginBottom: idx < unattributedCaveats.length - 1 ? 2 : 0 }}>
+                <Text style={{ fontWeight: 600 }}>Evidence note: </Text>
+                {safePdfText(sanitizeExternalLabel(note))}
+              </Text>
+            ))}
+          </View>
+        ) : null}
+
+        {/* Conflicting information (optional appendix) */}
+        {o.includeConflictingInformation && r.conflicts.length > 0 ? (
+          <View id="sec-conflicts">
             <View wrap={false}>
               <SectionHeading text="Conflicting information" />
               {r.conflicts[0] ? (
@@ -513,9 +561,9 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
           </View>
         ) : null}
 
-        {/* Missing information (glue heading + first item only so multi-item lists never force blank pages) */}
-        {r.missingInformation.length > 0 ? (
-          <View>
+        {/* Missing information (optional appendix) */}
+        {o.includeMissingInformation && r.missingInformation.length > 0 ? (
+          <View id="sec-missing">
             <View wrap={false}>
               <SectionHeading text="Missing information" />
               <View style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
@@ -532,9 +580,9 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
           </View>
         ) : null}
 
-        {/* Research limitations */}
-        {r.limitations.length > 0 ? (
-          <View>
+        {/* Research limitations (optional appendix) */}
+        {o.includeResearchLimitations && r.limitations.length > 0 ? (
+          <View id="sec-limitations">
             <View wrap={false}>
               <SectionHeading text="Research limitations" />
               <View style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
@@ -551,9 +599,9 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
           </View>
         ) : null}
 
-        {/* Methodology & transparency */}
+        {/* Methodology & transparency (optional appendix — research methodology only, separated from AI diagnostics) */}
         {o.includeMethodology && r.methodology.length > 0 ? (
-          <View>
+          <View id="sec-methodology">
             <View wrap={false}>
               <SectionHeading text="Research methodology & transparency" />
               <View style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
@@ -568,16 +616,35 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
               </View>
             ))}
             <Text style={{ marginTop: 3, fontSize: 8.4, fontFamily: "AwraMono", color: "#52525b" }}>
-              {safePdfText(`Sources: ${r.sources.length} (${retrieved} page/document reads, ${r.sources.length - retrieved} search snippets)  ·  Pages: ${r.usage.pagesRetrieved}/${r.usage.used.page ?? 0}  ·  Evidence: ` +
+              {safePdfText(`Sources: ${r.sources.length} (${retrieved} page/document reads, ${r.sources.length - retrieved} search snippets)  ·  Evidence: ` +
                 (["SUPPORTED", "CORROBORATED", "SOURCE_REPORTED", "CONFLICTING", "INFERENCE", "UNVERIFIED"] as const)
                   .map((k) => `${STATUS_LABEL[k]} ${r.claims.filter((c) => c.status === k).length}`).join(", "))}
             </Text>
           </View>
         ) : null}
 
+        {/* AI generation diagnostics (optional appendix — strictly separate from research narrative & methodology) */}
+        {o.includeAiDiagnostics && diagLines.length > 0 ? (
+          <View id="sec-diagnostics">
+            <View wrap={false}>
+              <SectionHeading text="AI generation diagnostics" />
+              <View style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
+                <Text style={{ width: 120, fontSize: 8.6, color: "#52525b", fontWeight: 600 }}>{safePdfText(diagLines[0].label)}</Text>
+                <Text style={{ flex: 1, fontSize: 8.6, fontFamily: "AwraMono", color: "#3f3f46" }}>{safePdfText(sanitizeExternalLabel(diagLines[0].value))}</Text>
+              </View>
+            </View>
+            {diagLines.slice(1).map((g, i) => (
+              <View key={i} wrap={false} style={{ flexDirection: "row", marginBottom: 2.5, paddingLeft: 4 }}>
+                <Text style={{ width: 120, fontSize: 8.6, color: "#52525b", fontWeight: 600 }}>{safePdfText(g.label)}</Text>
+                <Text style={{ flex: 1, fontSize: 8.6, fontFamily: "AwraMono", color: "#3f3f46" }}>{safePdfText(sanitizeExternalLabel(g.value))}</Text>
+              </View>
+            ))}
+          </View>
+        ) : null}
+
         {/* Source appendix (heading glued to source [1]) */}
         {o.includeSources && r.sources.length > 0 ? (
-          <View>
+          <View id="sec-sources">
             {r.sources.map((s, si) => {
               const href = safeHref(s.url);
               const excluded = d.excluded.includes(s.id);

@@ -1,5 +1,11 @@
 import { BUDGETS } from "@/lib/awra/modes";
-import { env, preferredAiProvider, providerStatuses } from "@/lib/awra/server/env";
+import {
+  env,
+  isServerlessRuntime,
+  preferredAiProvider,
+  providerStatuses,
+  SERVER_INSTANCE_STARTED_AT,
+} from "@/lib/awra/server/env";
 
 export const dynamic = "force-dynamic";
 
@@ -9,6 +15,8 @@ export function GET() {
     freeTierOnly: env.freeTierOnly(),
     liveResearchEnabled: env.liveResearchEnabled(),
     accessTokenRequired: !!env.accessToken(),
+    isServerless: isServerlessRuntime(),
+    instanceStartedAt: SERVER_INSTANCE_STARTED_AT,
     preferredAiProvider: preferredAiProvider(),
     budgets: BUDGETS,
     providers: providerStatuses(),

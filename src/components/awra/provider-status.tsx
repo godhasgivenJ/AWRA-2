@@ -1,7 +1,9 @@
 "use client";
 import { ChevronDown, KeyRound } from "lucide-react";
 import { useEffect, useState } from "react";
+import type { GenerationTelemetry } from "@/lib/awra/schema";
 import { loadAccessToken, saveAccessToken } from "@/lib/awra/settings";
+import { listSavedReports } from "@/lib/awra/storage";
 
 type P = {
   id: string;
@@ -29,9 +31,17 @@ type Payload = {
   freeTierOnly: boolean;
   liveResearchEnabled: boolean;
   accessTokenRequired?: boolean;
+  isServerless?: boolean;
+  instanceStartedAt?: string;
   preferredAiProvider: { id: string; label: string; model?: string } | null;
   budgets?: Record<"quick" | "standard" | "deep", { pages: number; searches: number; aiAttempts: number; pdfs: number }>;
   providers: P[];
+};
+
+type LatestReportExecution = {
+  reportTitle: string;
+  generatedAt: string;
+  telemetry: GenerationTelemetry;
 };
 
 function badgeTone(status: string, availability?: string): string {
@@ -42,6 +52,9 @@ function badgeTone(status: string, availability?: string): string {
   if (availability === "configured" || status === "Configured" || status.startsWith("Configured")) {
     return "border-aw-border bg-aw-surface text-aw-fg";
   }
+  if (availability === "unknown_instance") {
+    return "border-aw-border bg-aw-surface/70 text-aw-muted";
+  }
   if (availability === "rate_limited" || availability === "cooling_down" || availability === "invalid_response") {
     return "border-amber-500/40 bg-amber-500/10 text-aw-fg";
   }
@@ -51,11 +64,28 @@ function badgeTone(status: string, availability?: string): string {
   return "border-aw-border/70 bg-aw-bg/60 text-aw-muted";
 }
 
+function summarizeModels(t: GenerationTelemetry): string {
+  if (t.contributingModels.length > 0) {
+    return t.contributingModels
+      .map((m) =>
+        m.respondingModel && m.respondingModel !== m.requestedModel
+          ? `${m.provider} · ${m.requestedModel} (${m.respondingModel})`
+          : `${m.provider} · ${m.requestedModel}`,
+      )
+      .join(" + ");
+  }
+  if (t.primaryProvider) {
+    return `${t.primaryProvider}${t.primaryRequestedModel ? ` · ${t.primaryRequestedModel}` : ""}`;
+  }
+  return "None (evidence-only output)";
+}
+
 export function ProviderStatus() {
   const [data, setData] = useState<Payload | null>(null);
   const [failed, setFailed] = useState(false);
   const [token, setToken] = useState("");
   const [tokenSaved, setTokenSaved] = useState(false);
+  const [latestExecution, setLatestExecution] = useState<LatestReportExecution | null>(null);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrate session-only deployment token
@@ -70,6 +100,20 @@ export function ProviderStatus() {
           setFailed(true);
         }
       });
+    // Browser-local historical report execution lookup (zero external probes or network requests)
+    listSavedReports({ sort: "updated" })
+      .then((reports) => {
+        if (ctl.signal.aborted) return;
+        const withTelemetry = reports.find((r) => r.doc.report.generationTelemetry);
+        if (withTelemetry?.doc.report.generationTelemetry) {
+          setLatestExecution({
+            reportTitle: withTelemetry.title,
+            generatedAt: withTelemetry.doc.report.generationTelemetry.generatedAt,
+            telemetry: withTelemetry.doc.report.generationTelemetry,
+          });
+        }
+      })
+      .catch(() => {});
     return () => ctl.abort();
   }, []);
 
@@ -154,7 +198,10 @@ export function ProviderStatus() {
                   {metaParts.join(" · ")}
                 </p>
               )}
-              {p.lastOutcome && p.availability !== "operational" && p.availability !== "configured" && (
+              {p.lastOutcome &&
+                p.availability !== "operational" &&
+                p.availability !== "configured" &&
+                p.availability !== "unknown_instance" && (
                 <p className="mt-0.5 truncate text-[11.5px] text-aw-muted/90" title={p.lastOutcome}>
                   {p.lastOutcome}
                 </p>
@@ -163,6 +210,31 @@ export function ProviderStatus() {
           );
         })}
       </ul>
+
+      {latestExecution && (
+        <div className="rounded-md border bg-aw-bg/45 px-3 py-2.5 text-[12.5px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium text-aw-fg">Latest saved report execution</p>
+            <span className="font-aw-mono text-[11px] text-aw-muted">
+              Historical browser record · not live provider availability
+            </span>
+          </div>
+          <p className="mt-1 truncate text-aw-muted" title={latestExecution.reportTitle}>
+            Report: <span className="text-aw-fg">{latestExecution.reportTitle}</span>
+          </p>
+          <p className="mt-0.5 font-aw-mono text-[11.5px] text-aw-fg">
+            AI model: {summarizeModels(latestExecution.telemetry)}
+          </p>
+          <p className="mt-0.5 font-aw-mono text-[11.5px] text-aw-muted">
+            Search:{" "}
+            {latestExecution.telemetry.researchProviders.searchProvidersUsed.length
+              ? latestExecution.telemetry.researchProviders.searchProvidersUsed.join(", ")
+              : "None"}{" "}
+            · AI requests: {latestExecution.telemetry.totalAiRequests} ({latestExecution.telemetry.successfulAiRequests} ok,{" "}
+            {latestExecution.telemetry.failedAiRequests} failed) · {latestExecution.generatedAt.slice(0, 16).replace("T", " ")} UTC
+          </p>
+        </div>
+      )}
 
       <details className="rounded-md border bg-aw-bg/45 px-3 py-2 text-[13px] text-aw-muted">
         <summary className="flex cursor-pointer list-none items-center justify-between font-medium text-aw-fg">
@@ -185,7 +257,9 @@ export function ProviderStatus() {
             </ul>
           )}
           <p className="text-[12px] opacity-80">
-            Status reflects server environment configuration and circuit-breaker health from real requests only. API keys remain strictly server-side.
+            {data.isServerless
+              ? "Serverless runtime detected: in-memory provider status applies only to this server instance and resets across cold starts. Per-report execution telemetry is persisted separately with each saved report."
+              : "Status reflects server environment configuration and circuit-breaker health from real requests only. API keys remain strictly server-side."}
           </p>
         </div>
       </details>

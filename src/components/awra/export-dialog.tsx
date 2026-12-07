@@ -4,11 +4,12 @@ import {
   FileText, Globe, Loader2, RefreshCw, Upload, X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { TEMPLATES, type DocData, type DocStyle, type TemplateId } from "@/lib/awra/doc";
+import { resolveReportAppearance, TEMPLATES, type DocData, type DocStyle, type TemplateId } from "@/lib/awra/doc";
 import {
   buildExportFilename, defaultExportOptions, exportHtml, exportJson, exportMarkdown,
   safeLogoDataUrl, visibleSections, type ExportOptions,
 } from "@/lib/awra/export";
+import { REPORT_APPEARANCE_CONTROLS } from "@/lib/awra/settings";
 
 type Props = {
   d: DocData;
@@ -39,15 +40,23 @@ function triggerDownload(blob: Blob, filename: string) {
 }
 
 export function ExportDialog({ d, style, initialOpts, onOptsChange, onClose }: Props) {
-  const [opts, setOpts] = useState<ExportOptions>(() => ({
-    ...defaultExportOptions(style),
-    ...initialOpts,
-    template: initialOpts?.template ?? style.template,
-    accent: initialOpts?.accent ?? style.accent,
-    includeSummary: initialOpts?.includeSummary ?? style.showSummary,
-    includeToc: initialOpts?.includeToc ?? style.showToc,
-    includeSources: initialOpts?.includeSources ?? style.showSources,
-  }));
+  const [opts, setOpts] = useState<ExportOptions>(() => {
+    const app = resolveReportAppearance(style);
+    return {
+      ...defaultExportOptions(style),
+      ...initialOpts,
+      template: initialOpts?.template ?? style.template,
+      accent: initialOpts?.accent ?? style.accent,
+      includeSummary: initialOpts?.includeSummary ?? style.showSummary,
+      includeToc: initialOpts?.includeToc ?? style.showToc,
+      includeSources: initialOpts?.includeSources ?? style.showSources,
+      includeMissingInformation: initialOpts?.includeMissingInformation ?? app.includeMissingInformation,
+      includeConflictingInformation: initialOpts?.includeConflictingInformation ?? app.includeConflictingInformation,
+      includeResearchLimitations: initialOpts?.includeResearchLimitations ?? app.includeResearchLimitations,
+      includeMethodology: initialOpts?.includeMethodology ?? app.includeMethodology,
+      includeAiDiagnostics: initialOpts?.includeAiDiagnostics ?? app.includeAiDiagnostics,
+    };
+  });
   const [busy, setBusy] = useState<"preview" | "download" | null>(null);
   const [err, setErr] = useState("");
   const [copied, setCopied] = useState(false);
@@ -78,6 +87,11 @@ export function ExportDialog({ d, style, initialOpts, onOptsChange, onClose }: P
     showSummary: opts.includeSummary,
     showToc: opts.includeToc,
     showSources: opts.includeSources,
+    showMissing: opts.includeMissingInformation,
+    showConflicts: opts.includeConflictingInformation,
+    showLimitations: opts.includeResearchLimitations,
+    showMethodology: opts.includeMethodology,
+    showDiagnostics: opts.includeAiDiagnostics,
   };
 
   async function buildPdf(targetOpts = opts): Promise<Blob | null> {
@@ -93,6 +107,11 @@ export function ExportDialog({ d, style, initialOpts, onOptsChange, onClose }: P
         showSummary: targetOpts.includeSummary,
         showToc: targetOpts.includeToc,
         showSources: targetOpts.includeSources,
+        showMissing: targetOpts.includeMissingInformation,
+        showConflicts: targetOpts.includeConflictingInformation,
+        showLimitations: targetOpts.includeResearchLimitations,
+        showMethodology: targetOpts.includeMethodology,
+        showDiagnostics: targetOpts.includeAiDiagnostics,
       };
       const { generatePdfBlob } = await import("@/lib/awra/pdf-document");
       const blob = await generatePdfBlob(d, eff, targetOpts);
@@ -368,7 +387,6 @@ export function ExportDialog({ d, style, initialOpts, onOptsChange, onClose }: P
                   ["includeSources", "Source appendix & clickable URLs"],
                   ["includePageNumbers", "Page numbers (PDF)"],
                   ["includeBranding", "AWRA branding"],
-                  ["includeMethodology", "Research methodology & transparency"],
                   ["includeExcerpts", "Supporting source excerpts"],
                 ] as const
               ).map(([key, label]) => (
@@ -382,6 +400,20 @@ export function ExportDialog({ d, style, initialOpts, onOptsChange, onClose }: P
                   />
                 </label>
               ))}
+              <div className="space-y-2 border-t border-aw-border/60 pt-3">
+                <p className="text-[12.5px] font-medium text-aw-muted">Report appearance</p>
+                {REPORT_APPEARANCE_CONTROLS.map((ctrl) => (
+                  <label key={ctrl.key} className="flex items-center justify-between py-0.5 text-[14px]">
+                    <span>{ctrl.label}</span>
+                    <input
+                      type="checkbox"
+                      checked={opts[ctrl.key]}
+                      onChange={(e) => update({ [ctrl.key]: e.target.checked })}
+                      className="h-4 w-4 accent-aw-accent"
+                    />
+                  </label>
+                ))}
+              </div>
               {!opts.includeSources && (
                 <p
                   role="alert"

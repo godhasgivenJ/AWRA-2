@@ -4,7 +4,15 @@ import { useEffect, useState } from "react";
 import { TEMPLATES, type TemplateId } from "@/lib/awra/doc";
 import { MODE_DEFS } from "@/lib/awra/modes";
 import type { ModeId, ReportLengthId } from "@/lib/awra/schema";
-import { DEFAULT_SETTINGS, LANGUAGES, loadSettings, saveSettings, TONES, type UserSettings } from "@/lib/awra/settings";
+import {
+  DEFAULT_SETTINGS,
+  LANGUAGES,
+  loadSettings,
+  REPORT_APPEARANCE_CONTROLS,
+  saveSettings,
+  TONES,
+  type UserSettings,
+} from "@/lib/awra/settings";
 import { AppHeader } from "./app-shell";
 import { useAwraTheme } from "./awra-root";
 import { ProviderStatus } from "./provider-status";
@@ -172,6 +180,27 @@ export function SettingsView() {
                 className="h-4 w-4 accent-aw-accent"
               />
             </label>
+            <div className="space-y-3 border-t border-aw-border/70 pt-4">
+              <h3 className="text-[16px] font-medium text-aw-fg">Report appearance</h3>
+              {REPORT_APPEARANCE_CONTROLS.map((ctrl) => (
+                <label key={ctrl.key} className="flex items-center justify-between gap-4">
+                  <span className="text-aw-muted">{ctrl.label}</span>
+                  <input
+                    type="checkbox"
+                    checked={s.reportAppearance[ctrl.key]}
+                    onChange={(e) =>
+                      update({
+                        reportAppearance: {
+                          ...s.reportAppearance,
+                          [ctrl.key]: e.target.checked,
+                        },
+                      })
+                    }
+                    className="h-4 w-4 accent-aw-accent"
+                  />
+                </label>
+              ))}
+            </div>
           </section>
         </Reveal>
 

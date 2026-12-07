@@ -33,8 +33,8 @@ export type ExtractedPage = {
 const MAX_TEXT = 40_000;
 const PRICE = /(?:US\$|\$|€|£|₹|\b(?:USD|EUR|GBP|INR)\s?)\d[\d,]*(?:\.\d+)?(?:\s?\/\s?\w+|\s?per\s\w+(?:\s\w+)?)?/g;
 const REMOVE = "script,style,noscript,svg,iframe,template,form,nav,footer,aside,[role=navigation],[role=banner],[role=contentinfo],[aria-hidden=true],[hidden]";
-const BANNER = "[id*=cookie i],[class*=cookie i],[id*=consent i],[class*=consent i],[class*=gdpr i],[id*=gdpr i],[aria-label*=cookie i],[class*=newsletter i],[id*=modal i]";
-const UI_NOISE_LINE = /^(?:skip to (?:main )?content|accept (?:all )?cookies|reject (?:all|non-essential)|manage (?:cookies|preferences)|cookie (?:settings|policy)|log\s?in|sign\s?in|sign\s?up(?: for free)?|get started(?: for free)?|start free trial|book a demo|contact sales|toggle (?:menu|theme|navigation)|all rights reserved\.?)$/i;
+const BANNER = "[id*=cookie i],[class*=cookie i],[id*=consent i],[class*=consent i],[class*=gdpr i],[id*=gdpr i],[aria-label*=cookie i],[class*=newsletter i],[id*=modal i],[class*=account-drawer i],[class*=user-menu i],[class*=login-modal i],[class*=auth-modal i]";
+const UI_NOISE_LINE = /^(?:skip to (?:main )?content|accept (?:all )?cookies|reject (?:all|non-essential)|manage (?:cookies|preferences)|cookie (?:settings|policy)|log\s?in|sign\s?in|sign\s?up(?: for free)?|get started(?: for free)?|start free trial|book a demo|contact sales|toggle (?:menu|theme|navigation)|all rights reserved\.?|disable on-wiki scripts and stylesheets\.?|new to [^?]{1,40}\?\s*unlock more settings:?|create your free account or log\s?in\b.*|sign\s?in or create (?:a free )?account\b.*|don't have an account\?|already have an account\?|unlock more settings:?)$/i;
 const BOT = /(captcha|verify you are (a )?human|just a moment|enable javascript and cookies|access denied)/i;
 
 const clean = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -149,12 +149,12 @@ export function extractHtml(html: string, pageUrl: string, method: ExtractionMet
 }
 
 function markdownToPage(md: string, url: string, title: string | undefined, method: ExtractionMethod): ExtractedPage {
-  const text = md.slice(0, MAX_TEXT);
+  const rawText = md.slice(0, MAX_TEXT);
   const host = new URL(url).hostname.replace(/^www\./, "");
   const internal = new Map<string, Link>();
   const external = new Map<string, Link>();
   const docs = new Map<string, Link>();
-  for (const m of text.matchAll(/\[([^\]\n]{1,120})\]\((https?:\/\/[^\s)]+)\)/g)) {
+  for (const m of rawText.matchAll(/\[([^\]\n]{1,120})\]\((https?:\/\/[^\s)]+)\)/g)) {
     const u = abs(m[2], url);
     if (!u) continue;
     const label = clean(m[1]);
@@ -163,7 +163,19 @@ function markdownToPage(md: string, url: string, title: string | undefined, meth
     const map = h === host || h.endsWith("." + host) ? internal : external;
     if (!map.has(u) && map.size < 300) map.set(u, { url: u, text: label });
   }
-  const paragraphs = text.split(/\n{2,}/).map(clean).filter((p) => p.length >= 12);
+  const stripMdDecor = (line: string) =>
+    clean(line.replace(/^\s*(?:#{1,6}\s+|[-*•]\s+)/, "").replace(/\*{1,2}([^*]+)\*{1,2}/g, "$1"));
+  const text = rawText
+    .split("\n")
+    .filter((line) => {
+      const stripped = stripMdDecor(line);
+      return !stripped || !UI_NOISE_LINE.test(stripped);
+    })
+    .join("\n");
+  const paragraphs = text
+    .split(/\n{2,}/)
+    .map(clean)
+    .filter((p) => p.length >= 12 && !UI_NOISE_LINE.test(stripMdDecor(p)));
   const pricing: PriceHint[] = [];
   const pseen = new Set<string>();
   for (const l of paragraphs) {
@@ -240,6 +252,8 @@ export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchI
     }
     local = extractHtml(r.body.toString("utf8"), r.finalUrl);
     if (BOT.test(local.title) && local.text.length < 500) { blocked = true; local = undefined; throw new AwraError("WEBSITE_INACCESSIBLE", "Page is behind a bot check; not bypassed"); }
+    budget.researchProviders.nativeFetchReads++;
+    budget.researchProviders.cheerioExtractions++;
   } catch (e) {
     if (!isAwraError(e)) throw e;
     if (["CANCELLED", "UNSAFE_URL", "INVALID_URL", "UNSUPPORTED_CONTENT"].includes(e.code)) throw e;
@@ -261,6 +275,7 @@ export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchI
   if (!caches.availability.get("jina")) {
     tryExt.push(["jina", () => {
       budget.consume("externalExtract");
+      budget.researchProviders.externalExtractionFallbacks++;
       return jina(url, f, budget.signal, budget.boundedTimeout(12_000, { phase: "collection", minMs: 4_000 }));
     }]);
   }
@@ -268,6 +283,7 @@ export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchI
     tryExt.push(["firecrawl", async () => {
       budget.consume("externalExtract");
       budget.consume("firecrawl");
+      budget.researchProviders.externalExtractionFallbacks++;
       return firecrawl(url, f, budget.signal, budget.boundedTimeout(18_000, { phase: "collection", minMs: 5_000 }));
     }]);
   }
@@ -275,6 +291,8 @@ export async function extractPage(rawUrl: string, budget: Budget, opts: { fetchI
     if (!budget.canUse("externalExtract") || budget.remainingCollectionMs() < 3_500) break;
     try {
       const p = await run();
+      if (name === "jina") budget.researchProviders.jinaReaderExtractions++;
+      else if (name === "firecrawl") budget.researchProviders.firecrawlExtractions++;
       if (p.text.length >= (local?.text.length ?? 0)) {
         // Preserve links & metadata already discovered locally when upgrading thin HTML via external reader
         local = local ? {

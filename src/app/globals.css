@@ -198,3 +198,32 @@ body { margin: 0; }
     will-change: auto !important;
   }
 }
+
+/* Clean print layout for browser print (matches active report appearance toggles, hides UI chrome) */
+@media print {
+  header,
+  aside,
+  [role="dialog"] {
+    display: none !important;
+  }
+  html,
+  body,
+  .awra {
+    background: #ffffff !important;
+    color: #18181b !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  main {
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+  #report-doc {
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    --tw-ring-shadow: 0 0 #0000 !important;
+  }
+}

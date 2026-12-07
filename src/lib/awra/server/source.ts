@@ -61,9 +61,13 @@ export type Evidence = {
 };
 
 const TRACKING =
-  /^(utm_.*|fbclid|gclid|dclid|msclkid|mc_.*|_hsenc|_hsmi|ref|ref_src|igshid|yclid|cid|trk|source|si|spm)$/i;
+  /^(utm_.*|fbclid|gclid|dclid|msclkid|mc_.*|_hsenc|_hsmi|ref|ref_src|igshid|yclid|cid|trk|source|si|spm|uselang|lang|hl|locale|setlang|gl|mkt|mobileaction|useskin|veaction)$/i;
 const REVIEW_PAGINATION_PARAMS =
   /^(page|paged|p|sort|order|stars|rating|filter|languages?|date|tab|review_page|offset|start|b)$/i;
+const NON_EN_LOCALE_SEGMENT =
+  /^(?:es|de|fr|ja|ko|zh|zh-cn|zh-tw|zh-hans|zh-hant|pt|pt-br|ru|it|pl|nl|tr|ar|vi|id|th|uk|sv|da|fi|no|cs|hu|ro|he|hi|bn|ms|el|fa)$/i;
+const NON_EN_LOCALE_PATH_RE =
+  /^\/(es|de|fr|ja|ko|zh|zh-cn|zh-tw|zh-hans|zh-hant|pt|pt-br|ru|it|pl|nl|tr|ar|vi|id|th|uk|sv|da|fi|no|cs|hu|ro|he|hi|bn|ms|el|fa)(?:\/|$)/i;
 
 const NEWS =
   /(techcrunch|reuters|bloomberg|theverge|wsj|ft|forbes|cnbc|nytimes|venturebeat|wired|arstechnica|businessinsider|zdnet|bbc|axios|wikipedia)\./i;
@@ -85,7 +89,7 @@ const UNRELATED_DOMAIN_TOPIC_RE =
 const CLICKBAIT_SPAM_TITLE_RE =
   /\b(?:hidden\s+(?:story|hands|truth|secrets?)\s+behind|billion-?dollar\s+empire|diversity\s+networth|find\s+us\s+lawyers|you\s+won't\s+believe|shocking\s+truth)\b/i;
 const THIN_SEO_AGGREGATOR_RE =
-  /(?:businessmodelcanvastemplate|brandsownedby|2slides|colorcode\.tools|loftlyy|startupintros|brandcenter\.gallery|founders\.io|comparably|owler|craft\.co)\b/i;
+  /(?:businessmodelcanvastemplate|canvasbusinessmodel|businessmodelanalyst|fernfortuniversity|oboe\.com|polaris7|swotanalysis|portersfiveforces|pestleanalysis|mbaskool|panmore|essay48|case48|vizologi|brandsownedby|2slides|colorcode\.tools|loftlyy|startupintros|brandcenter\.gallery|founders\.io|comparably|owler|craft\.co)\b/i;
 const COMMUNITY =
   /(reddit|news\.ycombinator|stackoverflow|stackexchange|quora|discord|medium|dev\.to|substack|hashnode)\./i;
 const ANALYSIS_PUBLISHERS =
@@ -177,6 +181,41 @@ export function normalizeUrl(raw: string): string {
   }
   if (u.pathname.length > 1) u.pathname = u.pathname.replace(/\/+$/, "") || "/";
   return u.toString();
+}
+
+/** True when a URL clearly targets a non-English localized variant while English is requested. */
+export function isNonTargetLocaleUrl(rawUrl: string, targetLanguage = "English"): boolean {
+  if (targetLanguage && targetLanguage.toLowerCase() !== "english" && targetLanguage.toLowerCase() !== "auto") {
+    return false;
+  }
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    const firstLabel = host.split(".")[0] ?? "";
+    if (host.split(".").length >= 3 && NON_EN_LOCALE_SEGMENT.test(firstLabel)) return true;
+    if (NON_EN_LOCALE_PATH_RE.test(u.pathname)) return true;
+    const langParam = u.searchParams.get("uselang") ?? u.searchParams.get("lang") ?? u.searchParams.get("hl") ?? u.searchParams.get("locale");
+    if (langParam && !/^en(?:[-_]|$)/i.test(langParam.trim())) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Canonical equivalence key for preventing duplicate retrieval attempts across
+ * http/https, www/apex, locale path/subdomain variants, and tracking parameters.
+ */
+export function canonicalPageEquivalenceKey(rawUrl: string): string {
+  try {
+    const u = new URL(normalizeUrl(rawUrl));
+    const labels = u.hostname.toLowerCase().replace(/^www\./, "").split(".");
+    const host = labels.length >= 3 && NON_EN_LOCALE_SEGMENT.test(labels[0]) ? labels.slice(1).join(".") : labels.join(".");
+    const path = u.pathname.replace(NON_EN_LOCALE_PATH_RE, "/").replace(/\/+$/, "") || "/";
+    return `${host}${path}${u.search}`.toLowerCase();
+  } catch {
+    return rawUrl.trim().toLowerCase().replace(/\/+$/, "");
+  }
 }
 
 export const sourceId = (url: string) =>
@@ -504,7 +543,36 @@ export function classifySourceOwnership(
     });
   }
 
-  // 2. Other UGC platforms: LinkedIn, YouTube, Notion
+  // 2. Other UGC / wiki-hosting platforms: LinkedIn, YouTube, Notion, user-created fan wikis on wiki-hosting platforms
+  const WIKI_HOST_CORP_SUBS = new Set(["about", "community", "support", "help", "press", "news", "blog", "developers", "dev", "www"]);
+  const COMMUNITY_FORUM_PATH_RE = /^\/(?:f(?:\/|$)|forums?(?:\/|$)|discussions?(?:\/|$)|threads?(?:\/|$)|t\/\d|topic\/|wiki\/(?:user_blog:|user:|message_wall:|thread:|board:))/i;
+  if (host.endsWith(".fandom.com") || host.endsWith(".wikia.com")) {
+    const sub = host.split(".")[0] ?? "";
+    const isForumOrUserThread = COMMUNITY_FORUM_PATH_RE.test(pathLow);
+    const isWikiArticle = pathLow.startsWith("/wiki/") || !WIKI_HOST_CORP_SUBS.has(sub);
+    if (isForumOrUserThread) {
+      return finalize({
+        ownership: "COMMUNITY_CONTENT",
+        documentPurpose: "community_resource",
+        type: isPdf ? "public_pdf" : "community_discussion",
+        hostingDomain: host,
+        publisher: sub === "community" ? "Fandom Community Forums (User Discussion)" : `${sub} Community Forum (User Discussion)`,
+        contentAuthor: opts.authorHint ?? "Community forum contributors",
+        provenance: "community_forum_post",
+      });
+    }
+    if (isWikiArticle && !WIKI_HOST_CORP_SUBS.has(sub)) {
+      return finalize({
+        ownership: "COMMUNITY_CONTENT",
+        documentPurpose: "community_resource",
+        type: isPdf ? "public_pdf" : "community_discussion",
+        hostingDomain: host,
+        publisher: `${sub} Wiki (Community-Contributed)`,
+        contentAuthor: opts.authorHint ?? `${sub} wiki contributors`,
+        provenance: "user_generated_wiki_subdomain",
+      });
+    }
+  }
   if (host === "linkedin.com" || host.endsWith(".linkedin.com")) {
     const scopedMatch = platformTargets.find(
       (te) => te.domain === "linkedin.com" && te.scopedPathPrefix && pathLow.startsWith(te.scopedPathPrefix.toLowerCase()),
@@ -607,6 +675,18 @@ export function classifySourceOwnership(
     [...officialDomains].some((d) => host === d || host.endsWith("." + d));
 
   if (matchedOfficialTarget || matchesFallbackOfficial) {
+    // Separate user-authored forum/discussion threads on community.* or forum.* subdomains from official statements
+    if (/^(community|forum|forums|discuss)\./.test(host) && COMMUNITY_FORUM_PATH_RE.test(pathLow)) {
+      return finalize({
+        ownership: "COMMUNITY_CONTENT",
+        documentPurpose: "community_resource",
+        type: isPdf ? "public_pdf" : "community_discussion",
+        hostingDomain: host,
+        publisher: `${matchedOfficialTarget?.name ?? publisherLabelFromHost(host)} Community Forum`,
+        contentAuthor: opts.authorHint ?? "Community forum contributors",
+        provenance: "community_forum_post",
+      });
+    }
     const isBrand = /^brand\./.test(host) || /\/(brand|guidelines|logos?)(\/|$)/.test(pathLow);
     const isDocs =
       isBrand ||

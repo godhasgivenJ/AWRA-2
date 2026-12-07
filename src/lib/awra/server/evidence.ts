@@ -385,6 +385,28 @@ export function filterRelevantSources(
       (rankAuth[b.authorityTier ?? "standard"] ?? 2) - (rankAuth[a.authorityTier ?? "standard"] ?? 2),
   );
 
+  // Prevent low-authority thin SEO/template snippet farms from crowding out primary & authoritative sources
+  const strongCount = relevant.filter(
+    (s) => s.authorityTier !== "low" && s.authorityTier !== "suspicious",
+  ).length;
+  if (strongCount >= 3) {
+    const capped: ResearchSource[] = [];
+    let lowSnippetCount = 0;
+    for (const s of relevant) {
+      if (s.authorityTier === "low" && s.completeness === "search_snippet_only" && s.origin !== "user_provided") {
+        if (lowSnippetCount >= 2) {
+          s.relevanceOutcome = "LOW_RELEVANCE";
+          s.relevanceReason = "Capped thin SEO/aggregator snippet because stronger primary or independent sources were collected";
+          rejected.push(s);
+          continue;
+        }
+        lowSnippetCount++;
+      }
+      capped.push(s);
+    }
+    return { relevant: capped, rejected, invalid, offTopic, decisions };
+  }
+
   return { relevant, rejected, invalid, offTopic, decisions };
 }
 

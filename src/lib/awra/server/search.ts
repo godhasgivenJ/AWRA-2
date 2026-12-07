@@ -4,7 +4,7 @@ import { Budget } from "./budget.ts";
 import { caches } from "./cache.ts";
 import { env } from "./env.ts";
 import { AwraError, isAwraError } from "./errors.ts";
-import { classifySourceOwnership, detectInvalidContent, normalizeUrl } from "./source.ts";
+import { classifySourceOwnership, detectInvalidContent, isNonTargetLocaleUrl, normalizeUrl } from "./source.ts";
 
 export type SearchMode = "company" | "product" | "pricing" | "competitors" | "recent" | "custom";
 export type SearchResult = {
@@ -99,6 +99,9 @@ export function scoreSearchResultRelevance(
 
   if (!dom || LOW_VALUE_DOMAINS.test(urlLow)) return -5;
 
+  // Strongly penalize non-English localized duplicates (e.g. es.fandom.com, /de/, ?uselang=fr) so canonical English sources win
+  if (isNonTargetLocaleUrl(r.url)) return -6;
+
   // Reject dead/error/404 pages even in search results
   const validity = detectInvalidContent({ title: r.title, text: r.snippet, url: r.url, completeness: "search_snippet_only" });
   if (validity.invalid) return -10;
@@ -185,7 +188,12 @@ export function scoreSearchResultRelevance(
   if (cls.ownership === "THIRD_PARTY_REPORTING" || cls.ownership === "THIRD_PARTY_ANALYSIS") score += 2;
   if (cls.ownership === "CUSTOMER_REVIEW") score += 2;
   if (cls.authorityTier === "high") score += 2.5;
-  else if (cls.authorityTier === "low") score -= 2.5;
+  else if (cls.authorityTier === "low") {
+    score -= 5.5;
+    if (/\b(swot\s+analysis|business\s+model\s+canvas|pestle\s+analysis|porter'?s\s+five\s+forces)\b/i.test(r.title)) {
+      score -= 1.5;
+    }
+  }
   if (REPUTABLE_INDEPENDENT.test(dom)) score += 1.5;
 
   // Penalize generic prompt/tutorial listicles that aren't analyzing the entity itself
@@ -360,7 +368,11 @@ export async function webSearch(
       continue;
     }
     budget.consume("search");
-    if (p === "firecrawl") budget.consume("firecrawl"); // paid-capable provider: separately bounded
+    if (p === "tavily") budget.researchProviders.tavilySearches++;
+    if (p === "firecrawl") {
+      budget.consume("firecrawl"); // paid-capable provider: separately bounded
+      budget.researchProviders.firecrawlSearches++;
+    }
     try {
       const rawResults =
         p === "tavily"

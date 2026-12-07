@@ -13,7 +13,16 @@ import {
 import { CITATION_STYLES, DEPTHS, MODES } from "@/lib/awra/mock";
 import { detectProfileSuggestion, modeByLabel, modeDef, URL_RELATIONSHIP_OPTIONS } from "@/lib/awra/modes";
 import type { DepthId, ModeId, ReportLengthId, UrlRelationshipId } from "@/lib/awra/schema";
-import { LANGUAGES, loadSettings, REPORT_LENGTH_LABELS, saveSettings, TONES } from "@/lib/awra/settings";
+import {
+  DEFAULT_REPORT_APPEARANCE,
+  LANGUAGES,
+  loadSettings,
+  REPORT_APPEARANCE_CONTROLS,
+  REPORT_LENGTH_LABELS,
+  saveSettings,
+  TONES,
+  type ReportAppearance,
+} from "@/lib/awra/settings";
 import { AppHeader } from "./app-shell";
 import { EditorialFooter } from "./editorial-footer";
 import { Menu } from "./menu";
@@ -51,6 +60,7 @@ export function Home() {
   const [ext, setExt] = useState(true);
   const [pdf, setPdf] = useState(true);
   const [mock, setMock] = useState(false);
+  const [reportAppearance, setReportAppearance] = useState<ReportAppearance>(DEFAULT_REPORT_APPEARANCE);
   const [error, setError] = useState("");
   const [submitted, setSubmitted] = useState(false);
   const [hydrated, setHydrated] = useState(false);
@@ -83,6 +93,7 @@ export function Home() {
       setCustomLength(s.defaultCustomLength || "1200 words");
       setLanguage(s.defaultLanguage);
       setTone(s.defaultTone);
+      setReportAppearance(s.reportAppearance);
       setExt(true);
       setPdf(true);
       setHasDraft(false);
@@ -106,6 +117,7 @@ export function Home() {
       setCustomLength(draft.customLength || s.defaultCustomLength || "1200 words");
       setLanguage(draft.language || s.defaultLanguage);
       setTone(draft.tone || s.defaultTone);
+      setReportAppearance(s.reportAppearance);
       setExt(draft.external);
       setPdf(draft.pdf);
       setHasDraft(Boolean(draft.url.trim() || draft.extraUrls.some((u) => u.trim()) || draft.question.trim()));
@@ -120,6 +132,7 @@ export function Home() {
       setCustomLength(s.defaultCustomLength || "1200 words");
       setLanguage(s.defaultLanguage);
       setTone(s.defaultTone);
+      setReportAppearance(s.reportAppearance);
     }
     setHydrated(true);
   }, [forceNewSession]);
@@ -710,6 +723,26 @@ const CAPABILITIES = [
                       className="h-4 w-4 accent-aw-accent"
                     />
                   </label>
+                  <div className="space-y-2.5 border-t border-aw-border/60 pt-3.5 sm:col-span-2">
+                    <p className="text-[13px] font-medium text-aw-fg">Report appearance</p>
+                    <div className="grid gap-2.5 sm:grid-cols-2">
+                      {REPORT_APPEARANCE_CONTROLS.map((ctrl) => (
+                        <label key={ctrl.key} className="flex items-center justify-between gap-3 text-[14.5px]">
+                          <span>{ctrl.label}</span>
+                          <input
+                            type="checkbox"
+                            checked={reportAppearance[ctrl.key]}
+                            onChange={(e) => {
+                              const next = { ...reportAppearance, [ctrl.key]: e.target.checked };
+                              setReportAppearance(next);
+                              saveSettings({ reportAppearance: next });
+                            }}
+                            className="h-4 w-4 shrink-0 accent-aw-accent"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </div>
                   <ProviderStatus />
                 </div>
               )}

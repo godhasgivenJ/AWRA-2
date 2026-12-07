@@ -257,6 +257,39 @@ export function evaluateReportQualityGate(params: {
   coverageScore = Math.min(coverageScore, Math.round((objRatio * 12 + secRatio * 8) * 10) / 10);
 
   const hasMultiSourceEvidence = (sources.length >= 2 || report.sources.length >= 2) && (passages.length >= 4 || report.claims.length >= 4);
+
+  // Mode-specific mandatory section validation (prevents incomplete reports like SWOT missing Opportunities/Threats from passing!)
+  const hasHeadingLike = (re: RegExp) => report.sections.some((rs) => re.test(rs.heading));
+  const modeMandatoryMissing: string[] = [];
+  if (plan.mode === "swot") {
+    if (!hasHeadingLike(/\bstrengths?\b/i)) modeMandatoryMissing.push("Strengths");
+    if (!hasHeadingLike(/\bweaknesses?\b/i)) modeMandatoryMissing.push("Weaknesses");
+    if (!hasHeadingLike(/\bopportunit(?:y|ies)\b/i)) modeMandatoryMissing.push("Opportunities");
+    if (!hasHeadingLike(/\bthreats?\b/i)) modeMandatoryMissing.push("Threats");
+  } else if (plan.mode === "competitor" && report.sources.length >= 1) {
+    if (!hasHeadingLike(/\b(competit|alternat|rival|comparison)\b/i)) {
+      modeMandatoryMissing.push("Relevant Competitors");
+    }
+  } else if (plan.mode === "company_profile" && hasMultiSourceEvidence) {
+    if (!hasHeadingLike(/\b(overview|profile)\b/i)) modeMandatoryMissing.push("Company Overview");
+    if (!hasHeadingLike(/\b(product|service|offering|platform)\b/i)) modeMandatoryMissing.push("Products and Services");
+  } else if (plan.mode === "trust" && report.sources.length >= 1) {
+    if (!hasHeadingLike(/\b(ownership|credibility|transparency)\b/i)) modeMandatoryMissing.push("Website Ownership / Publisher Credibility");
+    if (!hasHeadingLike(/\b(risk|limitation|assessment|reputation)\b/i)) modeMandatoryMissing.push("Risks and Limitations / Overall Assessment");
+  }
+
+  if (modeMandatoryMissing.length > 0) {
+    coverageScore -= Math.min(14, modeMandatoryMissing.length * 4.5);
+    mandatoryFailures.push(
+      `MANDATORY_MODE_SECTION_MISSING: ${plan.modeLabel} omitted required section(s): ${modeMandatoryMissing.join(", ")}`,
+    );
+    failedChecks.push(`${plan.modeLabel} missing mandatory section(s): ${modeMandatoryMissing.join(", ")}`);
+    for (const ms of modeMandatoryMissing) {
+      if (!missingSections.includes(ms)) missingSections.push(ms);
+    }
+    recommendedActions.push(`Generate or recover missing ${plan.modeLabel} section(s): ${modeMandatoryMissing.join(", ")}`);
+  }
+
   if (hasMultiSourceEvidence && supportedEntries.length >= 3 && report.sections.length <= 1) {
     mandatoryFailures.push(
       `SILENT_SECTION_OMISSION: Only ${report.sections.length} substantive section generated despite ${supportedEntries.length} evidence-backed objectives`,
@@ -269,11 +302,11 @@ export function evaluateReportQualityGate(params: {
     );
     failedChecks.push(`${omittedBackedSections.length} evidence-backed planned section(s) omitted without disclosure: ${omittedBackedSections.join(", ")}`);
     recommendedActions.push(`Generate continuation batch for omitted sections: ${omittedBackedSections.slice(0, 4).join(", ")}`);
-  } else if (objRatio >= 0.8 && missingSections.length === 0) {
+  } else if (modeMandatoryMissing.length === 0 && objRatio >= 0.8 && missingSections.length === 0) {
     passedChecks.push(`Covered ${coveredInReport}/${supportedEntries.length} evidence-backed objectives and all planned sections`);
-  } else if (!hasMultiSourceEvidence) {
+  } else if (!hasMultiSourceEvidence && modeMandatoryMissing.length === 0) {
     passedChecks.push(`Sparse evidence (${report.sources.length} source(s)); avoided fabricating unsupported sections`);
-  } else if (missingSections.length > 0) {
+  } else if (missingSections.length > 0 && modeMandatoryMissing.length === 0) {
     failedChecks.push(`${missingSections.length} planned section(s) omitted (${missingSections.slice(0, 3).join(", ")})`);
   }
   coverageScore = Math.max(0, Math.round(coverageScore * 10) / 10);
@@ -483,6 +516,15 @@ export function evaluateReportQualityGate(params: {
   if (unverifiedFactClaims.length > 0) semanticCiteScore -= Math.min(3, unverifiedFactClaims.length * 1.5);
   if (weakClaimSupport > 0) semanticCiteScore -= Math.min(2.5, weakClaimSupport * 0.8);
   if (sampleRepoCount > 0) semanticCiteScore -= 1.5;
+  // When user requested full inline citations, ensure substantive paragraph blocks actually carry inline citations
+  if (report.citationStyle === "full" && report.sources.length > 0) {
+    const proseBlocks = report.sections.flatMap((s) => s.blocks.filter((b) => b.type === "paragraph" && b.text.trim().length >= 50));
+    const uncitedProse = proseBlocks.filter((b) => b.type === "paragraph" && b.cites.length === 0).length;
+    if (proseBlocks.length >= 2 && uncitedProse > Math.floor(proseBlocks.length * 0.4)) {
+      semanticCiteScore -= 1.5;
+      failedChecks.push(`${uncitedProse}/${proseBlocks.length} substantive paragraph(s) lack inline citations under 'Fully cited' mode`);
+    }
+  }
   semanticCiteScore = Math.max(0, Math.round(semanticCiteScore * 10) / 10);
 
   const citationScore = Math.max(0, Math.round((Math.max(0, structuralCiteScore) + semanticCiteScore) * 10) / 10);
@@ -525,6 +567,17 @@ export function evaluateReportQualityGate(params: {
     }
   }
 
+  // SWOT analytical structure check: encourage a structured 4-quadrant matrix/table when all 4 quadrants exist
+  if (plan.mode === "swot" && modeMandatoryMissing.length === 0 && report.sections.length >= 4) {
+    const hasSwotMatrix =
+      report.sections.some((s) => /\bmatrix\b/i.test(s.heading)) ||
+      report.sections.some((s) => s.blocks.some((b) => b.type === "table"));
+    if (!hasSwotMatrix) {
+      analyticalScore -= 1.5;
+      failedChecks.push("SWOT report lacks a structured SWOT Summary Matrix table");
+    }
+  }
+
   // Thin 1-paragraph section check on Standard+ reports with rich evidence
   const thinSections = report.sections.filter((s) => blockWordCount(s.blocks) < 65).length;
   if (richEvidenceAvailable && lengthSpec.minWords >= 1_000 && thinSections >= Math.ceil(report.sections.length * 0.4)) {
@@ -557,10 +610,18 @@ export function evaluateReportQualityGate(params: {
 
   const rawTotalScore =
     Math.round((groundingScore + coverageScore + ownershipScore + specificityScore + citationScore + analyticalScore + structureScore) * 10) / 10;
+  // A report consisting strictly of search-result snippets (0 full pages read) must never be awarded a comprehensive PASS!
+  const allSnippetOnly = report.sources.length > 0 && snippetSources.length === report.sources.length;
+  if (allSnippetOnly) {
+    failedChecks.push(`All ${report.sources.length} source(s) are search snippets only (0 full webpages read); coverage is limited`);
+    recommendedActions.push("Retrieve accessible full-text official or independent pages before treating analysis as comprehensive");
+  }
   // A report with mandatory integrity failures must never display a deceptively high numeric score.
   const mandatoryCap =
     mandatoryFailures.length === 0
-      ? 100
+      ? allSnippetOnly
+        ? 74
+        : 100
       : mandatoryFailures.length === 1
         ? 72
         : mandatoryFailures.length === 2
@@ -568,7 +629,7 @@ export function evaluateReportQualityGate(params: {
           : Math.max(25, 58 - (mandatoryFailures.length - 3) * 8);
   const totalScore = Math.min(rawTotalScore, mandatoryCap);
 
-  const passed = mandatoryFailures.length === 0 && totalScore >= QUALITY_GATE_THRESHOLD;
+  const passed = mandatoryFailures.length === 0 && !allSnippetOnly && totalScore >= QUALITY_GATE_THRESHOLD;
   const verdict: QualityGateResult["verdict"] = passed
     ? "PASS"
     : mandatoryFailures.length >= 2 || totalScore < 65

@@ -34,6 +34,7 @@ import { assessObjectiveCoverage, buildEvidence, buildEvidenceMatrix, filterRele
 import { discoverDocuments, extractPage, extractPdf, pageToSource, type ExtractedPage, type PublicDocument } from "./extract.ts";
 import {
   assembleReport,
+  buildGenerationTelemetry,
   buildUserMessage,
   GEMINI_REPORT_JSON_SCHEMA,
   mergeAiReports,
@@ -44,8 +45,10 @@ import {
 import { parsePublicUrl } from "./security.ts";
 import { evaluateReportQualityGate } from "./quality-gate.ts";
 import {
+  canonicalPageEquivalenceKey,
   classifySourceOwnership,
   detectInvalidContent,
+  isNonTargetLocaleUrl,
   snippetSource,
   SourceStore,
   type Completeness,
@@ -111,43 +114,73 @@ const RESERVE = {
 
 const withScheme = (u: string) => (/^https?:\/\//i.test(u.trim()) ? u.trim() : "https://" + u.trim());
 
-/** Prioritizes unread search-result snippets for full-page retrieval by authority, objective-type fit, and diversity. */
+/** Prioritizes unread search-result snippets for full-page retrieval by authority, accessibility, objective-type fit, and diversity. */
 function rankSearchFollowThrough(
   snippets: ResearchSource[],
   uncoveredTerms: Set<string>,
   mode: Plan["mode"],
   cap: number,
+  opts: {
+    failedEquivalenceKeys?: Set<string>;
+    hostFailures?: Map<string, { count: number; hardBlocked: boolean }>;
+    primaryUnavailable?: boolean;
+    targetLanguage?: string;
+  } = {},
 ): ResearchSource[] {
+  const failedKeys = opts.failedEquivalenceKeys ?? new Set<string>();
+  const hostFailures = opts.hostFailures ?? new Map<string, { count: number; hardBlocked: boolean }>();
+  const seenEquiv = new Set<string>();
+
   const scored = snippets
-    .filter(
-      (s) =>
-        s.completeness === "search_snippet_only" &&
-        s.ownership !== "USER_GENERATED_REPOSITORY" &&
-        s.documentPurpose !== "sample_or_template_repo" &&
-        s.authorityTier !== "suspicious",
-    )
+    .filter((s) => {
+      if (
+        s.completeness !== "search_snippet_only" ||
+        s.ownership === "USER_GENERATED_REPOSITORY" ||
+        s.documentPurpose === "sample_or_template_repo" ||
+        s.authorityTier === "suspicious"
+      ) {
+        return false;
+      }
+      // Never waste retrieval budget on localized duplicates when English is targeted
+      if (isNonTargetLocaleUrl(s.url, opts.targetLanguage)) return false;
+      // Never retry previously failed equivalent URLs
+      const eqKey = canonicalPageEquivalenceKey(s.canonicalUrl || s.url);
+      if (failedKeys.has(eqKey)) return false;
+      // Never keep hammering a host that already returned 401/403/451/bot-check or failed twice!
+      const h = (s.hostingDomain || s.domain).toLowerCase().replace(/^www\./, "");
+      const hf = hostFailures.get(h);
+      if (hf && (hf.hardBlocked || hf.count >= 2)) return false;
+      return true;
+    })
     .map((s) => {
       const hay = `${s.url} ${s.title} ${s.text}`.toLowerCase();
       let score = 0;
       if (s.documentPurpose === "brand_guidelines" && mode === "brand") score += 18;
       else if (s.ownership === "OFFICIAL_DOCUMENTATION") score += 14;
-      else if (s.ownership === "TARGET_OFFICIAL") score += 12;
+      else if (s.ownership === "TARGET_OFFICIAL") score += opts.primaryUnavailable ? 10 : 12;
       else if (s.ownership === "PARENT_COMPANY_OFFICIAL") score += 11;
-      else if (s.ownership === "THIRD_PARTY_REPORTING") score += 10;
+      else if (s.ownership === "THIRD_PARTY_REPORTING") score += opts.primaryUnavailable ? 13 : 10;
+      else if (s.ownership === "THIRD_PARTY_ANALYSIS") score += opts.primaryUnavailable ? 11.5 : 8;
       else if (s.ownership === "CUSTOMER_REVIEW") score += 8.5;
-      else if (s.ownership === "THIRD_PARTY_ANALYSIS") score += 8;
       else if (s.ownership === "PARTNER_OR_VENDOR") score += 4.5;
       else if (s.ownership === "COMMUNITY_CONTENT") score += 2.5;
       else score += 3.5;
 
       // Authority weighting: strongly prefer primary & high-authority sources over thin SEO aggregators
       if (s.authorityTier === "primary") score += 5;
-      else if (s.authorityTier === "high") score += 4;
+      else if (s.authorityTier === "high") score += opts.primaryUnavailable ? 6 : 4;
       else if (s.authorityTier === "low") score -= 5;
+
+      // Penalize a host that already had 1 transient failure so accessible hosts run first
+      const h = (s.hostingDomain || s.domain).toLowerCase().replace(/^www\./, "");
+      if ((hostFailures.get(h)?.count ?? 0) === 1) score -= 7;
 
       // Objective-type directness bonuses
       if (mode === "brand" && /\b(brand|guidelines?|logos?|visual identity|typography|color|primer)\b/i.test(hay)) {
         score += 5;
+      }
+      if (mode === "swot" && /\b(strength|weakness|opportunit|threat|competitor|critic|monetiz|ad|traffic|wiki|alternative)\b/i.test(hay)) {
+        score += 4.5;
       }
       if (/\b(pricing|plans|tiers)\b/i.test(s.url.toLowerCase()) && (s.ownership === "TARGET_OFFICIAL" || s.ownership === "OFFICIAL_DOCUMENTATION")) {
         score += 5;
@@ -170,15 +203,22 @@ function rankSearchFollowThrough(
     .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score);
 
-  // Enforce per-domain diversity so one domain or review platform doesn't consume all follow-through slots
+  // Enforce canonical URL equivalence + per-domain diversity so one domain never consumes all slots
   const perDomain = new Map<string, number>();
   const picked: ResearchSource[] = [];
   for (const item of scored) {
     if (picked.length >= cap) break;
-    const dom = item.s.hostingDomain || item.s.domain;
-    const capForDom = item.s.ownership === "OFFICIAL_DOCUMENTATION" || item.s.ownership === "TARGET_OFFICIAL" ? 3 : 1;
+    const eqKey = canonicalPageEquivalenceKey(item.s.canonicalUrl || item.s.url);
+    if (seenEquiv.has(eqKey)) continue;
+    const dom = (item.s.hostingDomain || item.s.domain).toLowerCase().replace(/^www\./, "");
+    const capForDom =
+      !opts.primaryUnavailable &&
+      (item.s.ownership === "OFFICIAL_DOCUMENTATION" || item.s.ownership === "TARGET_OFFICIAL")
+        ? 2
+        : 1;
     const cur = perDomain.get(dom) ?? 0;
     if (cur >= capForDom) continue;
+    seenEquiv.add(eqKey);
     perDomain.set(dom, cur + 1);
     picked.push(item.s);
   }
@@ -196,6 +236,7 @@ async function executeAiSynthesis(params: {
   evidenceMatrix?: EvidenceMatrixEntry[];
   budget: Budget;
   fetchImpl?: Fetch;
+  isRecovery?: boolean;
   warn: (m: string, category?: WarningCategory, userMessage?: string) => void;
 }): Promise<{
   ai: AiReportT | null;
@@ -205,7 +246,7 @@ async function executeAiSynthesis(params: {
   truncatedOutput: boolean;
   batchedCalls: number;
 }> {
-  const { plan, req, sources, passages, conflicts, domains, evidenceMatrix, budget, fetchImpl, warn } = params;
+  const { plan, req, sources, passages, conflicts, domains, evidenceMatrix, budget, fetchImpl, isRecovery, warn } = params;
   const lengthSpec = resolveReportLengthSpec(req.reportLength, req.customLength);
   const today = new Date().toISOString().slice(0, 10);
   let ai: AiReportT | null = null;
@@ -266,6 +307,7 @@ async function executeAiSynthesis(params: {
           json: true,
           geminiJsonSchema: GEMINI_REPORT_JSON_SCHEMA,
           maxOutputTokens: lengthSpec.maxOutputTokens,
+          purpose: isRecovery ? "report_recovery" : "report_synthesis",
         },
         budget,
         { fetchImpl },
@@ -331,6 +373,11 @@ async function executeAiSynthesis(params: {
     (evidenceMatrix ?? []).filter((m) => m.passageIds.length > 0).flatMap((m) => m.sectionMapping),
   );
   const missingPlannedSections = plan.sections.filter((h) => !headingIsCovered(h));
+  const mandatoryModeHeadings =
+    plan.mode === "swot"
+      ? ["Strengths", "Weaknesses", "Opportunities", "Threats", "SWOT Summary Matrix"]
+      : [];
+  const missingMandatoryModeSections = mandatoryModeHeadings.filter((h) => !headingIsCovered(h));
   const missingBackedSections = missingPlannedSections.filter(
     (h) =>
       supportedSectionNames.size === 0 ||
@@ -343,16 +390,17 @@ async function executeAiSynthesis(params: {
   );
   const incompleteDraft =
     Boolean(ai) &&
-    ((supportedSectionNames.size >= 3 && (ai?.sections.length ?? 0) <= 1) ||
-      (missingBackedSections.length >= 1 && (sources.length >= 2 && passages.length >= 6)));
+    (missingMandatoryModeSections.length > 0 ||
+      (supportedSectionNames.size >= 3 && (ai?.sections.length ?? 0) <= 1) ||
+      (missingBackedSections.length >= 1 && sources.length >= 2 && passages.length >= 6));
 
   const tailSections =
     remainingSections.length > 0
       ? remainingSections
       : ai && truncatedOutput
-        ? missingPlannedSections.slice(0, 8)
+        ? [...new Set([...missingMandatoryModeSections, ...missingPlannedSections])].slice(0, 8)
         : incompleteDraft
-          ? (missingBackedSections.length ? missingBackedSections : missingPlannedSections).slice(0, 8)
+          ? [...new Set([...missingMandatoryModeSections, ...(missingBackedSections.length ? missingBackedSections : missingPlannedSections)])].slice(0, 8)
           : [];
 
   if (ai && tailSections.length > 0 && !budget.signal.aborted && budget.canUse("ai")) {
@@ -398,6 +446,7 @@ async function executeAiSynthesis(params: {
           json: true,
           geminiJsonSchema: GEMINI_REPORT_JSON_SCHEMA,
           maxOutputTokens: Math.min(lengthSpec.maxOutputTokens, 9_500),
+          purpose: "section_continuation",
         },
         budget,
         { fetchImpl },
@@ -429,12 +478,15 @@ export async function runResearch(
   signal?: AbortSignal,
   deps: Deps = {},
 ): Promise<Outcome> {
+  const jobStartedAt = Date.now();
   let budget = new Budget("quick");
   let found = 0;
   const store = new SourceStore();
   const failures: { url: string; code: string }[] = [];
   const invalidPages: { url: string; reason: string }[] = [];
   const invalidCanonicalUrls = new Set<string>();
+  const failedEquivalenceKeys = new Set<string>();
+  const hostFailures = new Map<string, { count: number; hardBlocked: boolean }>();
   const docsSeen: PublicDocument[] = [];
   const counters = (): Counters => ({
     pagesDiscovered: found,
@@ -603,6 +655,18 @@ export async function runResearch(
       if (!deps.fetchPage) return extractPage(u, budget, { fetchImpl: deps.fetchImpl, allowExternal });
       budget.consume("page");
       const p = await deps.fetchPage(u);
+      if (!p.cachedReuse) {
+        if (p.method === "fetch_cheerio") {
+          budget.researchProviders.nativeFetchReads++;
+          budget.researchProviders.cheerioExtractions++;
+        } else if (p.method === "jina_reader") {
+          budget.researchProviders.jinaReaderExtractions++;
+          budget.researchProviders.externalExtractionFallbacks++;
+        } else if (p.method === "firecrawl") {
+          budget.researchProviders.firecrawlExtractions++;
+          budget.researchProviders.externalExtractionFallbacks++;
+        }
+      }
       const validity = p.invalidReason ? { invalid: true, reason: p.invalidReason } : detectInvalidContent({ title: p.title, text: p.text, url: p.url });
       if (validity.invalid) {
         return { ...p, invalidReason: validity.reason };
@@ -617,6 +681,13 @@ export async function runResearch(
       ownerSite?: string,
       opts: { allowExternal?: boolean } = {},
     ) => {
+      const eqKey = canonicalPageEquivalenceKey(u);
+      const uHost = hostOf(u);
+      if (failedEquivalenceKeys.has(eqKey)) return null;
+      const existingHostFail = hostFailures.get(uHost);
+      if (origin !== "user_provided" && existingHostFail && (existingHostFail.hardBlocked || existingHostFail.count >= 2)) {
+        return null;
+      }
       const cov = ownerSite ? coverageMap.get(ownerSite) : undefined;
       if (cov) cov.pagesAttempted++;
       try {
@@ -625,6 +696,10 @@ export async function runResearch(
           ? { invalid: true, reason: p.invalidReason }
           : detectInvalidContent({ title: p.title, text: p.text, url: p.url });
         if (validity.invalid) {
+          budget.researchProviders.failedPageReads++;
+          failedEquivalenceKeys.add(eqKey);
+          const curFail = hostFailures.get(uHost) ?? { count: 0, hardBlocked: false };
+          hostFailures.set(uHost, { count: curFail.count + 1, hardBlocked: curFail.hardBlocked });
           const reason = validity.reason ?? "Invalid or dead page content";
           const normInv = u.toLowerCase().replace(/\/+$/, "");
           if (!invalidCanonicalUrls.has(normInv)) {
@@ -651,6 +726,16 @@ export async function runResearch(
           return null;
         }
         const code = isAwraError(e) ? e.code : "EXTRACTION_FAILED";
+        const httpStatus = isAwraError(e) ? e.opts.status : undefined;
+        const isHardBlocked =
+          httpStatus === 401 ||
+          httpStatus === 403 ||
+          httpStatus === 451 ||
+          (isAwraError(e) && /bot check|access denied|not bypassed|forbidden/i.test(e.message));
+        failedEquivalenceKeys.add(eqKey);
+        const curFail = hostFailures.get(uHost) ?? { count: 0, hardBlocked: false };
+        hostFailures.set(uHost, { count: curFail.count + 1, hardBlocked: curFail.hardBlocked || isHardBlocked });
+        budget.researchProviders.failedPageReads++;
         failures.push({ url: u, code });
         if (cov) cov.accessLimitations.push(`Could not read ${hostOf(u)}${new URL(u).pathname} (${code})`);
         // Category A: non-critical source failure — logged internally & in final report limitations, hidden from primary progress UI
@@ -681,11 +766,11 @@ export async function runResearch(
       }
     }
 
-    // Enrich target entities from scraped metadata (profileName, h1, title, org) without ever substituting hosting platforms
-    const extraHints: Record<string, { org?: string; title?: string; h1?: string; profileName?: string }> = {};
+    // Enrich target entities from scraped metadata (profileName, h1, title, org, description, snippet) without ever substituting hosting platforms
+    const extraHints: Record<string, { org?: string; title?: string; h1?: string; profileName?: string; description?: string; snippet?: string }> = {};
     for (const u of sites.slice(1)) {
       const h = homesBySite.get(u);
-      if (h) extraHints[u] = { org: h.entityOrg, title: h.entityName || h.title, h1: h.h1, profileName: h.profileName };
+      if (h) extraHints[u] = { org: h.entityOrg, title: h.entityName || h.title, h1: h.h1, profileName: h.profileName, description: h.description, snippet: h.text.slice(0, 600) };
     }
     const primaryHome = homesBySite.get(sites[0]);
     const refreshedPlan = buildPlan(
@@ -696,6 +781,8 @@ export async function runResearch(
             title: primaryHome.entityName || primaryHome.title,
             h1: primaryHome.h1,
             profileName: primaryHome.profileName,
+            description: primaryHome.description,
+            snippet: primaryHome.text.slice(0, 600),
           }
         : undefined,
       extraHints,
@@ -743,14 +830,17 @@ export async function runResearch(
       candBySite.push(...discBatches);
     }
 
-    // Interleave candidates round-robin so no single URL monopolizes the page budget
+    // Interleave candidates round-robin while deduplicating locale variants and failed equivalence keys
     const merged: { url: string; ownerSite: string }[] = [];
-    const seenU = new Set(sites);
+    const seenU = new Set(sites.map(canonicalPageEquivalenceKey));
     for (let i = 0; merged.length < 60 && candBySite.some((c) => i < c.urls.length); i++) {
       for (const c of candBySite) {
         const nextUrl = c.urls[i];
-        if (nextUrl && !seenU.has(nextUrl)) {
-          seenU.add(nextUrl);
+        if (!nextUrl) continue;
+        if (isNonTargetLocaleUrl(nextUrl, req.language)) continue;
+        const eqKey = canonicalPageEquivalenceKey(nextUrl);
+        if (!seenU.has(eqKey) && !failedEquivalenceKeys.has(eqKey)) {
+          seenU.add(eqKey);
           merged.push({ url: nextUrl, ownerSite: c.siteUrl });
         }
       }
@@ -825,7 +915,11 @@ export async function runResearch(
       if (deps.search) {
         const res = await deps.search(q);
         if (res.cached) budget.recordCachedSearch();
-        else budget.consume("search");
+        else {
+          budget.consume("search");
+          if (res.results.some((x) => x.provider === "firecrawl")) budget.researchProviders.firecrawlSearches++;
+          else budget.researchProviders.tavilySearches++;
+        }
         const filtered = filterRelevantSearchResults(res.results, sites[0], nonPlatformDomains.slice(1), allEntityTerms, targetEntities);
         searchRejected += filtered.rejectedCount;
         (res.warnings ?? []).forEach((w) => warn(w, "provider_recoverable", "Continuing research with available sources..."));
@@ -861,7 +955,7 @@ export async function runResearch(
       const gapReserve = budget.limits.search >= 4 ? (req.depth === "deep" ? 3 : 1) : 0;
       const initialSearchCap = Math.max(1, budget.limits.search - gapReserve);
       const searchQueue = [...plan.searchQueries];
-      if (primaryUnavailable && !searchQueue.some((q) => /official|overview|documentation/i.test(q))) {
+      if (primaryUnavailable && budget.limits.search >= 3 && !searchQueue.some((q) => /official|overview|documentation/i.test(q))) {
         searchQueue.unshift(`${primaryEntity.queryAnchor} official overview documentation`);
       }
 
@@ -953,7 +1047,12 @@ export async function runResearch(
       const unreadCandidates = store
         .all()
         .filter((s) => !invalidCanonicalUrls.has(s.canonicalUrl.toLowerCase().replace(/\/+$/, "")) && !invalidCanonicalUrls.has(s.url.toLowerCase().replace(/\/+$/, "")));
-      const toFollow = rankSearchFollowThrough(unreadCandidates, uncoveredTerms, plan.mode, followCap);
+      const toFollow = rankSearchFollowThrough(unreadCandidates, uncoveredTerms, plan.mode, followCap, {
+        failedEquivalenceKeys,
+        hostFailures,
+        primaryUnavailable: homes.length === 0,
+        targetLanguage: req.language,
+      });
       // Drop any snippet whose URL was already confirmed dead/invalid during earlier discovery
       for (const s of store.all()) {
         if (
@@ -1050,8 +1149,19 @@ export async function runResearch(
     const conflicts = detectConflicts(sources);
     const evidenceMatrix = buildEvidenceMatrix(passages, sources, plan, conflicts);
     const coverageAssessment = assessObjectiveCoverage(passages, plan, sources);
+    const fullOrPartialReads = sources.filter((s) => s.completeness !== "search_snippet_only").length;
+    const allSnippetOnly = sources.length > 0 && fullOrPartialReads === 0;
+    if (allSnippetOnly) {
+      warn(
+        `No full webpages could be retrieved; analysis relies solely on ${sources.length} search-result snippet(s) and is not comprehensive.`,
+        "provider_recoverable",
+      );
+    }
     const coverageStatus: "complete" | "limited" =
-      passages.length < 4 || sources.length < 1 || (coverageAssessment.totalCount >= 5 && coverageAssessment.coverageRatio < 0.25)
+      allSnippetOnly ||
+      passages.length < 4 ||
+      sources.length < 1 ||
+      (coverageAssessment.totalCount >= 5 && coverageAssessment.coverageRatio < 0.25)
         ? "limited"
         : "complete";
 
@@ -1113,6 +1223,13 @@ export async function runResearch(
     };
 
     stage("generating", "Preparing your report...");
+    const generationTelemetry = buildGenerationTelemetry({
+      attempts: aiAttempts,
+      sources,
+      totalDurationMs: Date.now() - jobStartedAt,
+      recoveryAttempts: 0,
+      budget,
+    });
     let report = assembleReport({
       req,
       plan,
@@ -1122,6 +1239,7 @@ export async function runResearch(
       ai: synth.ai,
       conflicts,
       usage: usage(aiAttempts, accounting),
+      generationTelemetry,
       warnings: budget.warnings,
       failures,
       partialReason: synth.partialReason,
@@ -1176,6 +1294,13 @@ export async function runResearch(
       const sources = store.all();
       let report: Report | undefined;
       if (sources.length && plan) {
+        const cancelledTelemetry = buildGenerationTelemetry({
+          attempts: aiAttempts,
+          sources,
+          totalDurationMs: Date.now() - jobStartedAt,
+          recoveryAttempts: 0,
+          budget,
+        });
         report = assembleReport({
           req,
           plan,
@@ -1185,6 +1310,7 @@ export async function runResearch(
           ai: null,
           conflicts: detectConflicts(sources),
           usage: usage(aiAttempts),
+          generationTelemetry: cancelledTelemetry,
           warnings: budget.warnings,
           failures,
           partialReason: reason,
@@ -1234,6 +1360,7 @@ export async function retryReportAnalysis(
   signal?: AbortSignal,
   deps: Pick<Deps, "fetchImpl" | "maxDurationMs"> = {},
 ): Promise<Outcome> {
+  const retryStartedAt = Date.now();
   const parsed = RetryAnalysisSchema.safeParse(raw);
   if (!parsed.success) {
     const msg = "Invalid partial report payload: " + parsed.error.issues.slice(0, 2).map((i) => i.message).join("; ");
@@ -1426,10 +1553,12 @@ export async function retryReportAnalysis(
         evidenceMatrix,
         budget,
         fetchImpl: deps.fetchImpl,
+        isRecovery: true,
         warn,
       });
     }
 
+    const combinedAttempts = [...(prev.generationTelemetry?.attempts ?? prev.usage.aiAttempts), ...synth.aiAttempts];
     const combinedUsage: Report["usage"] = {
       limits: {
         ...prev.usage.limits,
@@ -1442,7 +1571,7 @@ export async function retryReportAnalysis(
       pagesRetrieved: prev.usage.pagesRetrieved,
       estInputTokens: prev.usage.estInputTokens + budget.estInputTokens,
       reportedTokens: prev.usage.reportedTokens + budget.reportedUsage.total,
-      aiAttempts: [...prev.usage.aiAttempts, ...synth.aiAttempts],
+      aiAttempts: combinedAttempts,
       ...(prev.usage.accounting
         ? {
             accounting: {
@@ -1453,14 +1582,45 @@ export async function retryReportAnalysis(
         : {}),
     };
 
+    const preservedResearchProviders = prev.generationTelemetry?.researchProviders ?? {
+      searchProvidersUsed: [],
+      extractionProvidersUsed: [],
+      tavilySearches: 0,
+      firecrawlSearches: 0,
+      cachedSearchReuses: prev.usage.accounting?.cachedSearchReuses ?? 0,
+      nativeFetchReads: 0,
+      cheerioExtractions: 0,
+      jinaReaderExtractions: 0,
+      firecrawlExtractions: 0,
+      cachedWebsiteReads: prev.usage.accounting?.cachedPageReuses ?? 0,
+      searchAttempts: prev.usage.used.search ?? 0,
+      websiteRetrievalAttempts: prev.usage.used.page ?? 0,
+      successfulPageReads: prev.usage.pagesRetrieved,
+      failedPageReads: prev.retryContext?.failures?.length ?? 0,
+      snippetOnlyEvidence: reconstructedSources.filter((s) => s.completeness === "search_snippet_only").length,
+      externalExtractionFallbacks: 0,
+    };
+
+    const retryTelemetry = buildGenerationTelemetry({
+      attempts: combinedAttempts,
+      sources: reconstructedSources,
+      totalDurationMs: (prev.generationTelemetry?.totalDurationMs ?? 0) + (Date.now() - retryStartedAt),
+      recoveryAttempts: (prev.generationTelemetry?.recoveryAttempts ?? 0) + 1,
+      preservedResearchProviders,
+    });
+    if (retryTelemetry.estimatedInputTokens < combinedUsage.estInputTokens) {
+      retryTelemetry.estimatedInputTokens = combinedUsage.estInputTokens;
+    }
+
     stage("generating", "Assembling report");
     let report: Report;
     const prevHadValidProse = prev.sections.length > 0 && prev.analysisStatus !== "evidence_only";
     if (!synth.ai && prevHadValidProse) {
-      // Preserve previous valid report content if retry failed, updating only diagnostics & usage
+      // Preserve previous valid report content if retry failed, updating only diagnostics, telemetry & usage
       report = ReportSchema.parse({
         ...prev,
         usage: combinedUsage,
+        generationTelemetry: retryTelemetry,
         lastError: synth.lastError ?? prev.lastError,
         partialReason: synth.partialReason ?? prev.partialReason,
         warnings: [...new Set([...prev.warnings, ...budget.warnings])],
@@ -1475,6 +1635,7 @@ export async function retryReportAnalysis(
         ai: synth.ai,
         conflicts,
         usage: combinedUsage,
+        generationTelemetry: retryTelemetry,
         warnings: budget.warnings,
         failures: prev.retryContext?.failures ?? [],
         partialReason: synth.partialReason,

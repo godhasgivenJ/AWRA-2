@@ -4,6 +4,12 @@ import { providerHealth } from "./cache.ts";
 
 const get = (k: string) => (process.env[k] ?? "").trim();
 
+export const SERVER_INSTANCE_STARTED_AT = new Date().toISOString();
+
+export function isServerlessRuntime(): boolean {
+  return Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+}
+
 export const DEFAULT_MODELS = {
   geminiPrimary: "gemini-3.8-flash",
   geminiFlashLiteNext: "gemini-3.8-flash-lite",
@@ -129,6 +135,7 @@ export type ProviderAvailability =
   | "operational"
   | "processing"
   | "configured"
+  | "unknown_instance"
   | "rate_limited"
   | "cooling_down"
   | "invalid_response"
@@ -218,12 +225,18 @@ export function providerStatuses(): ProviderStatus[] {
     const errorCategory = active && active.status !== "healthy" && active.status !== "processing" ? active.errorCategory : undefined;
 
     const rawStatus = active?.status;
+    const serverless = isServerlessRuntime();
     let availability: ProviderAvailability;
     let statusLabel: string;
 
     if (!lastAttemptAt && !rawStatus) {
-      availability = "configured";
-      statusLabel = "Configured, not yet attempted";
+      if (serverless) {
+        availability = "unknown_instance";
+        statusLabel = "Unknown server-instance status";
+      } else {
+        availability = "configured";
+        statusLabel = "Configured, not yet attempted";
+      }
     } else if (rawStatus === "processing") {
       availability = "processing";
       statusLabel = "Processing";
@@ -249,6 +262,9 @@ export function providerStatuses(): ProviderStatus[] {
       // Cooldown elapsed after a prior failure: eligible for retry, never falsely labelled "Not yet tested"!
       availability = "degraded";
       statusLabel = lastSuccessAt ? "Operational (recovered)" : "Cooling down elapsed (ready)";
+    } else if (serverless) {
+      availability = "unknown_instance";
+      statusLabel = "Unknown server-instance status";
     } else {
       availability = "configured";
       statusLabel = "Configured, not yet attempted";
@@ -261,7 +277,7 @@ export function providerStatuses(): ProviderStatus[] {
       detailParts.push(`last failure ${lastFailureLatencyMs}ms`);
     }
     const errorNote =
-      lastOutcome && (availability !== "operational" && availability !== "configured")
+      lastOutcome && availability !== "operational" && availability !== "configured" && availability !== "unknown_instance"
         ? `${lastOutcome}${cooldownSeconds ? ` (${cooldownSeconds}s remaining)` : ""}`
         : detailParts.length > 0
           ? `${statusLabel} (${detailParts.join(", ")})`
@@ -433,6 +449,7 @@ export function preferredAiProvider(): { id: string; label: string; model?: stri
     (p) =>
       p.availability === "operational" ||
       p.availability === "configured" ||
+      p.availability === "unknown_instance" ||
       p.availability === "processing" ||
       p.availability === "degraded" ||
       p.availability === "invalid_response",

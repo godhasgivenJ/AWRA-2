@@ -1,6 +1,21 @@
 // Canonical multi-format export & JSON backup/import engine. Pure & client-safe; zero AI or network calls.
 import { z } from "zod";
-import { citesOf, defaultStyle, isEvidenceOnlyReport, recite, safeHref, sanitizeExternalLabel, STATUS_LABEL, TEMPLATES, type DocData, type DocStyle, type TemplateId } from "./doc";
+import {
+  citesOf,
+  defaultStyle,
+  inlineCaveatsForClaims,
+  isEvidenceOnlyReport,
+  materialUncertaintyNotes,
+  recite,
+  resolveReportAppearance,
+  safeHref,
+  sanitizeExternalLabel,
+  STATUS_LABEL,
+  TEMPLATES,
+  type DocData,
+  type DocStyle,
+  type TemplateId,
+} from "./doc";
 import { CITATION_IDS, ReportSchema, type Block, type Report } from "./schema";
 import { TEMPLATE_IDS } from "./settings";
 
@@ -13,7 +28,11 @@ export const ExportOptionsSchema = z.object({
   accent: z.string().regex(HEX_RE).catch("#1d4ed8"),
   includeSummary: z.boolean().default(true),
   includeToc: z.boolean().default(true),
-  includeMethodology: z.boolean().default(true),
+  includeMissingInformation: z.boolean().default(false),
+  includeConflictingInformation: z.boolean().default(false),
+  includeResearchLimitations: z.boolean().default(false),
+  includeMethodology: z.boolean().default(false),
+  includeAiDiagnostics: z.boolean().default(false),
   includeSources: z.boolean().default(true),
   includeExcerpts: z.boolean().default(false),
   includePageNumbers: z.boolean().default(true),
@@ -26,11 +45,17 @@ export type ExportOptions = z.infer<typeof ExportOptionsSchema>;
 
 export function defaultExportOptions(style?: Partial<DocStyle>): ExportOptions {
   const tpl: TemplateId = style?.template ?? "professional";
+  const app = resolveReportAppearance(style);
   return ExportOptionsSchema.parse({
     template: tpl,
     accent: style?.accent && HEX_RE.test(style.accent) ? style.accent : TEMPLATES[tpl].accent,
     includeSummary: style?.showSummary ?? true,
     includeToc: style?.showToc ?? true,
+    includeMissingInformation: app.includeMissingInformation,
+    includeConflictingInformation: app.includeConflictingInformation,
+    includeResearchLimitations: app.includeResearchLimitations,
+    includeMethodology: app.includeMethodology,
+    includeAiDiagnostics: app.includeAiDiagnostics,
     includeSources: style?.showSources ?? true,
   });
 }
@@ -98,6 +123,104 @@ export function formatSourceTitle(s: Pick<Report["sources"][number], "title" | "
   return s.domain || "Public web source";
 }
 
+export function formatAiDiagnosticsLines(r: Report): { label: string; value: string }[] {
+  const t = r.generationTelemetry;
+  if (!t) {
+    const attemptsSummary = r.usage.aiAttempts.length
+      ? r.usage.aiAttempts
+          .map((a) => `${a.provider}${a.model ? `/${a.model}` : ""} (${a.ok ? "ok" : a.code ?? "failed"})`)
+          .join(", ")
+      : "None recorded";
+    return [
+      { label: "AI attempts", value: `${r.usage.used.ai ?? 0}/${r.usage.limits.ai ?? 0} (${attemptsSummary})` },
+      {
+        label: "Operational budgets",
+        value: `Pages ${r.usage.pagesRetrieved}/${r.usage.used.page ?? 0} attempted (limit ${r.usage.limits.page ?? 0}) · Searches ${r.usage.used.search ?? 0}/${r.usage.limits.search ?? 0}`,
+      },
+      {
+        label: "Token usage",
+        value: r.usage.reportedTokens
+          ? `${r.usage.reportedTokens.toLocaleString()} reported`
+          : `Not reported (~${r.usage.estInputTokens.toLocaleString()} estimated input)`,
+      },
+    ];
+  }
+  const modelsText = t.contributingModels.length
+    ? t.contributingModels
+        .map((m) =>
+          m.respondingModel && m.respondingModel !== m.requestedModel
+            ? `${m.provider} · ${m.requestedModel} (responded: ${m.respondingModel})`
+            : `${m.provider} · ${m.requestedModel}`,
+        )
+        .join("; ")
+    : t.primaryProvider
+      ? `${t.primaryProvider}${t.primaryRequestedModel ? ` · ${t.primaryRequestedModel}` : ""}`
+      : "None (evidence-only output)";
+  const searchText = t.researchProviders.searchProvidersUsed.length
+    ? `${t.researchProviders.searchProvidersUsed.join(", ")} (${t.researchProviders.searchAttempts} live${t.researchProviders.cachedSearchReuses ? `, ${t.researchProviders.cachedSearchReuses} cached` : ""})`
+    : "None";
+  const extractText = t.researchProviders.extractionProvidersUsed.length
+    ? t.researchProviders.extractionProvidersUsed.join(", ")
+    : "None recorded";
+  const tokenParts: string[] = [];
+  if (typeof t.actualTotalTokens === "number") {
+    tokenParts.push(
+      `${t.actualTotalTokens.toLocaleString()} actual reported` +
+        (typeof t.actualInputTokens === "number" && typeof t.actualOutputTokens === "number"
+          ? ` (${t.actualInputTokens.toLocaleString()} in / ${t.actualOutputTokens.toLocaleString()} out)`
+          : ""),
+    );
+  }
+  if (t.estimatedInputTokens > 0) {
+    tokenParts.push(`~${t.estimatedInputTokens.toLocaleString()} estimated input`);
+  }
+  const dur = t.totalDurationMs >= 1000 ? `${(t.totalDurationMs / 1000).toFixed(1)}s` : `${t.totalDurationMs}ms`;
+  return [
+    { label: "Report generated by", value: modelsText },
+    ...(t.executionOrder.length ? [{ label: "Provider execution order", value: t.executionOrder.join(" -> ") }] : []),
+    { label: "Search provider", value: searchText },
+    { label: "Website extraction", value: extractText },
+    {
+      label: "AI requests",
+      value: `${t.totalAiRequests} total (${t.successfulAiRequests} succeeded, ${t.failedAiRequests} failed${t.recoveryAttempts ? `, ${t.recoveryAttempts} recovery` : ""})`,
+    },
+    {
+      label: "Operational budgets",
+      value: `Pages ${r.usage.pagesRetrieved}/${r.usage.used.page ?? 0} attempted (limit ${r.usage.limits.page ?? 0}) · Searches ${r.usage.used.search ?? 0}/${r.usage.limits.search ?? 0}`,
+    },
+    ...(tokenParts.length ? [{ label: "Token usage", value: tokenParts.join(" · ") }] : []),
+    { label: "Generation time", value: dur },
+  ];
+}
+
+export type TocEntry = { id: string; label: string; numbered?: number };
+
+/** Builds TOC entries dynamically from ONLY visible main sections and enabled non-empty appendix sections. */
+export function buildTocEntries(d: DocData, o: ExportOptions): TocEntry[] {
+  const r = d.report;
+  const secs = visibleSections(d);
+  const entries: TocEntry[] = secs.map((s, i) => ({ id: `section-${i + 1}`, label: s.heading, numbered: i + 1 }));
+  if (o.includeConflictingInformation && r.conflicts.length > 0) {
+    entries.push({ id: "sec-conflicts", label: "Conflicting information" });
+  }
+  if (o.includeMissingInformation && r.missingInformation.length > 0) {
+    entries.push({ id: "sec-missing", label: "Missing information" });
+  }
+  if (o.includeResearchLimitations && r.limitations.length > 0) {
+    entries.push({ id: "sec-limitations", label: "Research limitations" });
+  }
+  if (o.includeMethodology && r.methodology.length > 0) {
+    entries.push({ id: "sec-methodology", label: "Research methodology & transparency" });
+  }
+  if (o.includeAiDiagnostics) {
+    entries.push({ id: "sec-diagnostics", label: "AI generation diagnostics" });
+  }
+  if (o.includeSources && r.sources.length > 0) {
+    entries.push({ id: "sec-sources", label: "Sources" });
+  }
+  return entries;
+}
+
 // ---- Markdown export ----
 export function exportMarkdown(d: DocData, style: DocStyle, opts?: Partial<ExportOptions>): string {
   const o = { ...defaultExportOptions(style), ...opts };
@@ -105,6 +228,10 @@ export function exportMarkdown(d: DocData, style: DocStyle, opts?: Partial<Expor
   const title = sanitizeExternalLabel(o.customTitle || r.title) || "AWRA Research Report";
   const secs = visibleSections(d);
   const m = (c: number[], key: boolean) => (showCite(style.citation, key) && c.length ? " " + c.map((n) => `[${n}]`).join(" ") : "");
+  const cav = (claimIds: string[]) => {
+    const list = inlineCaveatsForClaims(r, claimIds, d.excluded);
+    return list.length ? ` *(${list.join("; ")})*` : "";
+  };
   const cleanSites = r.websites.map(sanitizeExternalLabel).filter(Boolean).join(", ");
   const partialTag = r.status === "partial" ? (isEvidenceOnlyReport(r) ? "EVIDENCE-ONLY PARTIAL REPORT" : "PARTIAL REPORT") : "";
   const headerMeta = [o.orgName, o.includeBranding ? "AWRA Research" : "", r.modeLabel, r.researchDate.slice(0, 10), cleanSites, partialTag].filter(Boolean).join(" · ");
@@ -112,24 +239,28 @@ export function exportMarkdown(d: DocData, style: DocStyle, opts?: Partial<Expor
   if (r.status === "partial") {
     out.push(`> **${isEvidenceOnlyReport(r) ? "Evidence-only partial report" : "Partial report"}:** ${sanitizeExternalLabel(r.partialReason ?? "Research did not complete.")} Do not treat as comprehensive.`);
   }
+  const tocEntries = buildTocEntries(d, o);
   if (o.includeToc && secs.length > 1) {
-    out.push("## Table of contents\n\n" + secs.map((s, i) => `${i + 1}. [${s.heading}](#section-${i + 1})`).join("\n"));
+    out.push(
+      "## Table of contents\n\n" +
+        tocEntries.map((e, idx) => `${idx + 1}. [${e.label}](#${e.id})`).join("\n"),
+    );
   }
   if (o.includeSummary && r.executiveSummary.text.trim()) {
-    out.push(`## Executive summary\n\n${r.executiveSummary.text.trim()}${m(r.executiveSummary.cites, true)}`);
+    out.push(`## Executive summary\n\n${r.executiveSummary.text.trim()}${m(r.executiveSummary.cites, true)}${cav(r.executiveSummary.claimIds)}`);
   }
   if (r.keyFindings.length) {
-    out.push("## Key findings\n\n" + r.keyFindings.map((k) => `- ${k.text}${m(k.cites, true)}`).join("\n"));
+    out.push("## Key findings\n\n" + r.keyFindings.map((k) => `- ${k.text}${m(k.cites, true)}${cav(k.claimIds)}`).join("\n"));
   }
   secs.forEach((s, si) => {
     const body = s.blocks.flatMap((b) => {
       switch (b.type) {
-        case "paragraph": return [b.text + m(b.cites, false)];
+        case "paragraph": return [b.text + m(b.cites, false) + cav(b.claimIds)];
         case "subheading": return [`### ${b.text}`];
-        case "quote": return [`> ${b.text}${m(b.cites, true)}`];
-        case "bullets": return [b.items.filter((i) => i.text.trim()).map((i) => `- ${i.text}${m(i.cites, false)}`).join("\n")];
-        case "numbered": return [b.items.filter((i) => i.text.trim()).map((i, k) => `${k + 1}. ${i.text}${m(i.cites, false)}`).join("\n")];
-        case "callout": return [`> **${b.tone === "warning" ? "Important" : "Note"}:** ${b.text}${m(b.cites, true)}`];
+        case "quote": return [`> ${b.text}${m(b.cites, true)}${cav(b.claimIds)}`];
+        case "bullets": return [b.items.filter((i) => i.text.trim()).map((i) => `- ${i.text}${m(i.cites, false)}${cav(i.claimIds)}`).join("\n")];
+        case "numbered": return [b.items.filter((i) => i.text.trim()).map((i, k) => `${k + 1}. ${i.text}${m(i.cites, false)}${cav(i.claimIds)}`).join("\n")];
+        case "callout": return [`> **${b.tone === "warning" ? "Important" : "Note"}:** ${b.text}${m(b.cites, true)}${cav(b.claimIds)}`];
         case "table": return splitWideTable(b).map((tb) => {
           const esc = (v: string) => v.replace(/\|/g, "\\|").replace(/\n+/g, " ");
           const hasCellCites = tb.cellClaims?.some((row) => row.some((c) => c.length > 0));
@@ -138,24 +269,38 @@ export function exportMarkdown(d: DocData, style: DocStyle, opts?: Partial<Expor
           return cap + `| ${tb.columns.map(esc).join(" | ")} |\n| ${tb.columns.map(() => "---").join(" | ")} |\n` +
             tb.rows.map((row, ri) => `| ${row.map((c, ci) => esc(c) + m(citesOf(r, tb.cellClaims?.[ri]?.[ci] ?? []), true)).join(" | ")} |`).join("\n");
         });
-        case "chart": return [`**${b.title}**${b.unit ? ` (${b.unit})` : ""}\n` + b.data.map((x) => `- ${x.label}: ${x.value}${b.unit ? ` ${b.unit}` : ""}${m(x.cites, true)}`).join("\n")];
+        case "chart": return [`**${b.title}**${b.unit ? ` (${b.unit})` : ""}\n` + b.data.map((x) => `- ${x.label}: ${x.value}${b.unit ? ` ${b.unit}` : ""}${m(x.cites, true)}${cav(x.claimIds)}`).join("\n")];
       }
     }).join("\n\n");
     out.push(`<a id="section-${si + 1}"></a>\n## ${si + 1}. ${s.heading}\n\n${body}`);
   });
-  if (r.conflicts.length) {
-    out.push("## Conflicting information\n\n" + r.conflicts.map((c) => `**${c.topic}**\n` + c.values.map((v) => {
+  const unattributedCaveats = materialUncertaintyNotes(r, o);
+  if (unattributedCaveats.length) {
+    out.push(unattributedCaveats.map((note) => `> **Evidence note:** ${sanitizeExternalLabel(note)}`).join("\n"));
+  }
+  if (o.includeConflictingInformation && r.conflicts.length) {
+    out.push(`<a id="sec-conflicts"></a>\n## Conflicting information\n\n` + r.conflicts.map((c) => `**${c.topic}**\n` + c.values.map((v) => {
       const n = r.sources.find((s) => s.id === v.sourceId)?.n;
       return `- ${v.value}${n ? ` [${n}]` : ""} (${v.date ? `published ${v.date.slice(0, 10)}` : `accessed ${v.accessDate.slice(0, 10)}`})`;
     }).join("\n") + `\n*${c.note}*`).join("\n\n"));
   }
-  if (r.missingInformation.length) out.push("## Missing information\n\n" + r.missingInformation.map((x) => `- ${x}`).join("\n"));
-  if (r.limitations.length) out.push("## Research limitations\n\n" + r.limitations.map((x) => `- ${sanitizeExternalLabel(x)}`).join("\n"));
+  if (o.includeMissingInformation && r.missingInformation.length) {
+    out.push(`<a id="sec-missing"></a>\n## Missing information\n\n` + r.missingInformation.map((x) => `- ${x}`).join("\n"));
+  }
+  if (o.includeResearchLimitations && r.limitations.length) {
+    out.push(`<a id="sec-limitations"></a>\n## Research limitations\n\n` + r.limitations.map((x) => `- ${sanitizeExternalLabel(x)}`).join("\n"));
+  }
   if (o.includeMethodology && r.methodology.length) {
-    out.push("## Research methodology & transparency\n\n" + r.methodology.map((x) => `- ${sanitizeExternalLabel(x)}`).join("\n"));
+    out.push(`<a id="sec-methodology"></a>\n## Research methodology & transparency\n\n` + r.methodology.map((x) => `- ${sanitizeExternalLabel(x)}`).join("\n"));
+  }
+  if (o.includeAiDiagnostics) {
+    const diagLines = formatAiDiagnosticsLines(r).map((g) => `- **${g.label}:** ${sanitizeExternalLabel(g.value)}`);
+    if (diagLines.length) {
+      out.push(`<a id="sec-diagnostics"></a>\n## AI generation diagnostics\n\n` + diagLines.join("\n"));
+    }
   }
   if (o.includeSources && r.sources.length) {
-    out.push("## Sources\n\n" + r.sources.map((s) => {
+    out.push(`<a id="sec-sources"></a>\n## Sources\n\n` + r.sources.map((s) => {
       const href = safeHref(s.url);
       const cleanTitle = formatSourceTitle(s);
       const link = href ? `[${href}](${href})` : s.domain;
@@ -217,14 +362,19 @@ export function exportHtml(d: DocData, style: DocStyle, opts?: Partial<ExportOpt
     return `<figure class="chart"><figcaption>${escapeHtml(b.title)}${b.unit ? ` <span class="muted">· ${escapeHtml(b.unit)}</span>` : ""}${citeLinks([...new Set(b.data.flatMap((pt) => pt.cites))], true)}</figcaption><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeHtml(b.title)}">${shapes}</svg></figure>`;
   };
 
+  const caveatHtml = (claimIds: string[]) => {
+    const list = inlineCaveatsForClaims(r, claimIds, d.excluded);
+    return list.length ? ` <span class="muted">(${escapeHtml(list.join("; "))})</span>` : "";
+  };
+
   const renderBlock = (b: Block): string => {
     switch (b.type) {
       case "subheading": return `<h3>${escapeHtml(b.text)}</h3>`;
-      case "paragraph": return `<p>${escapeHtml(b.text)}${citeLinks(b.cites, false)}</p>`;
-      case "quote": return `<blockquote>${escapeHtml(b.text)}${citeLinks(b.cites, true)}</blockquote>`;
-      case "callout": return `<div class="callout ${b.tone}"><strong>${b.tone === "warning" ? "Important: " : "Note: "}</strong>${escapeHtml(b.text)}${citeLinks(b.cites, true)}</div>`;
-      case "bullets": return `<ul>${b.items.filter((i) => i.text.trim()).map((i) => `<li>${escapeHtml(i.text)}${citeLinks(i.cites, false)}</li>`).join("")}</ul>`;
-      case "numbered": return `<ol>${b.items.filter((i) => i.text.trim()).map((i) => `<li>${escapeHtml(i.text)}${citeLinks(i.cites, false)}</li>`).join("")}</ol>`;
+      case "paragraph": return `<p>${escapeHtml(b.text)}${citeLinks(b.cites, false)}${caveatHtml(b.claimIds)}</p>`;
+      case "quote": return `<blockquote>${escapeHtml(b.text)}${citeLinks(b.cites, true)}${caveatHtml(b.claimIds)}</blockquote>`;
+      case "callout": return `<div class="callout ${b.tone}"><strong>${b.tone === "warning" ? "Important: " : "Note: "}</strong>${escapeHtml(b.text)}${citeLinks(b.cites, true)}${caveatHtml(b.claimIds)}</div>`;
+      case "bullets": return `<ul>${b.items.filter((i) => i.text.trim()).map((i) => `<li>${escapeHtml(i.text)}${citeLinks(i.cites, false)}${caveatHtml(i.claimIds)}</li>`).join("")}</ul>`;
+      case "numbered": return `<ol>${b.items.filter((i) => i.text.trim()).map((i) => `<li>${escapeHtml(i.text)}${citeLinks(i.cites, false)}${caveatHtml(i.claimIds)}</li>`).join("")}</ol>`;
       case "table": return splitWideTable(b).map((tb) => {
         const hasCellCites = tb.cellClaims?.some((row) => row.some((c) => c.length > 0));
         const tableCite = !hasCellCites ? citeLinks(tb.cites, true) : "";
@@ -235,6 +385,9 @@ export function exportHtml(d: DocData, style: DocStyle, opts?: Partial<ExportOpt
   };
 
   const retrieved = r.sources.filter((s) => s.completeness !== "search_snippet_only").length;
+  const tocEntries = buildTocEntries(d, o);
+  const unattributedCaveats = materialUncertaintyNotes(r, o);
+  const diagLines = o.includeAiDiagnostics ? formatAiDiagnosticsLines(r) : [];
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -288,15 +441,17 @@ export function exportHtml(d: DocData, style: DocStyle, opts?: Partial<ExportOpt
     <p class="meta">${escapeHtml(r.modeLabel)} · Prepared ${escapeHtml(r.researchDate.slice(0, 10))}${cleanSites ? ` · ${escapeHtml(cleanSites)}` : ""} · ${escapeHtml(r.depth)} depth</p>
     ${r.status === "partial" ? `<div class="callout warning"><strong>${isEvidenceOnlyReport(r) ? "Evidence-only partial report:" : "Partial report:"}</strong> ${escapeHtml(sanitizeExternalLabel(r.partialReason ?? "Research did not complete."))} Do not treat as comprehensive.</div>` : ""}
   </header>
-  ${o.includeToc && secs.length > 1 ? `<nav class="toc" aria-label="Table of contents"><h2>Contents</h2><ol>${secs.map((s, i) => `<li><a href="#section-${i + 1}">${escapeHtml(s.heading)}</a></li>`).join("")}</ol></nav>` : ""}
-  ${o.includeSummary && r.executiveSummary.text.trim() ? `<section class="summary-box"><h2>Executive summary</h2><p>${escapeHtml(r.executiveSummary.text.trim())}${citeLinks(r.executiveSummary.cites, true)}</p></section>` : ""}
-  ${r.keyFindings.length ? `<section><h2>Key findings</h2><ul>${r.keyFindings.map((k) => `<li>${escapeHtml(k.text)}${citeLinks(k.cites, true)}</li>`).join("")}</ul></section>` : ""}
+  ${o.includeToc && secs.length > 1 ? `<nav class="toc" aria-label="Table of contents"><h2>Contents</h2><ol>${tocEntries.map((e) => `<li><a href="#${escapeHtml(e.id)}">${escapeHtml(e.label)}</a></li>`).join("")}</ol></nav>` : ""}
+  ${o.includeSummary && r.executiveSummary.text.trim() ? `<section class="summary-box"><h2>Executive summary</h2><p>${escapeHtml(r.executiveSummary.text.trim())}${citeLinks(r.executiveSummary.cites, true)}${caveatHtml(r.executiveSummary.claimIds)}</p></section>` : ""}
+  ${r.keyFindings.length ? `<section><h2>Key findings</h2><ul>${r.keyFindings.map((k) => `<li>${escapeHtml(k.text)}${citeLinks(k.cites, true)}${caveatHtml(k.claimIds)}</li>`).join("")}</ul></section>` : ""}
   ${secs.map((s, i) => `<section id="section-${i + 1}"><h2>${i + 1}. ${escapeHtml(s.heading)}</h2>${s.blocks.map(renderBlock).join("")}</section>`).join("")}
-  ${r.conflicts.length ? `<section><h2>Conflicting information</h2>${r.conflicts.map((c) => `<p><strong>${escapeHtml(c.topic)}</strong></p><ul>${c.values.map((v) => { const n = r.sources.find((s) => s.id === v.sourceId)?.n; return `<li>${escapeHtml(v.value)}${n ? citeLinks([n], true) : ""} <span class="muted">(${escapeHtml(v.date ? `published ${v.date.slice(0, 10)}` : `accessed ${v.accessDate.slice(0, 10)}`)})</span></li>`; }).join("")}</ul><p class="muted">${escapeHtml(c.note)}</p>`).join("")}</section>` : ""}
-  ${r.missingInformation.length ? `<section><h2>Missing information</h2><ul>${r.missingInformation.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}</ul></section>` : ""}
-  ${r.limitations.length ? `<section><h2>Research limitations</h2><ul>${r.limitations.map((m) => `<li>${escapeHtml(sanitizeExternalLabel(m))}</li>`).join("")}</ul></section>` : ""}
-  ${o.includeMethodology ? `<section><h2>Research methodology &amp; transparency</h2><ul>${r.methodology.map((m) => `<li>${escapeHtml(sanitizeExternalLabel(m))}</li>`).join("")}</ul><dl class="kv"><dt>Sources collected</dt><dd>${r.sources.length} (${retrieved} page/document reads, ${r.sources.length - retrieved} search snippets only)</dd><dt>Evidence breakdown</dt><dd>${escapeHtml((["SUPPORTED", "CORROBORATED", "SOURCE_REPORTED", "CONFLICTING", "INFERENCE", "UNVERIFIED"] as const).map((k) => `${STATUS_LABEL[k]}: ${r.claims.filter((c) => c.status === k).length}`).join(" · "))}</dd></dl></section>` : ""}
-  ${o.includeSources && r.sources.length ? `<section class="sources"><h2>Sources</h2><ol>${r.sources.map((s) => {
+  ${unattributedCaveats.length ? `<div class="callout warning">${unattributedCaveats.map((n) => `<p><strong>Evidence note:</strong> ${escapeHtml(sanitizeExternalLabel(n))}</p>`).join("")}</div>` : ""}
+  ${o.includeConflictingInformation && r.conflicts.length ? `<section id="sec-conflicts"><h2>Conflicting information</h2>${r.conflicts.map((c) => `<p><strong>${escapeHtml(c.topic)}</strong></p><ul>${c.values.map((v) => { const n = r.sources.find((s) => s.id === v.sourceId)?.n; return `<li>${escapeHtml(v.value)}${n ? citeLinks([n], true) : ""} <span class="muted">(${escapeHtml(v.date ? `published ${v.date.slice(0, 10)}` : `accessed ${v.accessDate.slice(0, 10)}`)})</span></li>`; }).join("")}</ul><p class="muted">${escapeHtml(c.note)}</p>`).join("")}</section>` : ""}
+  ${o.includeMissingInformation && r.missingInformation.length ? `<section id="sec-missing"><h2>Missing information</h2><ul>${r.missingInformation.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}</ul></section>` : ""}
+  ${o.includeResearchLimitations && r.limitations.length ? `<section id="sec-limitations"><h2>Research limitations</h2><ul>${r.limitations.map((m) => `<li>${escapeHtml(sanitizeExternalLabel(m))}</li>`).join("")}</ul></section>` : ""}
+  ${o.includeMethodology && r.methodology.length ? `<section id="sec-methodology"><h2>Research methodology &amp; transparency</h2><ul>${r.methodology.map((m) => `<li>${escapeHtml(sanitizeExternalLabel(m))}</li>`).join("")}</ul><dl class="kv"><dt>Sources collected</dt><dd>${r.sources.length} (${retrieved} page/document reads, ${r.sources.length - retrieved} search snippets only)</dd><dt>Evidence breakdown</dt><dd>${escapeHtml((["SUPPORTED", "CORROBORATED", "SOURCE_REPORTED", "CONFLICTING", "INFERENCE", "UNVERIFIED"] as const).map((k) => `${STATUS_LABEL[k]}: ${r.claims.filter((c) => c.status === k).length}`).join(" · "))}</dd></dl></section>` : ""}
+  ${o.includeAiDiagnostics && diagLines.length ? `<section id="sec-diagnostics"><h2>AI generation diagnostics</h2><dl class="kv">${diagLines.map((g) => `<dt>${escapeHtml(g.label)}</dt><dd>${escapeHtml(sanitizeExternalLabel(g.value))}</dd>`).join("")}</dl></section>` : ""}
+  ${o.includeSources && r.sources.length ? `<section id="sec-sources" class="sources"><h2>Sources</h2><ol>${r.sources.map((s) => {
     const href = safeHref(s.url);
     const cleanTitle = formatSourceTitle(s);
     return `<li id="source-${s.n}" value="${s.n}"${d.excluded.includes(s.id) ? ' class="excluded"' : ""}><strong>${escapeHtml(cleanTitle)}</strong> — ${href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer nofollow">${escapeHtml(href)}</a>` : escapeHtml(s.domain)}<div class="muted">${escapeHtml([s.domain, sourceTypeLabel(s.type), s.publishedDate ? `published ${s.publishedDate.slice(0, 10)}` : "publication date unknown", `accessed ${s.accessDate.slice(0, 10)}`, completenessLabel(s.completeness)].join(" · "))}</div>${o.includeExcerpts ? s.excerpts.map((ex) => `<div class="src-ex">${escapeHtml(ex)}</div>`).join("") : ""}</li>`;
@@ -316,6 +471,11 @@ export const DocStyleSchema = z.object({
   showToc: z.boolean().default(true),
   showSources: z.boolean().default(true),
   citation: z.enum(CITATION_IDS).default("key"),
+  showMissing: z.boolean().optional(),
+  showConflicts: z.boolean().optional(),
+  showLimitations: z.boolean().optional(),
+  showMethodology: z.boolean().optional(),
+  showDiagnostics: z.boolean().optional(),
 });
 
 export const ExportBundleSchema = z.object({

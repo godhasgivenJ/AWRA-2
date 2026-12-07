@@ -1,3 +1,4 @@
+import type { AiRequestPurpose } from "../schema.ts";
 import { Budget } from "./budget.ts";
 import { caches, FRESH_HEALTH_TTL_MS, providerHealth, tokenWindow } from "./cache.ts";
 import { configFingerprint, env, openrouterModelApproved, verifyGeminiModel, verifyGroqModel } from "./env.ts";
@@ -16,6 +17,8 @@ export type AiAttempt = {
   attempt: number;
   provider: ProviderId;
   model: string;
+  respondingModel?: string;
+  purpose?: AiRequestPurpose;
   ok: boolean;
   code?: string;
   status?: number;
@@ -23,6 +26,11 @@ export type AiAttempt = {
   invalidField?: string;
   message?: string;
   latencyMs?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  estimatedInputTokens?: number;
+  timestamp?: string;
 };
 
 export type AiRequest = {
@@ -30,6 +38,7 @@ export type AiRequest = {
   user: string;
   /** Optional provider-aware prompt builder (e.g. compacts input for Groq's 8,000 TPM free-tier ceiling). */
   userForProvider?: (ctx: { provider: ProviderId; model: string; maxInputChars: number }) => string;
+  purpose?: AiRequestPurpose;
   maxOutputTokens?: number;
   json?: boolean;
   /** Optional simplified shallow JSON Schema for Gemini `responseJsonSchema` controlled generation. */
@@ -43,6 +52,7 @@ export type AiResponse = {
   json?: unknown;
   provider: ProviderId;
   model: string;
+  respondingModel?: string;
   truncated?: boolean;
   usage?: { input?: number; output?: number; total?: number };
   attempts: AiAttempt[];
@@ -51,6 +61,7 @@ export type AiResponse = {
 type Fetch = typeof fetch;
 type Raw = {
   text: string;
+  respondingModel?: string;
   truncated?: boolean;
   usage?: AiResponse["usage"];
 };
@@ -461,8 +472,10 @@ async function callGemini(
     );
   }
   const u = body.usageMetadata as { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number } | undefined;
+  const respondingModel = typeof body.modelVersion === "string" && body.modelVersion.trim() ? body.modelVersion.trim() : undefined;
   return {
     text,
+    respondingModel,
     truncated: finishReason === "MAX_TOKENS",
     usage: u && { input: u.promptTokenCount, output: u.candidatesTokenCount, total: u.totalTokenCount },
   };
@@ -530,8 +543,10 @@ async function callGroq(
     );
   }
   const u = body.usage as { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined;
+  const respondingModel = typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined;
   return {
     text,
+    respondingModel,
     truncated: choice?.finish_reason === "length",
     usage: u && { input: u.prompt_tokens, output: u.completion_tokens, total: u.total_tokens },
   };
@@ -582,8 +597,10 @@ async function callOpenRouter(
     );
   }
   const u = body.usage as { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined;
+  const respondingModel = typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined;
   return {
     text,
+    respondingModel,
     truncated: choice?.finish_reason === "length",
     usage: u && { input: u.prompt_tokens, output: u.completion_tokens, total: u.total_tokens },
   };
@@ -1116,9 +1133,15 @@ export async function generate(
       continue;
     }
 
-    // Reserve at least 1 attempt for healthy Groq/OpenRouter when Gemini has already spent an attempt
+    // Reserve at least 1 attempt for healthy Groq/OpenRouter when Gemini has already spent or failed an attempt in this job
     const remainingBudget = budget.limits.ai - budget.used.ai;
-    if (route.provider === "gemini" && geminiAttemptsUsed >= 1 && healthyNonGemini > 0 && remainingBudget <= 1) {
+    const priorGeminiFailures = budget.providerFailuresUsed.gemini ?? 0;
+    if (
+      route.provider === "gemini" &&
+      (geminiAttemptsUsed >= 1 || priorGeminiFailures >= 1) &&
+      healthyNonGemini > 0 &&
+      remainingBudget <= 1
+    ) {
       skipped.push(`${route.label} (${u.model}): skipped to preserve remaining budget for Groq/OpenRouter fallback`);
       continue;
     }
@@ -1260,6 +1283,7 @@ export async function generate(
         providerHealth.recordSuccess(pmKey, route.provider, u.model, latencyMs, configFingerprint(u.secret, u.model));
         providerHealth.clearProviderCooldown(`${route.provider}:*`, route.provider, configFingerprint(u.secret));
         caches.availability.delete(route.provider);
+        const estInForAttempt = Math.ceil(((r.system?.length ?? 0) + userPrompt.length) / 4);
         const recordedTokens =
           raw.usage?.total ??
           (raw.usage?.input ?? estimatePromptTokens(r.system, userPrompt)) +
@@ -1270,8 +1294,15 @@ export async function generate(
           attempt: attemptNo,
           provider: route.provider,
           model: u.model,
+          ...(raw.respondingModel ? { respondingModel: raw.respondingModel } : {}),
+          purpose: r.purpose ?? "report_synthesis",
           ok: true,
           latencyMs,
+          ...(typeof raw.usage?.input === "number" ? { inputTokens: raw.usage.input } : {}),
+          ...(typeof raw.usage?.output === "number" ? { outputTokens: raw.usage.output } : {}),
+          ...(typeof raw.usage?.total === "number" ? { totalTokens: raw.usage.total } : {}),
+          estimatedInputTokens: estInForAttempt,
+          timestamp: new Date().toISOString(),
         });
         budget.addUsage(raw.usage);
         return {
@@ -1279,6 +1310,7 @@ export async function generate(
           json,
           provider: route.provider,
           model: u.model,
+          respondingModel: raw.respondingModel,
           truncated: Boolean(raw.truncated || salvagedTruncated),
           usage: raw.usage,
           attempts,
@@ -1313,6 +1345,7 @@ export async function generate(
           attempt: attemptNo,
           provider: route.provider,
           model: u.model,
+          purpose: r.purpose ?? "report_synthesis",
           ok: false,
           code: err.code,
           status: err.opts.status,
@@ -1320,6 +1353,8 @@ export async function generate(
           invalidField: err.opts.invalidField,
           message: err.message,
           latencyMs,
+          estimatedInputTokens: Math.ceil(((r.system?.length ?? 0) + userPrompt.length) / 4),
+          timestamp: new Date().toISOString(),
         });
         last = err;
 
@@ -1327,6 +1362,7 @@ export async function generate(
 
         // Update circuit breaker & provider health cache (calibrated per failure category)
         recordCircuitFailure(route, u.model, u.secret, err, latencyMs);
+        budget.recordProviderFailure(route.provider);
 
         // Provider-wide Gemini failures (e.g. invalid API key or provider outage) skip remaining Gemini models immediately
         if (route.provider === "gemini" && err.opts.scope === "provider") {
@@ -1714,8 +1750,15 @@ export async function ensureAiAvailability(
           attempt: attemptNo,
           provider: route.provider,
           model: u.model,
+          ...(raw.respondingModel ? { respondingModel: raw.respondingModel } : {}),
+          purpose: "availability_check",
           ok: true,
           latencyMs,
+          ...(typeof raw.usage?.input === "number" ? { inputTokens: raw.usage.input } : {}),
+          ...(typeof raw.usage?.output === "number" ? { outputTokens: raw.usage.output } : {}),
+          ...(typeof raw.usage?.total === "number" ? { totalTokens: raw.usage.total } : {}),
+          estimatedInputTokens: Math.ceil(probeReq.user.length / 4),
+          timestamp: new Date().toISOString(),
         });
         // Stop probing immediately once a single usable provider is confirmed!
         return {
@@ -1750,18 +1793,22 @@ export async function ensureAiAvailability(
 
         lastCode = err.code;
         recordCircuitFailure(route, u.model, u.secret, err, latencyMs);
+        budget.recordProviderFailure(route.provider);
         if (route.provider === "gemini" && err.opts.scope === "provider") skipAllGemini = true;
 
         probeAttempts.push({
           attempt: attemptNo,
           provider: route.provider,
           model: u.model,
+          purpose: "availability_check",
           ok: false,
           code: err.code,
           status: err.opts.status,
           providerCode: err.opts.providerCode,
           message: err.message,
           latencyMs,
+          estimatedInputTokens: Math.ceil(probeReq.user.length / 4),
+          timestamp: new Date().toISOString(),
         });
         details.push(`${route.label} (${u.model}): ${err.code}${err.opts.status ? ` HTTP ${err.opts.status}` : ""}`);
       } finally {
@@ -1774,11 +1821,16 @@ export async function ensureAiAvailability(
     // allow proceeding only when probes were budget-capped; if ZERO eligible routes remain, fail fast!
     const afterSnap = evaluateProviderAvailability({ providers: opts.providers, freshTtlMs: opts.freshTtlMs });
     if (afterSnap.eligibleRoutes.length > 0 && budget.canUse("ai")) {
+      const remAfterProbe = budget.limits.ai - budget.used.ai;
+      const nextRoute =
+        (budget.providerFailuresUsed.gemini ?? 0) >= 1 && remAfterProbe <= 1
+          ? (afterSnap.eligibleRoutes.find((r) => r.provider !== "gemini") ?? afterSnap.eligibleRoutes[0])
+          : afterSnap.eligibleRoutes[0];
       return {
         available: true,
         verifiedBy: "eligible_unprobed",
-        provider: afterSnap.eligibleRoutes[0].provider,
-        model: afterSnap.eligibleRoutes[0].model,
+        provider: nextRoute.provider,
+        model: nextRoute.model,
         probesMade,
         attempts: probeAttempts,
         details,
