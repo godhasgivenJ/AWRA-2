@@ -3,6 +3,7 @@ import { ChevronDown, ExternalLink } from "lucide-react";
 import { Fragment, useState } from "react";
 import {
   filterSources,
+  formatReportDate,
   isEvidenceOnlyReport,
   safeHref,
   STATUS_LABEL,
@@ -114,9 +115,9 @@ export function SourcesTab({
                     <dt>Type</dt>
                     <dd>{TYPE_LABEL[s.type] ?? s.type} ({s.statementClass.replace("_", " ")})</dd>
                     <dt>Published</dt>
-                    <dd>{s.publishedDate?.slice(0, 10) ?? "unknown"}</dd>
+                    <dd>{s.publishedDate ? formatReportDate(s.publishedDate) : "unknown"}</dd>
                     <dt>Accessed</dt>
-                    <dd>{s.accessDate.slice(0, 10)}</dd>
+                    <dd>{formatReportDate(s.accessDate)}</dd>
                     <dt>Content</dt>
                     <dd>{s.completeness.replace(/_/g, " ")} · {s.extractionMethod.replace(/_/g, " ")}</dd>
                     <dt>Evidence</dt>
@@ -248,7 +249,7 @@ export function InfoTab({ d }: { d: DocData }) {
           : `Partial: ${r.partialReason ?? "Incomplete"}`
         : "Complete",
     ],
-    ["Created", r.researchDate.slice(0, 10)],
+    ["Created", formatReportDate(r.researchDate)],
     ["Websites", r.websites.join(", ")],
     ["Sections", `${r.sections.length - d.hidden.length} visible${d.hidden.length ? ` (${d.hidden.length} hidden)` : ""}`],
     ["Sources", `${r.sources.length} (${d.excluded.length} excluded)`],
@@ -357,7 +358,7 @@ export function InfoTab({ d }: { d: DocData }) {
               </dd>
               <dt className="text-aw-muted">Generated at</dt>
               <dd className="font-aw-mono text-[11.5px] text-aw-muted">
-                {telemetry.generatedAt.slice(0, 19).replace("T", " ")} UTC
+                {formatReportDate(telemetry.generatedAt)} {telemetry.generatedAt.slice(11, 19)} UTC
               </dd>
             </dl>
 

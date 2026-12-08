@@ -7,6 +7,7 @@ import {
   citesOf,
   flagsFor,
   FONTS,
+  formatReportDate,
   inlineCaveatsForClaims,
   isEvidenceOnlyReport,
   materialUncertaintyNotes,
@@ -218,7 +219,7 @@ export function ReportDocument(p: Props) {
     <article id="report-doc" style={vars} className="mx-auto max-w-[50rem] rounded-md px-6 py-10 shadow-xl shadow-black/20 ring-1 ring-black/10 sm:px-11 sm:py-12">
       {editing ? <input aria-label="Report title" value={r.title} onChange={(e) => p.commit(setTitle(d, e.target.value), "title")} className="w-full border-b border-black/20 bg-transparent text-[2.1em] font-semibold leading-tight outline-none" />
         : <h1 className={`text-[2.1em] font-semibold leading-[1.14] tracking-tight ${T.headings === "caps" ? "uppercase tracking-wide text-[1.65em]" : ""}`}>{r.title}</h1>}
-      <p className="mt-2.5 text-[0.84em] opacity-65">{r.modeLabel} · prepared {r.researchDate.slice(0, 10)} · {r.websites.join(", ")} · {r.depth} depth</p>
+      <p className="mt-2.5 text-[0.84em] opacity-65">{r.modeLabel} · prepared {formatReportDate(r.researchDate)} · {r.websites.join(", ")} · {r.depth} depth</p>
       {r.status === "partial" && (
         <div className="mt-4 space-y-2.5 rounded-md border-l-4 border-amber-600 bg-amber-50 p-4 text-[0.88em] text-[#3b2506]">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -328,7 +329,7 @@ export function ReportDocument(p: Props) {
       {appearance.includeConflictingInformation && r.conflicts.length > 0 && (
         <section id="sec-conflicts" className="mt-9 scroll-mt-6"><h2 className="text-[1.3em] font-semibold">Conflicting information</h2>
           {r.conflicts.map((c) => <div key={c.id} className="mt-2.5"><p className="font-medium">{c.topic}</p>
-            <ul className="mt-1 list-disc space-y-1 pl-6">{c.values.map((v, k) => <li key={k}>{v.value}<Cites ns={[r.sources.find((s) => s.id === v.sourceId)?.n ?? 0].filter(Boolean)} p={{ ...cp, key: true }} /> <span className="opacity-60">({v.date ? `published ${v.date.slice(0, 10)}` : `accessed ${v.accessDate.slice(0, 10)}`})</span></li>)}</ul>
+            <ul className="mt-1 list-disc space-y-1 pl-6">{c.values.map((v, k) => <li key={k}>{v.value}<Cites ns={[r.sources.find((s) => s.id === v.sourceId)?.n ?? 0].filter(Boolean)} p={{ ...cp, key: true }} /> <span className="opacity-60">({v.date ? `published ${formatReportDate(v.date)}` : `accessed ${formatReportDate(v.accessDate)}`})</span></li>)}</ul>
             <p className="mt-1 text-[0.84em] opacity-70">{c.note}</p></div>)}</section>)}
       {appearance.includeMissingInformation && r.missingInformation.length > 0 && (
         <section id="sec-missing" className="mt-9 scroll-mt-6"><h2 className="text-[1.3em] font-semibold">Missing information</h2><ul className="mt-1.5 list-disc space-y-1 pl-6">{r.missingInformation.map((m, i) => <li key={i}>{m}</li>)}</ul></section>)}
@@ -339,7 +340,7 @@ export function ReportDocument(p: Props) {
           <ul className="mt-2 list-disc space-y-1 pl-6 text-[0.9em]">{r.methodology.map((m, i) => <li key={i}>{m}</li>)}</ul>
           <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-5 gap-y-1 text-[0.86em]">
             <dt className="opacity-60">Websites</dt><dd>{r.websites.join(", ")}</dd>
-            <dt className="opacity-60">Research date</dt><dd>{r.researchDate.slice(0, 10)}</dd>
+            <dt className="opacity-60">Research date</dt><dd>{formatReportDate(r.researchDate)}</dd>
             <dt className="opacity-60">Analysis status</dt><dd>{evidenceOnly ? "Evidence-only partial (AI synthesis pending)" : r.status === "partial" ? "Partial analysis" : "Complete"}</dd>
             <dt className="opacity-60">Sources collected</dt><dd>{r.sources.length} ({retrieved} read in full or part, {r.sources.length - retrieved} search snippets only)</dd>
             <dt className="opacity-60">Evidence labels</dt><dd>{(["SUPPORTED", "CORROBORATED", "SOURCE_REPORTED", "CONFLICTING", "INFERENCE", "UNVERIFIED"] as const).map((k) => `${STATUS_LABEL[k]} ${r.claims.filter((c) => c.status === k).length}`).join(" · ")}{r.claims.some((c) => c.userEdited) ? ` · User edited ${r.claims.filter((c) => c.userEdited).length}` : ""}</dd>
@@ -361,7 +362,7 @@ export function ReportDocument(p: Props) {
           <ol className="mt-2 space-y-1.5 text-[0.88em]">{r.sources.map((s) => {
             const href = safeHref(s.url);
             const cleanTitle = formatSourceTitle(s);
-            return <li key={s.id} id={`source-${s.n}`} className={d.excluded.includes(s.id) ? "line-through opacity-50" : ""}><button type="button" onClick={() => p.onCite(s.n)} className="mr-1.5 font-semibold" style={{ color: "var(--doc-accent)" }}>{`[${s.n}]`}</button>{" "}{href ? <a href={href} target="_blank" rel="noopener noreferrer nofollow" className="font-medium hover:underline" style={{ color: "var(--doc-accent)" }}>{cleanTitle}</a> : <span className="font-medium">{cleanTitle}</span>}{" — "}<span className="opacity-70">{s.domain}</span>{s.publishedDate ? `, published ${s.publishedDate.slice(0, 10)}` : ""}, accessed {s.accessDate.slice(0, 10)}{s.completeness === "search_snippet_only" ? " (search snippet only)" : ""}</li>;
+            return <li key={s.id} id={`source-${s.n}`} className={d.excluded.includes(s.id) ? "line-through opacity-50" : ""}><button type="button" onClick={() => p.onCite(s.n)} className="mr-1.5 font-semibold" style={{ color: "var(--doc-accent)" }}>{`[${s.n}]`}</button>{" "}{href ? <a href={href} target="_blank" rel="noopener noreferrer nofollow" className="font-medium hover:underline" style={{ color: "var(--doc-accent)" }}>{cleanTitle}</a> : <span className="font-medium">{cleanTitle}</span>}{" — "}<span className="opacity-70">{s.domain}</span>{s.publishedDate ? `, published ${formatReportDate(s.publishedDate)}` : ""}, accessed {formatReportDate(s.accessDate)}{s.completeness === "search_snippet_only" ? " (search snippet only)" : ""}</li>;
           })}</ol></section>)}
     </article>
   );

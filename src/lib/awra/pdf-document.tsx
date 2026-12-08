@@ -3,6 +3,7 @@ import React from "react";
 import { Circle, Document, Font, Image, Line, Link, Page, Path, Polyline, Rect, Svg, Text, View, pdf } from "@react-pdf/renderer";
 import {
   citesOf,
+  formatReportDate,
   inlineCaveatsForClaims,
   isEvidenceOnlyReport,
   materialUncertaintyNotes,
@@ -374,7 +375,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
           />
           <Text
             style={{ fontSize: 7.8, color: "#71717a", fontFamily: "AwraMono" }}
-            render={({ pageNumber }) => (pageNumber > 1 ? r.researchDate.slice(0, 10) : "")}
+            render={({ pageNumber }) => (pageNumber > 1 ? formatReportDate(r.researchDate) : "")}
           />
         </View>
 
@@ -394,7 +395,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
             {title}
           </Text>
           <Text style={{ marginTop: 5, fontSize: 8.5, fontFamily: "AwraMono", color: "#52525b" }}>
-            {safePdfText(`${r.modeLabel}  ·  Prepared ${r.researchDate.slice(0, 10)}${cleanSites ? `  ·  ${cleanSites}` : ""}  ·  ${r.depth.toUpperCase()} depth`)}
+            {safePdfText(`${r.modeLabel}  ·  Prepared ${formatReportDate(r.researchDate)}${cleanSites ? `  ·  ${cleanSites}` : ""}  ·  ${r.depth.toUpperCase()} depth`)}
           </Text>
           {r.status === "partial" ? (
             <View style={{ marginTop: 6, borderLeftWidth: 3, borderLeftColor: "#b45309", backgroundColor: "#fffbeb", padding: 6 }}>
@@ -535,7 +536,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
                     return (
                       <Text key={vi} style={{ fontSize: 9.2, marginBottom: 1 }}>
                         • {safePdfText(v.value)}{n ? <InlineCites ns={[n]} isKey={true} /> : null}
-                        <Text style={{ color: "#71717a" }}> ({v.date ? `published ${v.date.slice(0, 10)}` : `accessed ${v.accessDate.slice(0, 10)}`})</Text>
+                        <Text style={{ color: "#71717a" }}> ({v.date ? `published ${formatReportDate(v.date)}` : `accessed ${formatReportDate(v.accessDate)}`})</Text>
                       </Text>
                     );
                   })}
@@ -551,7 +552,7 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
                   return (
                     <Text key={vi} style={{ fontSize: 9.2, marginBottom: 1 }}>
                       • {safePdfText(v.value)}{n ? <InlineCites ns={[n]} isKey={true} /> : null}
-                      <Text style={{ color: "#71717a" }}> ({v.date ? `published ${v.date.slice(0, 10)}` : `accessed ${v.accessDate.slice(0, 10)}`})</Text>
+                      <Text style={{ color: "#71717a" }}> ({v.date ? `published ${formatReportDate(v.date)}` : `accessed ${formatReportDate(v.accessDate)}`})</Text>
                     </Text>
                   );
                 })}
@@ -651,8 +652,8 @@ export function AwraPdfDocument({ d, style, opts }: { d: DocData; style: DocStyl
               const meta = [
                 s.domain,
                 sourceTypeLabel(s.type),
-                s.publishedDate ? `Published ${s.publishedDate.slice(0, 10)}` : "Publication date unknown",
-                `Accessed ${s.accessDate.slice(0, 10)}`,
+                s.publishedDate ? `Published ${formatReportDate(s.publishedDate)}` : "Publication date unknown",
+                `Accessed ${formatReportDate(s.accessDate)}`,
                 completenessLabel(s.completeness),
                 excluded ? "Excluded by user" : "",
               ].filter(Boolean).join(" · ");

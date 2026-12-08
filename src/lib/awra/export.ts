@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   citesOf,
   defaultStyle,
+  formatReportDate,
   inlineCaveatsForClaims,
   isEvidenceOnlyReport,
   materialUncertaintyNotes,
@@ -234,7 +235,7 @@ export function exportMarkdown(d: DocData, style: DocStyle, opts?: Partial<Expor
   };
   const cleanSites = r.websites.map(sanitizeExternalLabel).filter(Boolean).join(", ");
   const partialTag = r.status === "partial" ? (isEvidenceOnlyReport(r) ? "EVIDENCE-ONLY PARTIAL REPORT" : "PARTIAL REPORT") : "";
-  const headerMeta = [o.orgName, o.includeBranding ? "AWRA Research" : "", r.modeLabel, r.researchDate.slice(0, 10), cleanSites, partialTag].filter(Boolean).join(" · ");
+  const headerMeta = [o.orgName, o.includeBranding ? "AWRA Research" : "", r.modeLabel, formatReportDate(r.researchDate), cleanSites, partialTag].filter(Boolean).join(" · ");
   const out: string[] = [`# ${title}`, `*${headerMeta}*`];
   if (r.status === "partial") {
     out.push(`> **${isEvidenceOnlyReport(r) ? "Evidence-only partial report" : "Partial report"}:** ${sanitizeExternalLabel(r.partialReason ?? "Research did not complete.")} Do not treat as comprehensive.`);
@@ -281,7 +282,7 @@ export function exportMarkdown(d: DocData, style: DocStyle, opts?: Partial<Expor
   if (o.includeConflictingInformation && r.conflicts.length) {
     out.push(`<a id="sec-conflicts"></a>\n## Conflicting information\n\n` + r.conflicts.map((c) => `**${c.topic}**\n` + c.values.map((v) => {
       const n = r.sources.find((s) => s.id === v.sourceId)?.n;
-      return `- ${v.value}${n ? ` [${n}]` : ""} (${v.date ? `published ${v.date.slice(0, 10)}` : `accessed ${v.accessDate.slice(0, 10)}`})`;
+      return `- ${v.value}${n ? ` [${n}]` : ""} (${v.date ? `published ${formatReportDate(v.date)}` : `accessed ${formatReportDate(v.accessDate)}`})`;
     }).join("\n") + `\n*${c.note}*`).join("\n\n"));
   }
   if (o.includeMissingInformation && r.missingInformation.length) {
@@ -304,7 +305,7 @@ export function exportMarkdown(d: DocData, style: DocStyle, opts?: Partial<Expor
       const href = safeHref(s.url);
       const cleanTitle = formatSourceTitle(s);
       const link = href ? `[${href}](${href})` : s.domain;
-      const meta = [s.domain, sourceTypeLabel(s.type), s.publishedDate ? `published ${s.publishedDate.slice(0, 10)}` : "publication date unknown", `accessed ${s.accessDate.slice(0, 10)}`, completenessLabel(s.completeness), d.excluded.includes(s.id) ? "EXCLUDED BY USER" : ""].filter(Boolean).join(" · ");
+      const meta = [s.domain, sourceTypeLabel(s.type), s.publishedDate ? `published ${formatReportDate(s.publishedDate)}` : "publication date unknown", `accessed ${formatReportDate(s.accessDate)}`, completenessLabel(s.completeness), d.excluded.includes(s.id) ? "EXCLUDED BY USER" : ""].filter(Boolean).join(" · ");
       const ex = o.includeExcerpts && s.excerpts.length ? "\n" + s.excerpts.map((t) => `   > ${t.replace(/\n+/g, " ")}`).join("\n") : "";
       return `${s.n}. **${cleanTitle}** — ${link}\n   *${meta}*${ex}`;
     }).join("\n\n"));
@@ -438,7 +439,7 @@ export function exportHtml(d: DocData, style: DocStyle, opts?: Partial<ExportOpt
   <header class="doc-head">
     ${(logo || o.orgName || o.includeBranding) ? `<div class="brand">${logo ? `<img src="${logo}" alt="Logo">` : ""}${o.orgName ? `<span>${escapeHtml(o.orgName)}</span>` : ""}${o.orgName && o.includeBranding ? "<span>·</span>" : ""}${o.includeBranding ? "<span>AWRA</span>" : ""}</div>` : ""}
     <h1>${escapeHtml(title)}</h1>
-    <p class="meta">${escapeHtml(r.modeLabel)} · Prepared ${escapeHtml(r.researchDate.slice(0, 10))}${cleanSites ? ` · ${escapeHtml(cleanSites)}` : ""} · ${escapeHtml(r.depth)} depth</p>
+    <p class="meta">${escapeHtml(r.modeLabel)} · Prepared ${escapeHtml(formatReportDate(r.researchDate))}${cleanSites ? ` · ${escapeHtml(cleanSites)}` : ""} · ${escapeHtml(r.depth)} depth</p>
     ${r.status === "partial" ? `<div class="callout warning"><strong>${isEvidenceOnlyReport(r) ? "Evidence-only partial report:" : "Partial report:"}</strong> ${escapeHtml(sanitizeExternalLabel(r.partialReason ?? "Research did not complete."))} Do not treat as comprehensive.</div>` : ""}
   </header>
   ${o.includeToc && secs.length > 1 ? `<nav class="toc" aria-label="Table of contents"><h2>Contents</h2><ol>${tocEntries.map((e) => `<li><a href="#${escapeHtml(e.id)}">${escapeHtml(e.label)}</a></li>`).join("")}</ol></nav>` : ""}
@@ -446,7 +447,7 @@ export function exportHtml(d: DocData, style: DocStyle, opts?: Partial<ExportOpt
   ${r.keyFindings.length ? `<section><h2>Key findings</h2><ul>${r.keyFindings.map((k) => `<li>${escapeHtml(k.text)}${citeLinks(k.cites, true)}${caveatHtml(k.claimIds)}</li>`).join("")}</ul></section>` : ""}
   ${secs.map((s, i) => `<section id="section-${i + 1}"><h2>${i + 1}. ${escapeHtml(s.heading)}</h2>${s.blocks.map(renderBlock).join("")}</section>`).join("")}
   ${unattributedCaveats.length ? `<div class="callout warning">${unattributedCaveats.map((n) => `<p><strong>Evidence note:</strong> ${escapeHtml(sanitizeExternalLabel(n))}</p>`).join("")}</div>` : ""}
-  ${o.includeConflictingInformation && r.conflicts.length ? `<section id="sec-conflicts"><h2>Conflicting information</h2>${r.conflicts.map((c) => `<p><strong>${escapeHtml(c.topic)}</strong></p><ul>${c.values.map((v) => { const n = r.sources.find((s) => s.id === v.sourceId)?.n; return `<li>${escapeHtml(v.value)}${n ? citeLinks([n], true) : ""} <span class="muted">(${escapeHtml(v.date ? `published ${v.date.slice(0, 10)}` : `accessed ${v.accessDate.slice(0, 10)}`)})</span></li>`; }).join("")}</ul><p class="muted">${escapeHtml(c.note)}</p>`).join("")}</section>` : ""}
+  ${o.includeConflictingInformation && r.conflicts.length ? `<section id="sec-conflicts"><h2>Conflicting information</h2>${r.conflicts.map((c) => `<p><strong>${escapeHtml(c.topic)}</strong></p><ul>${c.values.map((v) => { const n = r.sources.find((s) => s.id === v.sourceId)?.n; return `<li>${escapeHtml(v.value)}${n ? citeLinks([n], true) : ""} <span class="muted">(${escapeHtml(v.date ? `published ${formatReportDate(v.date)}` : `accessed ${formatReportDate(v.accessDate)}`)})</span></li>`; }).join("")}</ul><p class="muted">${escapeHtml(c.note)}</p>`).join("")}</section>` : ""}
   ${o.includeMissingInformation && r.missingInformation.length ? `<section id="sec-missing"><h2>Missing information</h2><ul>${r.missingInformation.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}</ul></section>` : ""}
   ${o.includeResearchLimitations && r.limitations.length ? `<section id="sec-limitations"><h2>Research limitations</h2><ul>${r.limitations.map((m) => `<li>${escapeHtml(sanitizeExternalLabel(m))}</li>`).join("")}</ul></section>` : ""}
   ${o.includeMethodology && r.methodology.length ? `<section id="sec-methodology"><h2>Research methodology &amp; transparency</h2><ul>${r.methodology.map((m) => `<li>${escapeHtml(sanitizeExternalLabel(m))}</li>`).join("")}</ul><dl class="kv"><dt>Sources collected</dt><dd>${r.sources.length} (${retrieved} page/document reads, ${r.sources.length - retrieved} search snippets only)</dd><dt>Evidence breakdown</dt><dd>${escapeHtml((["SUPPORTED", "CORROBORATED", "SOURCE_REPORTED", "CONFLICTING", "INFERENCE", "UNVERIFIED"] as const).map((k) => `${STATUS_LABEL[k]}: ${r.claims.filter((c) => c.status === k).length}`).join(" · "))}</dd></dl></section>` : ""}
@@ -454,7 +455,7 @@ export function exportHtml(d: DocData, style: DocStyle, opts?: Partial<ExportOpt
   ${o.includeSources && r.sources.length ? `<section id="sec-sources" class="sources"><h2>Sources</h2><ol>${r.sources.map((s) => {
     const href = safeHref(s.url);
     const cleanTitle = formatSourceTitle(s);
-    return `<li id="source-${s.n}" value="${s.n}"${d.excluded.includes(s.id) ? ' class="excluded"' : ""}><strong>${escapeHtml(cleanTitle)}</strong> — ${href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer nofollow">${escapeHtml(href)}</a>` : escapeHtml(s.domain)}<div class="muted">${escapeHtml([s.domain, sourceTypeLabel(s.type), s.publishedDate ? `published ${s.publishedDate.slice(0, 10)}` : "publication date unknown", `accessed ${s.accessDate.slice(0, 10)}`, completenessLabel(s.completeness)].join(" · "))}</div>${o.includeExcerpts ? s.excerpts.map((ex) => `<div class="src-ex">${escapeHtml(ex)}</div>`).join("") : ""}</li>`;
+    return `<li id="source-${s.n}" value="${s.n}"${d.excluded.includes(s.id) ? ' class="excluded"' : ""}><strong>${escapeHtml(cleanTitle)}</strong> — ${href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer nofollow">${escapeHtml(href)}</a>` : escapeHtml(s.domain)}<div class="muted">${escapeHtml([s.domain, sourceTypeLabel(s.type), s.publishedDate ? `published ${formatReportDate(s.publishedDate)}` : "publication date unknown", `accessed ${formatReportDate(s.accessDate)}`, completenessLabel(s.completeness)].join(" · "))}</div>${o.includeExcerpts ? s.excerpts.map((ex) => `<div class="src-ex">${escapeHtml(ex)}</div>`).join("") : ""}</li>`;
   }).join("")}</ol></section>` : ""}
 </main>
 </body>

@@ -1,6 +1,7 @@
 "use client";
 import { ChevronDown, KeyRound } from "lucide-react";
 import { useEffect, useState } from "react";
+import { formatReportDate } from "@/lib/awra/doc";
 import type { GenerationTelemetry } from "@/lib/awra/schema";
 import { loadAccessToken, saveAccessToken } from "@/lib/awra/settings";
 import { listSavedReports } from "@/lib/awra/storage";
@@ -231,7 +232,7 @@ export function ProviderStatus() {
               ? latestExecution.telemetry.researchProviders.searchProvidersUsed.join(", ")
               : "None"}{" "}
             · AI requests: {latestExecution.telemetry.totalAiRequests} ({latestExecution.telemetry.successfulAiRequests} ok,{" "}
-            {latestExecution.telemetry.failedAiRequests} failed) · {latestExecution.generatedAt.slice(0, 16).replace("T", " ")} UTC
+            {latestExecution.telemetry.failedAiRequests} failed) · {formatReportDate(latestExecution.generatedAt)} {latestExecution.generatedAt.slice(11, 16)} UTC
           </p>
         </div>
       )}

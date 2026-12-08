@@ -307,6 +307,21 @@ export function isEvidenceOnlyReport(r: Report): boolean {
   );
 }
 
+/** Formats an ISO/YYYY-MM-DD date string to D-M-YYYY without leading zeros or timezone shifts. */
+export function formatReportDate(iso?: string): string {
+  if (!iso) return "";
+  const trimmed = iso.trim();
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(trimmed);
+  if (!m) return trimmed.slice(0, 10);
+  const year = m[1];
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (!Number.isFinite(month) || !Number.isFinite(day) || month < 1 || month > 12 || day < 1 || day > 31) {
+    return trimmed.slice(0, 10);
+  }
+  return `${day}-${month}-${year}`;
+}
+
 // ---- markdown (shared document → text; reused by exports & quick copy) ----
 export function toMarkdown(d: DocData, st: DocStyle): string {
   const r = d.report;
@@ -317,7 +332,7 @@ export function toMarkdown(d: DocData, st: DocStyle): string {
     return list.length ? ` *(${list.join("; ")})*` : "";
   };
   const cleanSites = r.websites.map(sanitizeExternalLabel).filter(Boolean).join(", ");
-  const out: string[] = [`# ${r.title}`, `*${r.modeLabel} · ${r.researchDate.slice(0, 10)}${cleanSites ? ` · ${cleanSites}` : ""}${r.status === "partial" ? (isEvidenceOnlyReport(r) ? " · EVIDENCE-ONLY PARTIAL" : " · PARTIAL") : ""}*`];
+  const out: string[] = [`# ${r.title}`, `*${r.modeLabel} · ${formatReportDate(r.researchDate)}${cleanSites ? ` · ${cleanSites}` : ""}${r.status === "partial" ? (isEvidenceOnlyReport(r) ? " · EVIDENCE-ONLY PARTIAL" : " · PARTIAL") : ""}*`];
   if (r.status === "partial") {
     out.push(`> **${isEvidenceOnlyReport(r) ? "Evidence-only partial report" : "Partial report"}:** ${sanitizeExternalLabel(r.partialReason ?? "Research did not complete.")} Do not treat as comprehensive.`);
   }
@@ -352,7 +367,7 @@ export function toMarkdown(d: DocData, st: DocStyle): string {
   if (app.includeMethodology && r.methodology.length) out.push("## Research methodology & transparency\n\n" + r.methodology.map((x) => `- ${x}`).join("\n"));
   if (st.showSources && r.sources.length) out.push("## Sources\n\n" + r.sources.map((s) => {
     const href = safeHref(s.url);
-    return `${s.n}. ${s.title.replace(/\s+/g, " ").trim()} — ${href ?? s.domain} (${s.domain}; accessed ${s.accessDate.slice(0, 10)}${d.excluded.includes(s.id) ? "; EXCLUDED" : ""})`;
+    return `${s.n}. ${s.title.replace(/\s+/g, " ").trim()} — ${href ?? s.domain} (${s.domain}; accessed ${formatReportDate(s.accessDate)}${d.excluded.includes(s.id) ? "; EXCLUDED" : ""})`;
   }).join("\n"));
   return out.join("\n\n");
 }

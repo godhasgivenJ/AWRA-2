@@ -6,7 +6,7 @@ import {
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
-import { isEvidenceOnlyReport, recite } from "@/lib/awra/doc";
+import { formatReportDate, isEvidenceOnlyReport, recite } from "@/lib/awra/doc";
 import {
   buildExportFilename, defaultExportOptions, exportJson, MAX_IMPORT_BYTES,
 } from "@/lib/awra/export";
@@ -416,12 +416,12 @@ export function HistoryView({ heading = "Saved Reports" }: { heading?: string })
                         <span>·</span>
                         <div className="flex items-center gap-1.5">
                           <dt className="opacity-70">Created:</dt>
-                          <dd>{r.createdAt.slice(0, 10)}</dd>
+                          <dd>{formatReportDate(r.createdAt)}</dd>
                         </div>
                         <span>·</span>
                         <div className="flex items-center gap-1.5">
                           <dt className="opacity-70">Modified:</dt>
-                          <dd>{r.updatedAt.slice(0, 10)} {r.updatedAt.slice(11, 16)}</dd>
+                          <dd>{formatReportDate(r.updatedAt)} {r.updatedAt.slice(11, 16)}</dd>
                         </div>
                       </dl>
 
